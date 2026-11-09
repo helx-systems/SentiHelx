@@ -312,6 +312,11 @@ fn triage_findings(
     }
     if backend.is_some() {
         println!("Triaje LLM (1 llamada)...");
+        if matches!(backend, Some(llm::Backend::Cmd(_))) {
+            println!(
+                "Aviso: --llm-cmd recibe evidencia del target (dato no confiable). Si el CLI tiene herramientas, invócalo en modo solo texto (p. ej. `claude -p --tools \"\"`)."
+            );
+        }
     }
     match llm::call_triage(backend, &request, llm_timeout()) {
         Ok(text) => {

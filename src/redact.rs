@@ -7,8 +7,28 @@ use std::str::Chars;
 const MASK: &str = "[REDACTED]";
 const PATTERNS: [&str; 6] = ["token", "session", "key", "secret", "auth", "cookie"];
 
+/// Decodifica `%XX` para que `sess%69on` no esquive el patrón.
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn is_sensitive(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
+    let lower = pct_decode(name).to_ascii_lowercase();
     PATTERNS.iter().any(|p| lower.contains(p))
 }
 
@@ -188,5 +208,12 @@ mod tests {
     #[test]
     fn strip_ansi_removes_control_chars_but_keeps_newline_and_tab() {
         assert_eq!(strip_ansi("a\u{0}b\u{7}c\n\td\r"), "abc\n\td");
+    }
+
+    #[test]
+    fn redact_query_decodifica_porcentajes_en_el_nombre() {
+        let out = redact_query("http://x/?sess%69on=SECRETO&a=1");
+        assert!(!out.contains("SECRETO"), "{out}");
+        assert!(out.contains("a=1"));
     }
 }

@@ -109,6 +109,9 @@ pub enum ConfigError {
         url: String,
         found: String,
     },
+    FollowRedirectsNotAllowed {
+        url: String,
+    },
     PrivateAddress(IpAddr),
     InvalidTime {
         value: String,
@@ -135,6 +138,10 @@ impl fmt::Display for ConfigError {
             Self::MissingOwner { url } => write!(
                 f,
                 "target '{url}' no tiene owner = true; se aborta antes de cualquier request"
+            ),
+            Self::FollowRedirectsNotAllowed { url } => write!(
+                f,
+                "target {url}: follow_redirects = true no está permitido en V0.1 (los redirects nunca se siguen)"
             ),
             Self::InvalidIdentityType { url, found } => write!(
                 f,
@@ -208,6 +215,9 @@ pub fn load_targets(src: &str) -> Result<Targets, ConfigError> {
     for t in &targets.targets {
         if !t.owner {
             return Err(ConfigError::MissingOwner { url: t.url.clone() });
+        }
+        if t.follow_redirects {
+            return Err(ConfigError::FollowRedirectsNotAllowed { url: t.url.clone() });
         }
         if let Some(auth) = &t.auth {
             for id in [&auth.identity_a, &auth.identity_b] {
@@ -453,5 +463,19 @@ identity_b = { type = "cookie", value = "session=b", resource_id = "2" }
     fn config_debug_de_identidad_oculta_valor() {
         let dbg = format!("{:?}", identity(None));
         assert!(!dbg.contains("session=abc"));
+    }
+
+    #[test]
+    fn config_follow_redirects_true_falla() {
+        let src = "[[target]]
+url = \"http://x\"
+owner = true
+allowed_methods = [\"GET\"]
+follow_redirects = true
+";
+        assert!(matches!(
+            load_targets(src),
+            Err(ConfigError::FollowRedirectsNotAllowed { .. })
+        ));
     }
 }

@@ -4,3 +4,4 @@ expected.toml
 reporte.md
 *.tmp
 .claude/worktrees/
+CLAUDE.local.md
