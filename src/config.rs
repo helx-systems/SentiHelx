@@ -1,5 +1,4 @@
 //! Carga y validación de `catalog.toml` y `targets.toml` (specs/05_BACKEND_SCHEMA.md §1-§2; GATES G1.1 y G1.2).
-#![allow(dead_code)]
 
 use std::collections::HashSet;
 use std::fmt;
@@ -51,6 +50,8 @@ pub struct Target {
     #[serde(default)]
     pub allowed_methods: Vec<String>,
     #[serde(default)]
+    #[allow(dead_code)]
+    // ponytail: el runner nunca sigue redirects (TRD §3); el campo solo se valida al parsear
     pub follow_redirects: bool,
     #[serde(default)]
     pub allow_private: bool,

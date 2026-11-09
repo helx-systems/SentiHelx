@@ -1,5 +1,4 @@
 //! Redacción de secretos en tránsito (TRD §3, G2.2) y saneo de control ANSI (G4.2).
-#![allow(dead_code)]
 
 use serde_json::Value;
 use std::iter::Peekable;

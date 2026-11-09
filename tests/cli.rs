@@ -1,0 +1,406 @@
+//! G4.1: el binario real contra un target fixture (std, 127.0.0.1) y un LLM fixture (comando o HTTP).
+//! Ctrl+C real no se simula (no hay forma portable de mandar CTRL_C_EVENT a un hijo); ver el reporte de la tarea.
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use tempfile::TempDir;
+
+const SECRET_A: &str = "SECRET-TOKEN-AAA";
+const SECRET_B: &str = "SECRET-TOKEN-BBB";
+const KEY: &str = "llm-key-zzz";
+
+const GOOD_VERDICTS: &str = r#"{"verdicts":[
+ {"finding_id":"headers-csp-value#1","label":"confirmed","rationale":"CSP ok"},
+ {"finding_id":"cors-reflected-credentials#1","label":"likely_fp","rationale":"sin reflejo"},
+ {"finding_id":"auth-bypass-admin#1","label":"needs_review","rationale":"revisar"}]}"#;
+
+fn read_request(s: &mut std::net::TcpStream) -> Option<String> {
+    let mut got = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = s.read(&mut chunk).ok()?;
+        if n == 0 {
+            return None;
+        }
+        got.extend_from_slice(&chunk[..n]);
+        let text = String::from_utf8_lossy(&got).to_string();
+        if let Some(i) = text.find("\r\n\r\n") {
+            let len = text[..i]
+                .to_ascii_lowercase()
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length: ").map(str::to_owned))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if got.len() >= i + 4 + len {
+                return Some(text);
+            }
+        }
+    }
+}
+
+/// Servidor fixture: `handler(request_text) -> respuesta HTTP cruda`. Cuenta y guarda las peticiones.
+struct Server {
+    port: u16,
+    hits: Arc<AtomicUsize>,
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+fn serve(handler: impl Fn(&str) -> String + Send + Sync + 'static) -> Server {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (h, sn) = (hits.clone(), seen.clone());
+    let handler = Arc::new(handler);
+    std::thread::spawn(move || {
+        for conn in l.incoming() {
+            let Ok(mut s) = conn else { continue };
+            let (h, sn, handler) = (h.clone(), sn.clone(), handler.clone());
+            std::thread::spawn(move || {
+                let Some(req) = read_request(&mut s) else {
+                    return;
+                };
+                h.fetch_add(1, Ordering::SeqCst);
+                let resp = handler(&req);
+                sn.lock().unwrap().push(req);
+                let _ = s.write_all(resp.as_bytes());
+            });
+        }
+    });
+    Server { port, hits, seen }
+}
+
+fn http(status: &str, extra: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn target_server() -> Server {
+    serve(|req| {
+        let line = req.lines().next().unwrap_or_default();
+        if line.starts_with("GET / ") {
+            http(
+                "200 OK",
+                "Content-Security-Policy: default-src 'self'\r\n",
+                "hola",
+            )
+        } else if line.starts_with("OPTIONS ") {
+            http("204 No Content", "", "")
+        } else if line.starts_with("GET /admin ") {
+            http("403 Forbidden", "", "no")
+        } else {
+            http("404 Not Found", "", "nada")
+        }
+    })
+}
+
+/// Devuelve en el cuerpo lo que recibió: el IDOR ve de vuelta la credencial de la identidad B.
+fn echo_target_server() -> Server {
+    serve(|req| http("200 OK", "", req))
+}
+
+struct Env {
+    dir: TempDir,
+    port: u16,
+}
+
+impl Env {
+    fn new(port: u16, with_auth: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = if with_auth {
+            format!(
+                "[target.auth.identity_a]\ntype = \"bearer\"\nvalue = \"{SECRET_A}\"\nresource_id = \"r1\"\n\
+                 [target.auth.identity_b]\ntype = \"bearer\"\nvalue = \"{SECRET_B}\"\nresource_id = \"r2\"\n"
+            )
+        } else {
+            String::new()
+        };
+        std::fs::write(
+            dir.path().join("targets.toml"),
+            format!(
+                "[[target]]\nurl = \"http://127.0.0.1:{port}\"\nowner = true\nallow_private = true\n\
+                 allowed_methods = [\"GET\", \"OPTIONS\"]\n{auth}"
+            ),
+        )
+        .unwrap();
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("catalog.toml"),
+            dir.path().join("catalog.toml"),
+        )
+        .unwrap();
+        Self { dir, port }
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn report(&self) -> PathBuf {
+        self.dir.path().join("reporte.md")
+    }
+
+    fn scan(&self, target: &str, extra: &[&str], envs: &[(&str, &str)]) -> Output {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_centinela"));
+        c.current_dir(self.dir.path())
+            .args(["scan", "--target", target])
+            .args(extra)
+            .env_remove("CENTINELA_LLM_CMD")
+            .env_remove("CENTINELA_LLM_KEY")
+            .env_remove("CENTINELA_TEST_FORCE_ID_MISMATCH")
+            .stdin(Stdio::null());
+        for (k, v) in envs {
+            c.env(k, v);
+        }
+        c.output().unwrap()
+    }
+
+    /// Comando portable que imprime un archivo con la respuesta del LLM.
+    fn cmd_printing(&self, content: &str) -> String {
+        let p = self.dir.path().join("llm_resp.txt");
+        std::fs::write(&p, content).unwrap();
+        if cfg!(windows) {
+            format!("type \"{}\"", p.display())
+        } else {
+            format!("cat \"{}\"", p.display())
+        }
+    }
+}
+
+fn out(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+fn err(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+fn code(o: &Output) -> i32 {
+    o.status.code().unwrap()
+}
+
+#[test]
+fn unauthorized_target_exits_1_without_requests() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let o = env.scan("http://127.0.0.1:1", &["--yes"], &[]);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(err(&o).contains("target no autorizado"));
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn missing_targets_file_exits_1_with_hint() {
+    let env = Env::new(1, false);
+    std::fs::remove_file(env.dir.path().join("targets.toml")).unwrap();
+    let o = env.scan("http://127.0.0.1:1", &["--yes"], &[]);
+    assert_eq!(code(&o), 1);
+    assert!(err(&o).contains("targets.toml"));
+}
+
+#[test]
+fn no_tty_and_no_yes_exits_2_without_requests() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let o = env.scan(&env.url(), &[], &[]);
+    assert_eq!(code(&o), 2, "{}", err(&o));
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+    assert!(!env.report().exists());
+}
+
+#[test]
+fn dry_run_prints_plan_and_sends_nothing() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let o = env.scan(&env.url(), &["--dry-run"], &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(out(&o).contains("headers-csp-value"));
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+    assert!(!env.report().exists());
+}
+
+#[test]
+fn successful_run_with_cmd_llm() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let cmd = env.cmd_printing(&format!("Aquí va:\n```json\n{GOOD_VERDICTS}\n```"));
+    let o = env.scan(&env.url(), &["--yes", "--llm-cmd", &cmd], &[]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    let stdout = out(&o);
+    assert!(stdout.contains("[1/5] headers-csp-value... OK"), "{stdout}");
+    assert!(
+        stdout.contains("1 confirmed, 1 needs_review, 1 likely_fp, 2 NotRun"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("ADVERTENCIA"));
+    let report = std::fs::read_to_string(env.report()).unwrap();
+    for id in [
+        "headers-csp-value#1",
+        "cors-reflected-credentials#1",
+        "auth-bypass-admin#1",
+        "idor-second-identity#1",
+        "legacy-probe-disabled#1",
+    ] {
+        assert!(report.contains(id), "falta {id}");
+    }
+    assert!(report.contains("llm"));
+}
+
+#[test]
+fn failing_llm_command_degrades_with_warning_and_exit_0() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let o = env.scan(&env.url(), &["--yes", "--llm-cmd", "exit 5"], &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(out(&o).contains("ADVERTENCIA: triaje degradado"));
+    let report = std::fs::read_to_string(env.report()).unwrap();
+    assert!(report.contains("needs_review"));
+    assert!(report.contains("llm_unavailable"));
+}
+
+#[test]
+fn hanging_llm_command_times_out_and_degrades() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let hang = if cfg!(windows) {
+        "ping -n 6 127.0.0.1 >nul"
+    } else {
+        "sleep 5"
+    };
+    let o = env.scan(
+        &env.url(),
+        &["--yes", "--llm-cmd", hang],
+        &[("CENTINELA_TEST_LLM_TIMEOUT_MS", "500")],
+    );
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(out(&o).contains("timeout"), "{}", out(&o));
+    assert!(std::fs::read_to_string(env.report())
+        .unwrap()
+        .contains("llm_unavailable"));
+}
+
+#[test]
+fn no_llm_configured_runs_scan_with_explicit_notice() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let o = env.scan(&env.url(), &["--yes"], &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(out(&o).contains("sin LLM configurado; usa --llm-cmd o --llm-url"));
+    assert!(env.report().exists());
+}
+
+#[test]
+fn llm_response_with_extra_severity_field_is_degraded_invalid() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let bad = r#"{"verdicts":[{"finding_id":"headers-csp-value#1","label":"confirmed","rationale":"x","severity":"low"}]}"#;
+    let cmd = env.cmd_printing(bad);
+    let o = env.scan(&env.url(), &["--yes", "--llm-cmd", &cmd], &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(out(&o).contains("ADVERTENCIA"));
+    let report = std::fs::read_to_string(env.report()).unwrap();
+    assert!(report.contains("degraded (invalid)"), "{report}");
+    assert!(!report.contains("- Etiqueta: confirmed"));
+}
+
+#[test]
+fn llm_cmd_and_llm_url_together_is_a_usage_error() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let o = env.scan(
+        &env.url(),
+        &[
+            "--yes",
+            "--llm-cmd",
+            "x",
+            "--llm-url",
+            "http://x",
+            "--llm-model",
+            "m",
+        ],
+        &[],
+    );
+    assert_eq!(code(&o), 2);
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn forced_id_mismatch_exits_3_and_writes_no_report() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let cmd = env.cmd_printing(GOOD_VERDICTS);
+    let o = env.scan(
+        &env.url(),
+        &["--yes", "--llm-cmd", &cmd],
+        &[("CENTINELA_TEST_FORCE_ID_MISMATCH", "1")],
+    );
+    assert_eq!(code(&o), 3, "{}{}", out(&o), err(&o));
+    assert!(!env.report().exists());
+    assert!(!env.dir.path().join("reporte.md.tmp").exists());
+}
+
+#[test]
+fn http_backend_with_key_sends_bearer_and_no_secrets_leak_anywhere() {
+    let t = echo_target_server();
+    let env = Env::new(t.port, true);
+    let completion =
+        serde_json::json!({"choices":[{"message":{"content": GOOD_VERDICTS}}]}).to_string();
+    let llm = serve(move |_| http("200 OK", "", &completion));
+    let llm_url = format!("http://127.0.0.1:{}/v1/chat/completions", llm.port);
+    let o = env.scan(
+        &env.url(),
+        &["--yes", "--llm-url", &llm_url, "--llm-model", "m"],
+        &[("CENTINELA_LLM_KEY", KEY)],
+    );
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+
+    // El objetivo recibió la credencial B (la prueba IDOR corrió) y la devolvió en el eco.
+    assert!(t.seen.lock().unwrap().iter().any(|r| r.contains(SECRET_B)));
+
+    let seen = llm.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let req = &seen[0];
+    assert!(req
+        .to_ascii_lowercase()
+        .contains(&format!("authorization: bearer {KEY}")));
+    let body = req.split("\r\n\r\n").nth(1).unwrap();
+    for secret in [SECRET_A, SECRET_B, KEY] {
+        assert!(!body.contains(secret), "el prompt filtra {secret}");
+    }
+    assert!(!body.contains("severity"));
+
+    let report = std::fs::read_to_string(env.report()).unwrap();
+    for secret in [SECRET_A, SECRET_B, KEY] {
+        for (name, text) in [
+            ("stdout", out(&o)),
+            ("stderr", err(&o)),
+            ("reporte", report.clone()),
+        ] {
+            assert!(!text.contains(secret), "{name} filtra {secret}");
+        }
+    }
+}
+
+#[test]
+fn http_backend_without_key_sends_no_authorization() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let completion =
+        serde_json::json!({"choices":[{"message":{"content": GOOD_VERDICTS}}]}).to_string();
+    let llm = serve(move |_| http("200 OK", "", &completion));
+    let llm_url = format!("http://127.0.0.1:{}/v1/chat/completions", llm.port);
+    let o = env.scan(
+        &env.url(),
+        &["--yes", "--llm-url", &llm_url, "--llm-model", "m"],
+        &[],
+    );
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    let seen = llm.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(!seen[0].to_ascii_lowercase().contains("authorization"));
+}

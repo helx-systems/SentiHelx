@@ -1,7 +1,6 @@
 //! Triaje LLM: parseo de la respuesta, merge contra el scan y aserción de IDs
 //! (specs/02_TRD.md §2, specs/05_BACKEND_SCHEMA.md §3, specs/06_GATES.md G3.1-G3.3).
 //! Sin HTTP aquí: el cliente del LLM llega en una tarea posterior.
-#![allow(dead_code)]
 
 use std::collections::HashSet;
 use std::fmt;

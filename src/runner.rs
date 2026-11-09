@@ -2,7 +2,6 @@
 //!
 //! Secuencial y bloqueante. DNS resuelto una vez (`resolve_target`) y fijado en el cliente;
 //! sin redirects, sin proxy de entorno, body con tope de 1 MB, TLS siempre verificado.
-#![allow(dead_code)]
 
 use std::fmt;
 use std::io::Read;

@@ -1,5 +1,4 @@
 //! Render del reporte Markdown y escritura atómica (TRD §3, G4.2).
-#![allow(dead_code)]
 
 use crate::redact::strip_ansi;
 use crate::types::{DegradedReason, Finding, Label, Severity, Source, Status, Verdict};
