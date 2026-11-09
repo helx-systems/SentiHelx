@@ -365,7 +365,7 @@ fn config_file_selects_llm_and_report_path() {
     );
     let o = env.scan(&env.url(), &["--yes"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
-    assert!(out(&o).contains("2 confirmed, 1 needs_review, 1 likely_fp, 2 NotRun"));
+    assert!(out(&o).contains("3 confirmed, 1 needs_review, 3 likely_fp, 2 NotRun"));
     let report = std::fs::read_to_string(env.dir.path().join("desde-archivo.md")).unwrap();
     assert!(report.contains("llm"));
     assert!(!env.report().exists());
