@@ -409,3 +409,167 @@ fn http_backend_without_key_sends_no_authorization() {
     assert_eq!(seen.len(), 1);
     assert!(!seen[0].to_ascii_lowercase().contains("authorization"));
 }
+
+// ---- centinela eval ----
+
+fn example_blocks() -> Vec<String> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("expected.example.toml");
+    let src = std::fs::read_to_string(path).unwrap();
+    src.split("[[entry]]")
+        .skip(1)
+        .map(|b| format!("[[entry]]{b}"))
+        .collect()
+}
+
+struct EvalEnv {
+    dir: TempDir,
+}
+
+impl EvalEnv {
+    /// `keep` decide, por línea `id = "..."`, qué entradas del ejemplo sintético entran en expected.toml.
+    fn new(keep: impl Fn(&str) -> bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let body: String = example_blocks()
+            .into_iter()
+            .filter(|b| keep(b.lines().nth(1).unwrap()))
+            .collect();
+        std::fs::write(dir.path().join("expected.toml"), body).unwrap();
+        Self { dir }
+    }
+
+    fn eval(&self, extra: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_centinela"))
+            .current_dir(self.dir.path())
+            .arg("eval")
+            .args(extra)
+            .env_remove("CENTINELA_LLM_CMD")
+            .env_remove("CENTINELA_LLM_KEY")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    fn cmd_printing(&self, content: &str) -> String {
+        let p = self.dir.path().join("llm_resp.txt");
+        std::fs::write(&p, content).unwrap();
+        if cfg!(windows) {
+            format!("type \"{}\"", p.display())
+        } else {
+            format!("cat \"{}\"", p.display())
+        }
+    }
+}
+
+/// LLM fixture: confirma ej-h01..h09 y ej-h11 (un FP), deja ej-h10 en needs_review, el resto likely_fp.
+fn eval_llm_response() -> String {
+    let items: Vec<String> = (1..=20)
+        .map(|n| {
+            let label = match n {
+                1..=9 | 11 => "confirmed",
+                10 => "needs_review",
+                _ => "likely_fp",
+            };
+            format!(r#"{{"finding_id":"ej-h{n:02}","label":"{label}","rationale":"fixture"}}"#)
+        })
+        .collect();
+    format!(r#"{{"verdicts":[{}]}}"#, items.join(","))
+}
+
+#[test]
+fn eval_valid_fixture_reports_both_figures_with_intervals_and_hash() {
+    // Sin targets.toml ni catalog.toml en el directorio: eval no los pide.
+    let env = EvalEnv::new(|_| true);
+    let cmd = env.cmd_printing(&eval_llm_response());
+    let outp = env.dir.path().join("eval.md");
+    let o = env.eval(&["--llm-cmd", &cmd, "--out", outp.to_str().unwrap()]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    let s = out(&o);
+    // LLM: TP=9 FP=1 FN=1 -> 9/10 en precisión y recall. Baseline: TP=8 FP=2 FN=2 -> 8/10.
+    // Referencias exactas (bisección binomial en Python): 9/10 [0.5550, 0.9975], 8/10 [0.4439, 0.9748].
+    assert_eq!(s.matches("[0.5550, 0.9975]").count(), 2, "{s}");
+    assert_eq!(s.matches("[0.4439, 0.9748]").count(), 2, "{s}");
+    let line = s
+        .lines()
+        .find(|l| l.contains("Hash SHA-256"))
+        .expect("falta el hash");
+    let hash = line.split('`').nth(1).unwrap();
+    assert_eq!(hash.len(), 64);
+    assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(s.contains("ej-c01"), "calibration se lista aparte: {s}");
+    let file = std::fs::read_to_string(&outp).unwrap();
+    assert!(file.contains(hash) && file.contains("[0.5550, 0.9975]"));
+}
+
+#[test]
+fn eval_never_prints_entry_evidence_or_secrets() {
+    let env = EvalEnv::new(|_| true);
+    let p = env.dir.path().join("expected.toml");
+    let src = std::fs::read_to_string(&p)
+        .unwrap()
+        .replace("HTTP 200 (sintetico, ej-c01)", SECRET_A);
+    assert!(src.contains(SECRET_A));
+    std::fs::write(&p, src).unwrap();
+    let cmd = env.cmd_printing(&eval_llm_response());
+    let o = env.eval(&["--llm-cmd", &cmd]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    assert!(!out(&o).contains(SECRET_A) && !err(&o).contains(SECRET_A));
+}
+
+#[test]
+fn eval_holdout_of_15_aborts_before_calling_the_llm() {
+    let env = EvalEnv::new(|id| {
+        !(id.contains("ej-h16")
+            || id.contains("ej-h17")
+            || id.contains("ej-h18")
+            || id.contains("ej-h19")
+            || id.contains("ej-h20"))
+    });
+    let o = env.eval(&["--llm-cmd", "exit 7"]);
+    assert_eq!(code(&o), 1);
+    let e = err(&o);
+    assert!(e.contains("exactamente 20 entradas y tiene 15"), "{e}");
+    assert!(!e.contains("LLM"), "no debía llamar al LLM: {e}");
+}
+
+#[test]
+fn eval_calibration_of_12_aborts_before_calling_the_llm() {
+    let env = EvalEnv::new(|_| true);
+    let p = env.dir.path().join("expected.toml");
+    let mut src = std::fs::read_to_string(&p).unwrap();
+    for n in 11..=12 {
+        src.push_str(&format!(
+            "\n[[entry]]\nid = \"ej-c{n}\"\nsplit = \"calibration\"\ntruth = \"confirmed\"\ntest_id = \"t\"\ncategory = \"c\"\nrequest = \"r\"\nresponse = \"r\"\nevidence = \"OK\"\n"
+        ));
+    }
+    std::fs::write(&p, src).unwrap();
+    let o = env.eval(&["--llm-cmd", "exit 7"]);
+    assert_eq!(code(&o), 1);
+    let e = err(&o);
+    assert!(e.contains("como máximo 10 entradas y tiene 12"), "{e}");
+    assert!(!e.contains("LLM"), "{e}");
+}
+
+#[test]
+fn eval_without_llm_is_a_usage_error() {
+    let env = EvalEnv::new(|_| true);
+    let o = env.eval(&[]);
+    assert_eq!(code(&o), 1);
+    assert!(err(&o).contains("eval requiere un LLM"), "{}", err(&o));
+}
+
+#[test]
+fn eval_missing_expected_file_exits_1() {
+    let env = EvalEnv::new(|_| true);
+    let o = env.eval(&["--expected", "no-existe.toml", "--llm-cmd", "exit 7"]);
+    assert_eq!(code(&o), 1);
+    assert!(err(&o).contains("no se pudo leer no-existe.toml"));
+}
+
+#[test]
+fn eval_invalid_llm_output_aborts_without_figures() {
+    let env = EvalEnv::new(|_| true);
+    let cmd = env.cmd_printing(r#"{"verdicts":[],"severity":"high"}"#);
+    let o = env.eval(&["--llm-cmd", &cmd]);
+    assert_eq!(code(&o), 1);
+    assert!(!out(&o).contains("precisión"));
+}

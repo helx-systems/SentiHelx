@@ -35,3 +35,16 @@ centinela scan --target <url> --llm-url http://localhost:11434/v1/chat/completio
 ```
 
 `--llm-cmd` y `--llm-url` son excluyentes. El comando lo define solo el operador.
+
+## Evaluación del triaje (`centinela eval`)
+
+Mide precisión y recall del triaje LLM contra un baseline heurístico ("la evidencia contiene `VULNERABLE`") sobre un holdout de verdad conocida. No usa `targets.toml` ni pide confirmación; exige un LLM (mismos flags que `scan`).
+
+```
+centinela eval --llm-cmd "claude -p" [--expected expected.toml] [--out eval.md]
+```
+
+- `expected.toml` (fuera de git) lleva por `[[entry]]`: `id`, `split` (`calibration`|`holdout`), `truth` (`confirmed`|`likely_fp`, etiquetada a mano, no por el LLM) y el snapshot ya redactado del hallazgo: `test_id`, `category`, `request`, `response`, `evidence`. Campos desconocidos se rechazan. Formato de referencia con datos SINTÉTICOS: `expected.example.toml`.
+- Aborta con exit 1 antes de llamar al LLM si el holdout no tiene exactamente 20 entradas, si `calibration` tiene más de 10 o si hay ids repetidos. `calibration` no entra en la cifra: solo se lista aparte.
+- Clase positiva = `confirmed`; `needs_review` y los veredictos degradados cuentan como NO confirmed. Denominador 0 imprime `n/a (sin casos)`.
+- El reporte (stdout y `--out`, escritura atómica) trae precisión y recall del LLM y del baseline, cada cifra con su intervalo de Clopper-Pearson 95%, y el hash SHA-256 del prompt congelado. Un lote del LLM caído o fuera de esquema aborta sin cifras.

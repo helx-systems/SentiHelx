@@ -1,4 +1,5 @@
 mod config;
+mod eval;
 mod llm;
 mod redact;
 mod report;
@@ -56,6 +57,19 @@ struct Cli {
 enum Command {
     /// Corre el catálogo contra un target autorizado y genera el reporte
     Scan(ScanArgs),
+    /// Mide precisión/recall del triaje contra el fixture expected.toml (no valida targets.toml)
+    Eval(EvalArgs),
+}
+
+#[derive(Args)]
+struct EvalArgs {
+    #[arg(long, default_value = "expected.toml")]
+    expected: PathBuf,
+    /// Además de stdout, escribe el reporte (atómico) en esta ruta
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[command(flatten)]
+    llm: LlmArgs,
 }
 
 #[derive(Args)]
@@ -75,6 +89,13 @@ struct ScanArgs {
     catalog: PathBuf,
     #[arg(long, default_value = "reporte.md")]
     report: PathBuf,
+    #[command(flatten)]
+    llm: LlmArgs,
+}
+
+/// Selección de backend LLM compartida por `scan` y `eval`.
+#[derive(Args)]
+struct LlmArgs {
     /// Comando del LLM (prompt por stdin, respuesta por stdout), p. ej. `claude -p`
     #[arg(long, env = "CENTINELA_LLM_CMD", conflicts_with_all = ["llm_url", "llm_model"])]
     llm_cmd: Option<String>,
@@ -85,7 +106,7 @@ struct ScanArgs {
     llm_model: Option<String>,
 }
 
-impl ScanArgs {
+impl LlmArgs {
     /// `None` = sin LLM configurado (no es error). La key HTTP es opcional y solo viene del entorno.
     fn backend(&self) -> Option<Backend> {
         match (&self.llm_cmd, &self.llm_url, &self.llm_model) {
@@ -125,6 +146,7 @@ fn main() -> ExitCode {
     }
     let result = match cli.command {
         Command::Scan(args) => scan(&args),
+        Command::Eval(args) => run_eval(&args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -189,7 +211,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     print_progress(&findings);
 
     #[allow(unused_mut)] // solo se muta en debug (hook de test)
-    let (mut outcome, llm_failure) = triage_findings(&findings, args.backend().as_ref());
+    let (mut outcome, llm_failure) = triage_findings(&findings, args.llm.backend().as_ref());
     #[cfg(debug_assertions)]
     if std::env::var("CENTINELA_TEST_FORCE_ID_MISMATCH").as_deref() == Ok("1") {
         outcome.verdicts.pop(); // simula un bug de merge: solo para el test de exit 3
@@ -223,6 +245,39 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     }
     println!("{}", summary(&findings, &outcome.verdicts));
     println!("Reporte: {}", args.report.display());
+    Ok(())
+}
+
+fn run_eval(args: &EvalArgs) -> Result<(), CliError> {
+    let src = std::fs::read_to_string(&args.expected).map_err(|e| {
+        CliError::new(
+            EXIT_CONFIG,
+            format!("no se pudo leer {}: {e}", args.expected.display()),
+        )
+    })?;
+    let fixture = eval::load(&src)
+        .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", args.expected.display())))?;
+    let backend = args.llm.backend().ok_or_else(|| {
+        CliError::new(
+            EXIT_CONFIG,
+            "eval requiere un LLM: usa --llm-cmd o --llm-url con --llm-model",
+        )
+    })?;
+    println!("Evaluando el holdout con 1 llamada al LLM...");
+    let evaluation = eval::run(&fixture, Some(&backend), llm_timeout())
+        .map_err(|e| CliError::new(EXIT_CONFIG, e))?;
+    let report = eval::render(&evaluation).map_err(|e| CliError::new(EXIT_CONFIG, e))?;
+    if let Some(path) = &args.out {
+        AtomicFileWriter { path: path.clone() }
+            .write_report(&report)
+            .map_err(|e| {
+                CliError::new(
+                    EXIT_CONFIG,
+                    format!("no se pudo escribir {}: {e}", path.display()),
+                )
+            })?;
+    }
+    println!("{report}");
     Ok(())
 }
 
