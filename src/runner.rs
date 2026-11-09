@@ -331,7 +331,8 @@ impl<'a> Ctx<'a> {
 
     fn dispatch(&self, t: &TestDef, now: &str, log: &mut Log) -> Result<String, Stop> {
         match t.check.as_str() {
-            "csp_no_unsafe_inline" => self.csp(t, log),
+            "csp_script_unsafe_inline" => self.csp(t, log, true),
+            "csp_style_unsafe_inline" => self.csp(t, log, false),
             "cors_matrix" => self.cors(t, log),
             "auth_bypass_baseline" => self.auth_bypass(t, log),
             "idor_cross_identity" => self.idor(t, now, log),
@@ -339,25 +340,53 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    fn csp(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
+    /// Un check por prueba: `exec` registra el request en el `Log` de cada una, así que cada check hace su
+    /// propio GET.
+    // ponytail: dos GET / por corrida (script y style); techo: 1 request de más. Mejora: cachear Resp en Ctx.
+    fn csp(&self, t: &TestDef, log: &mut Log, script: bool) -> Result<String, Stop> {
         let r = self.exec(log, &t.method, path_of(t)?, vec![])?;
-        let mut policies = r.headers_named("content-security-policy").peekable();
-        if policies.peek().is_none() {
-            return Ok("VULNERABLE: falta el header Content-Security-Policy".into());
+        let policies: Vec<&str> = r.headers_named("content-security-policy").collect();
+        if policies.is_empty() {
+            return Ok(if script {
+                "VULNERABLE: falta el header Content-Security-Policy".into()
+            } else {
+                "OK: sin CSP, cubierto por headers-csp-script-unsafe".into()
+            });
         }
+        let (own, kinds): (&str, &[&str]) = if script {
+            ("script-src", &["'unsafe-inline'", "'unsafe-eval'"])
+        } else {
+            ("style-src", &["'unsafe-inline'"])
+        };
         for policy in policies {
-            for directive in policy.split(';') {
-                let mut parts = directive.split_whitespace();
-                let Some(name) = parts.next().map(str::to_ascii_lowercase) else {
-                    continue;
-                };
-                let risky = matches!(name.as_str(), "script-src" | "style-src" | "default-src");
-                if risky && parts.any(|v| v.eq_ignore_ascii_case("'unsafe-inline'")) {
-                    return Ok(format!("VULNERABLE: {name} permite 'unsafe-inline'"));
+            let directive = |name: &str| {
+                policy.split(';').find_map(|d| {
+                    let mut parts = d.split_whitespace();
+                    let n = parts.next()?;
+                    n.eq_ignore_ascii_case(name).then_some(parts)
+                })
+            };
+            // Sin la directiva propia aplica default-src; la primera aparición manda (CSP ignora repetidas).
+            let (name, values) = match directive(own) {
+                Some(v) => (own, v),
+                None => match directive("default-src") {
+                    Some(v) => ("default-src", v),
+                    None if script => {
+                        return Ok("VULNERABLE: la CSP no restringe scripts (sin script-src ni default-src)".into());
+                    }
+                    None => continue,
+                },
+            };
+            for v in values {
+                if let Some(k) = kinds.iter().find(|k| v.eq_ignore_ascii_case(k)) {
+                    return Ok(format!("VULNERABLE: {name} permite {k}"));
                 }
             }
         }
-        Ok("OK: la CSP no permite 'unsafe-inline' en script-src/style-src/default-src".into())
+        Ok(format!(
+            "OK: la CSP no permite {} en {own}/default-src",
+            kinds.join(" ni ")
+        ))
     }
 
     fn cors(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
@@ -614,30 +643,73 @@ mod tests {
         run(&catalog(check, method, path_line), &t, fx.addr, NOW).remove(0)
     }
 
-    fn csp_with(value: Option<&'static str>) -> Finding {
+    fn csp_with(check: &str, value: Option<&'static str>) -> Finding {
         let fx = spawn(move |_| match value {
             Some(v) => reply(200, &[("Content-Security-Policy", v)], "ok"),
             None => reply(200, &[], "ok"),
         });
-        run_one("csp_no_unsafe_inline", "GET", "path = \"/\"", &fx, None)
+        run_one(check, "GET", "path = \"/\"", &fx, None)
+    }
+
+    const SCRIPT: &str = "csp_script_unsafe_inline";
+    const STYLE: &str = "csp_style_unsafe_inline";
+
+    /// (script vulnerable, style vulnerable) para una CSP dada.
+    fn csp_pair(value: Option<&'static str>) -> (bool, bool) {
+        let (a, b) = (csp_with(SCRIPT, value), csp_with(STYLE, value));
+        assert_eq!((&a.status, &b.status), (&Status::Ran, &Status::Ran));
+        (
+            a.evidence.starts_with("VULNERABLE"),
+            b.evidence.starts_with("VULNERABLE"),
+        )
     }
 
     #[test]
-    fn runner_csp_unsafe_inline_es_hallazgo() {
-        let f = csp_with(Some(
-            "default-src 'self'; script-src 'self' 'UNSAFE-INLINE'",
-        ));
-        assert_eq!(f.status, Status::Ran);
-        assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
+    fn runner_csp_script_inseguro_solo_marca_script() {
+        assert_eq!(
+            csp_pair(Some(
+                "default-src 'self'; script-src 'self' 'UNSAFE-INLINE'"
+            )),
+            (true, false)
+        );
+        assert_eq!(
+            csp_pair(Some("script-src 'self' 'unsafe-eval'")),
+            (true, false)
+        );
     }
 
     #[test]
-    fn runner_csp_ausente_es_hallazgo_y_estricta_no() {
-        assert!(csp_with(None).evidence.starts_with("VULNERABLE"));
-        let ok = csp_with(Some(
-            "default-src 'self'; style-src-attr 'unsafe-inline'; script-src 'self'",
-        ));
-        assert!(ok.evidence.starts_with("OK"), "{}", ok.evidence);
+    fn runner_csp_style_inseguro_solo_marca_style() {
+        // helx.page: script estricto, style con unsafe-inline.
+        assert_eq!(
+            csp_pair(Some("script-src 'self'; style-src 'self' 'unsafe-inline'")),
+            (false, true)
+        );
+    }
+
+    #[test]
+    fn runner_csp_estricta_ambas_ok() {
+        let strict = "default-src 'self'; style-src-attr 'unsafe-inline'; script-src 'self'";
+        assert_eq!(csp_pair(Some(strict)), (false, false));
+        let f = csp_with(SCRIPT, Some(strict));
+        assert!(f.evidence.starts_with("OK"), "{}", f.evidence);
+    }
+
+    #[test]
+    fn runner_csp_ausente_script_vulnerable_y_style_ok_cubierto() {
+        assert_eq!(csp_pair(None), (true, false));
+        let f = csp_with(STYLE, None);
+        assert_eq!(
+            f.evidence,
+            "OK: sin CSP, cubierto por headers-csp-script-unsafe"
+        );
+    }
+
+    #[test]
+    fn runner_csp_default_src_inseguro_sin_directiva_propia() {
+        assert_eq!(csp_pair(Some("default-src 'unsafe-inline'")), (true, true));
+        // sin script-src ni default-src los scripts no estan restringidos; style no es hallazgo
+        assert_eq!(csp_pair(Some("frame-ancestors 'self'")), (true, false));
     }
 
     fn cors_fixture(vulnerable: bool) -> Fixture {
@@ -784,7 +856,7 @@ mod tests {
     #[test]
     fn runner_429_es_degraded() {
         let fx = spawn(|_| reply(429, &[], "slow down"));
-        let f = run_one("csp_no_unsafe_inline", "GET", "path = \"/\"", &fx, None);
+        let f = run_one("csp_script_unsafe_inline", "GET", "path = \"/\"", &fx, None);
         assert!(matches!(f.status, Status::Degraded(_)), "{:?}", f.status);
     }
 
@@ -799,8 +871,8 @@ mod tests {
         });
         let t = target(format!("http://{}", hang.addr), None);
         let cat = load_catalog(
-            "[[test]]\nid=\"a\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/\"\ncheck=\"csp_no_unsafe_inline\"\n\
-             [[test]]\nid=\"b\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/x\"\ncheck=\"csp_no_unsafe_inline\"\n",
+            "[[test]]\nid=\"a\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/\"\ncheck=\"csp_script_unsafe_inline\"\n\
+             [[test]]\nid=\"b\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/x\"\ncheck=\"csp_script_unsafe_inline\"\n",
         )
         .unwrap();
         let out = run_with_timeout(&cat, &t, hang.addr, NOW, Duration::from_millis(300));
@@ -815,7 +887,13 @@ mod tests {
     #[test]
     fn runner_metodo_no_permitido_no_llega_al_servidor() {
         let fx = spawn(|_| reply(200, &[], "x"));
-        let f = run_one("csp_no_unsafe_inline", "DELETE", "path = \"/\"", &fx, None);
+        let f = run_one(
+            "csp_script_unsafe_inline",
+            "DELETE",
+            "path = \"/\"",
+            &fx,
+            None,
+        );
         assert_eq!(f.status, Status::NotRun("método no permitido".into()));
         assert_eq!(fx.hits(), 0);
     }
@@ -826,7 +904,13 @@ mod tests {
         let loc = format!("http://{}/landing", dest.addr);
         let loc2 = loc.clone();
         let src = spawn(move |_| reply(302, &[("Location", &loc2)], ""));
-        let f = run_one("csp_no_unsafe_inline", "GET", "path = \"/\"", &src, None);
+        let f = run_one(
+            "csp_script_unsafe_inline",
+            "GET",
+            "path = \"/\"",
+            &src,
+            None,
+        );
         assert_eq!(dest.hits(), 0);
         assert!(f.evidence.contains(&loc), "{}", f.evidence);
     }
@@ -848,7 +932,7 @@ mod tests {
         }
         let t = target(format!("http://pinned.invalid:{}", real.addr.port()), None);
         let f = run(
-            &catalog("csp_no_unsafe_inline", "GET", "path = \"/\""),
+            &catalog("csp_script_unsafe_inline", "GET", "path = \"/\""),
             &t,
             real.addr,
             NOW,
@@ -876,7 +960,7 @@ mod tests {
         });
         let t = target(format!("http://pinned.invalid:{}", fx.addr.port()), None);
         let f = run(
-            &catalog("csp_no_unsafe_inline", "GET", "path = \"/\""),
+            &catalog("csp_script_unsafe_inline", "GET", "path = \"/\""),
             &t,
             fx.addr,
             NOW,
@@ -931,14 +1015,14 @@ mod tests {
         let cat = load_catalog(include_str!("../catalog.toml")).unwrap();
         let t = target(format!("http://{}", fx.addr), None);
         let out = run(&cat, &t, fx.addr, NOW);
-        assert_eq!(out.len(), 5);
+        assert_eq!(out.len(), 6);
         for (i, f) in out.iter().enumerate() {
             assert_eq!(f.order, i);
             assert_eq!(f.id, format!("{}#1", f.test_id));
         }
-        assert!(matches!(out[4].status, Status::NotRun(_))); // deshabilitada
+        assert!(matches!(out[5].status, Status::NotRun(_))); // deshabilitada
         assert_eq!(
-            out[3].status,
+            out[4].status,
             Status::NotRun("falta segunda identidad".into())
         );
     }

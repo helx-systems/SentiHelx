@@ -15,7 +15,8 @@ const SECRET_B: &str = "SECRET-TOKEN-BBB";
 const KEY: &str = "llm-key-zzz";
 
 const GOOD_VERDICTS: &str = r#"{"verdicts":[
- {"finding_id":"headers-csp-value#1","label":"confirmed","rationale":"CSP ok"},
+ {"finding_id":"headers-csp-script-unsafe#1","label":"confirmed","rationale":"CSP ok"},
+ {"finding_id":"headers-csp-style-unsafe#1","label":"confirmed","rationale":"CSP ok"},
  {"finding_id":"cors-reflected-credentials#1","label":"likely_fp","rationale":"sin reflejo"},
  {"finding_id":"auth-bypass-admin#1","label":"needs_review","rationale":"revisar"}]}"#;
 
@@ -218,7 +219,7 @@ fn dry_run_prints_plan_and_sends_nothing() {
     let env = Env::new(t.port, false);
     let o = env.scan(&env.url(), &["--dry-run"], &[]);
     assert_eq!(code(&o), 0, "{}", err(&o));
-    assert!(out(&o).contains("headers-csp-value"));
+    assert!(out(&o).contains("headers-csp-script-unsafe"));
     assert_eq!(t.hits.load(Ordering::SeqCst), 0);
     assert!(!env.report().exists());
 }
@@ -231,15 +232,19 @@ fn successful_run_with_cmd_llm() {
     let o = env.scan(&env.url(), &["--yes", "--llm-cmd", &cmd], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     let stdout = out(&o);
-    assert!(stdout.contains("[1/5] headers-csp-value... OK"), "{stdout}");
     assert!(
-        stdout.contains("1 confirmed, 1 needs_review, 1 likely_fp, 2 NotRun"),
+        stdout.contains("[1/6] headers-csp-script-unsafe... OK"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("2 confirmed, 1 needs_review, 1 likely_fp, 2 NotRun"),
         "{stdout}"
     );
     assert!(!stdout.contains("ADVERTENCIA"));
     let report = std::fs::read_to_string(env.report()).unwrap();
     for id in [
-        "headers-csp-value#1",
+        "headers-csp-script-unsafe#1",
+        "headers-csp-style-unsafe#1",
         "cors-reflected-credentials#1",
         "auth-bypass-admin#1",
         "idor-second-identity#1",
@@ -297,7 +302,7 @@ fn no_llm_configured_runs_scan_with_explicit_notice() {
 fn llm_response_with_extra_severity_field_is_degraded_invalid() {
     let t = target_server();
     let env = Env::new(t.port, false);
-    let bad = r#"{"verdicts":[{"finding_id":"headers-csp-value#1","label":"confirmed","rationale":"x","severity":"low"}]}"#;
+    let bad = r#"{"verdicts":[{"finding_id":"headers-csp-script-unsafe#1","label":"confirmed","rationale":"x","severity":"low"}]}"#;
     let cmd = env.cmd_printing(bad);
     let o = env.scan(&env.url(), &["--yes", "--llm-cmd", &cmd], &[]);
     assert_eq!(code(&o), 0, "{}", err(&o));
