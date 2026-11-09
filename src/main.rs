@@ -20,8 +20,8 @@ use crate::config::{Catalog, Target};
 use crate::llm::Backend;
 use crate::redact::strip_ansi;
 use crate::report::{render_report, AtomicFileWriter, ReportWriter};
-use crate::triage::TriageError;
-use crate::types::{DegradedReason, Finding, Label, Source, Status, Verdict};
+use crate::triage::LlmFailure;
+use crate::types::{Finding, Label, Source, Status, Verdict};
 
 const LLM_TIMEOUT: Duration = Duration::from_secs(50);
 
@@ -298,9 +298,8 @@ fn print_progress(findings: &[Finding]) {
     }
 }
 
-/// Triaje en una llamada. Devuelve el merge y, si el LLM no se pudo usar por red/clave/timeout,
-/// la causa. ponytail: `triage::merge` marca todo error como Degraded(Invalid); aquí se reetiqueta
-/// a LlmUnavailable cuando el fallo fue de transporte, sin tocar triage.rs.
+/// Triaje en una llamada. Devuelve el merge y, si el LLM no se pudo usar, la causa.
+/// `merge` decide la etiqueta (transporte vs respuesta inválida).
 fn triage_findings(
     findings: &[Finding],
     backend: Option<&Backend>,
@@ -318,24 +317,11 @@ fn triage_findings(
             );
         }
     }
-    match llm::call_triage(backend, &request, llm_timeout()) {
-        Ok(text) => {
-            let parsed = triage::parse_llm_response(&text);
-            let why = parsed.as_ref().err().map(|e| e.to_string());
-            (triage::merge(findings, parsed), why)
-        }
-        Err(e) => {
-            let why = e.to_string();
-            let mut outcome = triage::merge(findings, Err(TriageError::Parse(why.clone())));
-            for v in &mut outcome.verdicts {
-                if v.source == Source::Degraded(DegradedReason::Invalid) {
-                    v.source = Source::LlmUnavailable;
-                    v.rationale = format!("triaje no disponible: {why}");
-                }
-            }
-            (outcome, Some(why))
-        }
-    }
+    let llm = llm::call_triage(backend, &request, llm_timeout())
+        .map_err(LlmFailure::from)
+        .and_then(|text| triage::parse_llm_result(&text));
+    let why = llm.as_ref().err().map(|f| f.reason().to_owned());
+    (triage::merge(findings, llm), why)
 }
 
 fn summary(findings: &[Finding], verdicts: &[Verdict]) -> String {
