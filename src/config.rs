@@ -323,7 +323,7 @@ allowed_methods = ["GET", "HEAD", "OPTIONS"]
     #[test]
     fn config_catalogo_real_carga() {
         let cat = load_catalog(CATALOG).expect("catalog.toml debe ser válido");
-        assert_eq!(cat.tests.len(), 6);
+        assert_eq!(cat.tests.len(), 9);
         let disabled: Vec<_> = cat.tests.iter().filter(|t| !t.enabled).collect();
         assert_eq!(disabled.len(), 1);
         assert!(disabled[0].reason.is_some());

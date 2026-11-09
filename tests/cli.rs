@@ -18,7 +18,10 @@ const GOOD_VERDICTS: &str = r#"{"verdicts":[
  {"finding_id":"headers-csp-script-unsafe#1","label":"confirmed","rationale":"CSP ok"},
  {"finding_id":"headers-csp-style-unsafe#1","label":"confirmed","rationale":"CSP ok"},
  {"finding_id":"cors-reflected-credentials#1","label":"likely_fp","rationale":"sin reflejo"},
- {"finding_id":"auth-bypass-admin#1","label":"needs_review","rationale":"revisar"}]}"#;
+ {"finding_id":"auth-bypass-admin#1","label":"needs_review","rationale":"revisar"},
+ {"finding_id":"cookies-flags#1","label":"likely_fp","rationale":"sin cookies"},
+ {"finding_id":"headers-security-basic#1","label":"confirmed","rationale":"faltan cabeceras"},
+ {"finding_id":"exposed-files#1","label":"likely_fp","rationale":"no expuesto"}]}"#;
 
 fn read_request(s: &mut std::net::TcpStream) -> Option<String> {
     let mut got = Vec::new();
@@ -233,11 +236,11 @@ fn successful_run_with_cmd_llm() {
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     let stdout = out(&o);
     assert!(
-        stdout.contains("[1/6] headers-csp-script-unsafe... OK"),
+        stdout.contains("[1/9] headers-csp-script-unsafe... OK"),
         "{stdout}"
     );
     assert!(
-        stdout.contains("2 confirmed, 1 needs_review, 1 likely_fp, 2 NotRun"),
+        stdout.contains("3 confirmed, 1 needs_review, 3 likely_fp, 2 NotRun"),
         "{stdout}"
     );
     assert!(!stdout.contains("ADVERTENCIA"));
@@ -249,6 +252,9 @@ fn successful_run_with_cmd_llm() {
         "auth-bypass-admin#1",
         "idor-second-identity#1",
         "legacy-probe-disabled#1",
+        "cookies-flags#1",
+        "headers-security-basic#1",
+        "exposed-files#1",
     ] {
         assert!(report.contains(id), "falta {id}");
     }

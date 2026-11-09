@@ -51,3 +51,27 @@ path = "/"
 check = "csp_legacy_probe"
 enabled = false
 reason = "reemplazada por headers-csp-script-unsafe y headers-csp-style-unsafe, se deja documentada por qué se descartó"
+
+[[test]]
+id = "cookies-flags"
+category = "cookies"
+severity = "medium"
+method = "GET"
+path = "/"
+check = "cookie_flags"     # Set-Cookie sin HttpOnly o Secure; SameSite ausente solo se anota. Nunca registra valores
+
+[[test]]
+id = "headers-security-basic"
+category = "headers"
+severity = "low"
+method = "GET"
+path = "/"
+check = "security_headers" # falta nosniff, Referrer-Policy, o X-Frame-Options/frame-ancestors
+
+[[test]]
+id = "exposed-files"
+category = "exposure"
+severity = "high"
+method = "GET"
+path = "/"                 # base de las sondas /.git/HEAD y /.env, contra baseline aleatorio, sin seguir redirects
+check = "exposed_files"    # hallazgo solo con 2xx, body distinto del baseline y marcador; el contenido no entra al Finding
