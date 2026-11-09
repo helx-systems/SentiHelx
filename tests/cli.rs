@@ -157,6 +157,10 @@ impl Env {
             .args(extra)
             .env_remove("CENTINELA_LLM_CMD")
             .env_remove("CENTINELA_LLM_KEY")
+            .env_remove("CENTINELA_LLM")
+            .env_remove("CENTINELA_TARGETS")
+            .env_remove("CENTINELA_CATALOG")
+            .env_remove("CENTINELA_REPORT")
             .env_remove("CENTINELA_TEST_FORCE_ID_MISMATCH")
             .stdin(Stdio::null());
         for (k, v) in envs {
@@ -300,7 +304,7 @@ fn no_llm_configured_runs_scan_with_explicit_notice() {
     let env = Env::new(t.port, false);
     let o = env.scan(&env.url(), &["--yes"], &[]);
     assert_eq!(code(&o), 0, "{}", err(&o));
-    assert!(out(&o).contains("sin LLM configurado; usa --llm-cmd o --llm-url"));
+    assert!(out(&o).contains("sin LLM configurado; usa --llm, --llm-cmd o --llm-url"));
     assert!(env.report().exists());
 }
 
@@ -333,6 +337,123 @@ fn llm_cmd_and_llm_url_together_is_a_usage_error() {
             "--llm-model",
             "m",
         ],
+        &[],
+    );
+    assert_eq!(code(&o), 2);
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+}
+
+fn write_config(env: &Env, body: &str) {
+    std::fs::write(env.dir.path().join("centinela.toml"), body).unwrap();
+}
+
+fn toml_str(s: &str) -> String {
+    toml::Value::String(s.to_owned()).to_string()
+}
+
+#[test]
+fn config_file_selects_llm_and_report_path() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let cmd = env.cmd_printing(GOOD_VERDICTS);
+    write_config(
+        &env,
+        &format!(
+            "[llm]\ncmd = {}\n[paths]\nreport = \"desde-archivo.md\"\n",
+            toml_str(&cmd)
+        ),
+    );
+    let o = env.scan(&env.url(), &["--yes"], &[]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    assert!(out(&o).contains("2 confirmed, 1 needs_review, 1 likely_fp, 2 NotRun"));
+    let report = std::fs::read_to_string(env.dir.path().join("desde-archivo.md")).unwrap();
+    assert!(report.contains("llm"));
+    assert!(!env.report().exists());
+}
+
+#[test]
+fn flag_overrides_env_overrides_config_file_paths() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    write_config(&env, "[paths]\nreport = \"archivo.md\"\n");
+    let o = env.scan(
+        &env.url(),
+        &["--yes"],
+        &[("CENTINELA_REPORT", "entorno.md")],
+    );
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    assert!(env.dir.path().join("entorno.md").exists());
+    assert!(!env.dir.path().join("archivo.md").exists());
+    let o = env.scan(
+        &env.url(),
+        &["--yes", "--report", "flag.md"],
+        &[("CENTINELA_REPORT", "entorno.md")],
+    );
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    assert!(env.dir.path().join("flag.md").exists());
+}
+
+#[test]
+fn bad_config_files_exit_1_before_any_request() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    for (body, needle) in [
+        ("[llm]\ncmd = \"x\"\nextra = 1\n", "unknown field"),
+        ("bogus = 1\n", "unknown field"),
+        (
+            "[llm]\nurl = \"http://x\"\nmodel = \"m\"\nkey = \"s3cret\"\n",
+            "CENTINELA_LLM_KEY",
+        ),
+        ("[llm]\npreset = \"claude\"\ncmd = \"x\"\n", "excluyentes"),
+        (
+            "[llm]\npreset = \"ollama:a;b\"\n",
+            "nombre de modelo inválido",
+        ),
+        ("[llm]\n", "sin backend"),
+    ] {
+        write_config(&env, body);
+        let o = env.scan(&env.url(), &["--yes"], &[]);
+        assert_eq!(code(&o), 1, "{body}: {}{}", out(&o), err(&o));
+        assert!(err(&o).contains(needle), "{body}: {}", err(&o));
+        assert!(!err(&o).contains("s3cret"));
+    }
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn missing_explicit_config_exits_1() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let o = env.scan(&env.url(), &["--yes", "--config", "nada.toml"], &[]);
+    assert_eq!(code(&o), 1);
+    assert!(err(&o).contains("nada.toml"));
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn flag_llm_cmd_overrides_broken_cmd_in_config_file() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    write_config(&env, "[llm]\ncmd = \"exit 9\"\n");
+    let cmd = env.cmd_printing(GOOD_VERDICTS);
+    let o = env.scan(&env.url(), &["--yes", "--llm-cmd", &cmd], &[]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    assert!(!out(&o).contains("ADVERTENCIA"));
+}
+
+#[test]
+fn invalid_preset_flag_exits_1_and_preset_conflicts_with_cmd() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let o = env.scan(&env.url(), &["--yes", "--llm", "ollama:x y"], &[]);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(err(&o).contains("nombre de modelo inválido"));
+    let o = env.scan(&env.url(), &["--yes", "--llm", "codex"], &[]);
+    assert_eq!(code(&o), 1);
+    assert!(err(&o).contains("preset desconocido"));
+    let o = env.scan(
+        &env.url(),
+        &["--yes", "--llm", "claude", "--llm-cmd", "x"],
         &[],
     );
     assert_eq!(code(&o), 2);
@@ -450,6 +571,10 @@ impl EvalEnv {
             .args(extra)
             .env_remove("CENTINELA_LLM_CMD")
             .env_remove("CENTINELA_LLM_KEY")
+            .env_remove("CENTINELA_LLM")
+            .env_remove("CENTINELA_TARGETS")
+            .env_remove("CENTINELA_CATALOG")
+            .env_remove("CENTINELA_REPORT")
             .stdin(Stdio::null())
             .output()
             .unwrap()

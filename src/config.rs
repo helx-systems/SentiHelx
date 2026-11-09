@@ -162,7 +162,7 @@ impl std::error::Error for ConfigError {}
 
 /// Usa solo el mensaje y el rango: el `Display` de toml cita fragmentos del archivo,
 /// y en `targets.toml` ese fragmento puede ser un secreto.
-fn toml_err(e: toml::de::Error) -> ConfigError {
+pub(crate) fn toml_err(e: toml::de::Error) -> ConfigError {
     ConfigError::Toml(format!("{} (bytes {:?})", e.message(), e.span()))
 }
 
