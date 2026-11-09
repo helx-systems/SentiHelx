@@ -2,6 +2,7 @@
 mod config;
 mod redact;
 mod report;
+mod runner;
 mod triage;
 mod types;
 

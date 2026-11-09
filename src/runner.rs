@@ -1,0 +1,953 @@
+//! Runner de pruebas HTTP (specs/01_PRD.md §3, specs/02_TRD.md §3; GATES G2.1 y G2.3).
+//!
+//! Secuencial y bloqueante. DNS resuelto una vez (`resolve_target`) y fijado en el cliente;
+//! sin redirects, sin proxy de entorno, body con tope de 1 MB, TLS siempre verificado.
+#![allow(dead_code)]
+
+use std::fmt;
+use std::io::Read;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::time::Duration;
+
+use rand::distributions::Alphanumeric;
+use rand::Rng;
+use reqwest::blocking::Client;
+use reqwest::{redirect, Method, Url};
+
+use crate::config::{self, Catalog, Identity, Target, TestDef};
+use crate::redact;
+use crate::types::{Finding, Status};
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_BODY: u64 = 1024 * 1024;
+const SNIPPET_CHARS: usize = 2000;
+const EVIL_ORIGIN: &str = "https://evil.example";
+const MASK: &str = "[REDACTED]";
+
+#[derive(Debug)]
+pub enum RunnerError {
+    InvalidUrl { url: String, detail: String },
+    Resolve { host: String, detail: String },
+    NoAddress(String),
+    Config(config::ConfigError),
+}
+
+impl fmt::Display for RunnerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidUrl { url, detail } => {
+                write!(f, "URL de target inválida '{url}': {detail}")
+            }
+            Self::Resolve { host, detail } => write!(f, "no se pudo resolver '{host}': {detail}"),
+            Self::NoAddress(host) => write!(f, "'{host}' no resolvió a ninguna IP"),
+            Self::Config(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for RunnerError {}
+
+impl From<config::ConfigError> for RunnerError {
+    fn from(e: config::ConfigError) -> Self {
+        Self::Config(e)
+    }
+}
+
+/// Resuelve el DNS UNA vez, toma la primera IP y la valida. Ningún request sale antes.
+pub fn resolve_target(target: &Target) -> Result<SocketAddr, RunnerError> {
+    let url = Url::parse(&target.url).map_err(|e| RunnerError::InvalidUrl {
+        url: target.url.clone(),
+        detail: e.to_string(),
+    })?;
+    let host = url.host_str().ok_or_else(|| RunnerError::InvalidUrl {
+        url: target.url.clone(),
+        detail: "sin host".into(),
+    })?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| RunnerError::InvalidUrl {
+            url: target.url.clone(),
+            detail: "sin puerto conocido".into(),
+        })?;
+    let addr = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| RunnerError::Resolve {
+            host: host.to_string(),
+            detail: e.to_string(),
+        })?
+        .next()
+        .ok_or_else(|| RunnerError::NoAddress(host.to_string()))?;
+    config::check_target_ip(addr.ip(), target.allow_private)?;
+    Ok(addr)
+}
+
+/// Un hallazgo por prueba del catálogo, en orden. `addr` viene de `resolve_target`: no se re-resuelve.
+pub fn run(
+    catalog: &Catalog,
+    target: &Target,
+    addr: SocketAddr,
+    now_rfc3339: &str,
+) -> Vec<Finding> {
+    run_with_timeout(catalog, target, addr, now_rfc3339, REQUEST_TIMEOUT)
+}
+
+fn run_with_timeout(
+    catalog: &Catalog,
+    target: &Target,
+    addr: SocketAddr,
+    now: &str,
+    timeout: Duration,
+) -> Vec<Finding> {
+    let ctx = Ctx::new(target, addr, timeout);
+    let secrets = secrets(target);
+    catalog
+        .tests
+        .iter()
+        .enumerate()
+        .map(|(order, t)| {
+            let mut log = Log::default();
+            let result = if !t.enabled {
+                Err(Stop::NotRun(t.reason.clone().unwrap_or_default()))
+            } else if !config::method_allowed(target, &t.method) {
+                Err(Stop::NotRun("método no permitido".into()))
+            } else {
+                match &ctx {
+                    Ok(c) => c.dispatch(t, now, &mut log),
+                    Err(msg) => Err(Stop::NotRun(msg.clone())),
+                }
+            };
+            finish(t, order, result, log, &secrets)
+        })
+        .collect()
+}
+
+fn secrets(target: &Target) -> Vec<String> {
+    target
+        .auth
+        .iter()
+        .flat_map(|a| [&a.identity_a, &a.identity_b])
+        .map(|i| i.value.clone())
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
+/// Última barrera: aunque el target repita una credencial en texto plano, no sale en el Finding.
+fn scrub(text: &str, secrets: &[String]) -> String {
+    let mut out = redact::strip_ansi(text);
+    for s in secrets {
+        out = out.replace(s.as_str(), MASK);
+    }
+    out
+}
+
+fn finish(
+    t: &TestDef,
+    order: usize,
+    result: Result<String, Stop>,
+    log: Log,
+    secrets: &[String],
+) -> Finding {
+    let (status, verdict) = match result {
+        Ok(ev) => (Status::Ran, ev),
+        Err(Stop::NotRun(r)) => (Status::NotRun(scrub(&r, secrets)), String::new()),
+        Err(Stop::TimedOut(r)) => (Status::TimedOut(scrub(&r, secrets)), String::new()),
+        Err(Stop::Degraded(r)) => (Status::Degraded(scrub(&r, secrets)), String::new()),
+    };
+    let mut evidence = verdict;
+    for n in &log.notes {
+        if !evidence.is_empty() {
+            evidence.push_str(" | ");
+        }
+        evidence.push_str(n);
+    }
+    Finding {
+        id: format!("{}#1", t.id),
+        test_id: t.id.clone(),
+        category: t.category.clone(),
+        severity: t.severity,
+        order,
+        status,
+        request: scrub(&log.request, secrets),
+        response: scrub(&log.response, secrets),
+        evidence: scrub(&evidence, secrets),
+    }
+}
+
+/// Por qué una prueba no llegó a veredicto.
+enum Stop {
+    NotRun(String),
+    TimedOut(String),
+    Degraded(String),
+}
+
+#[derive(Default)]
+struct Log {
+    request: String,
+    response: String,
+    notes: Vec<String>,
+}
+
+struct Resp {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl Resp {
+    fn header<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        self.headers_named(name).next()
+    }
+
+    fn headers_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.headers
+            .iter()
+            .filter(move |(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn is_2xx(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+}
+
+fn build_client(host: &str, addr: SocketAddr, timeout: Duration) -> Result<Client, String> {
+    Client::builder()
+        .resolve(host, addr)
+        .redirect(redirect::Policy::none())
+        .no_proxy()
+        .timeout(timeout)
+        .build()
+        .map_err(|e| format!("cliente HTTP no construible: {}", e.without_url()))
+}
+
+fn net_err(e: reqwest::Error) -> Stop {
+    if e.is_timeout() {
+        Stop::TimedOut("el request agotó su timeout".into())
+    } else {
+        Stop::NotRun(format!("error de red: {}", e.without_url()))
+    }
+}
+
+/// Un request con lectura del body acotada por `Read::take` (no confía en Content-Length).
+fn fetch(
+    client: &Client,
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+) -> Result<Resp, Stop> {
+    let m = Method::from_bytes(method.to_ascii_uppercase().as_bytes())
+        .map_err(|_| Stop::NotRun(format!("método HTTP inválido '{method}'")))?;
+    let mut rb = client.request(m, url);
+    for (k, v) in headers {
+        rb = rb.header(k.as_str(), v.as_str());
+    }
+    let resp = rb.send().map_err(net_err)?;
+    let status = resp.status().as_u16();
+    let resp_headers = resp
+        .headers()
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.as_str().to_string(),
+                String::from_utf8_lossy(v.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+    let mut buf = Vec::new();
+    resp.take(MAX_BODY).read_to_end(&mut buf).map_err(|e| {
+        let timed_out = e.kind() == std::io::ErrorKind::TimedOut
+            || e.get_ref()
+                .and_then(|i| i.downcast_ref::<reqwest::Error>())
+                .is_some_and(reqwest::Error::is_timeout);
+        if timed_out {
+            Stop::TimedOut("la lectura del body agotó su timeout".into())
+        } else {
+            Stop::NotRun(format!("error leyendo el body: {e}"))
+        }
+    })?;
+    Ok(Resp {
+        status,
+        headers: resp_headers,
+        body: String::from_utf8_lossy(&buf).into_owned(),
+    })
+}
+
+struct Ctx<'a> {
+    client: Client,
+    origin: String,
+    target: &'a Target,
+}
+
+impl<'a> Ctx<'a> {
+    fn new(target: &'a Target, addr: SocketAddr, timeout: Duration) -> Result<Self, String> {
+        let url = Url::parse(&target.url).map_err(|e| format!("URL de target inválida: {e}"))?;
+        let host = url.host_str().ok_or("URL de target sin host")?.to_string();
+        Ok(Self {
+            client: build_client(&host, addr, timeout)?,
+            origin: url.origin().ascii_serialization(),
+            target,
+        })
+    }
+
+    /// Manda un request, lo registra redactado y corta ante 429.
+    fn exec(
+        &self,
+        log: &mut Log,
+        method: &str,
+        path: &str,
+        headers: Vec<(String, String)>,
+    ) -> Result<Resp, Stop> {
+        let url = format!("{}{}", self.origin, path);
+        Url::parse(&url).map_err(|e| Stop::NotRun(format!("ruta inválida '{path}': {e}")))?;
+        log.request.push_str(&format!(
+            "{} {}\n{}\n\n",
+            method.to_ascii_uppercase(),
+            redact::redact_query(&url),
+            header_lines(&headers)
+        ));
+        let resp = fetch(&self.client, method, &url, &headers)?;
+        let body = redact::strip_ansi(&redact::redact_body(&resp.body));
+        let snippet: String = body.chars().take(SNIPPET_CHARS).collect();
+        log.response.push_str(&format!(
+            "HTTP {}\n{}\n\n{}\n\n",
+            resp.status,
+            header_lines(&resp.headers),
+            snippet
+        ));
+        if (300..400).contains(&resp.status) {
+            let loc = resp.header("location").unwrap_or("(sin Location)");
+            log.notes.push(format!(
+                "redirect {} no seguido, Location: {}",
+                resp.status,
+                redact::redact_query(loc)
+            ));
+        }
+        if resp.status == 429 {
+            return Err(Stop::Degraded(
+                "el target respondió 429 (rate limit)".into(),
+            ));
+        }
+        Ok(resp)
+    }
+
+    fn dispatch(&self, t: &TestDef, now: &str, log: &mut Log) -> Result<String, Stop> {
+        match t.check.as_str() {
+            "csp_no_unsafe_inline" => self.csp(t, log),
+            "cors_matrix" => self.cors(t, log),
+            "auth_bypass_baseline" => self.auth_bypass(t, log),
+            "idor_cross_identity" => self.idor(t, now, log),
+            _ => Err(Stop::NotRun("check desconocido".into())),
+        }
+    }
+
+    fn csp(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
+        let r = self.exec(log, &t.method, path_of(t)?, vec![])?;
+        let mut policies = r.headers_named("content-security-policy").peekable();
+        if policies.peek().is_none() {
+            return Ok("VULNERABLE: falta el header Content-Security-Policy".into());
+        }
+        for policy in policies {
+            for directive in policy.split(';') {
+                let mut parts = directive.split_whitespace();
+                let Some(name) = parts.next().map(str::to_ascii_lowercase) else {
+                    continue;
+                };
+                let risky = matches!(name.as_str(), "script-src" | "style-src" | "default-src");
+                if risky && parts.any(|v| v.eq_ignore_ascii_case("'unsafe-inline'")) {
+                    return Ok(format!("VULNERABLE: {name} permite 'unsafe-inline'"));
+                }
+            }
+        }
+        Ok("OK: la CSP no permite 'unsafe-inline' en script-src/style-src/default-src".into())
+    }
+
+    fn cors(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
+        let path = path_of(t)?;
+        let mut found = None;
+        for origin in [self.origin.as_str(), EVIL_ORIGIN, "null"] {
+            let r = self.exec(log, &t.method, path, vec![("Origin".into(), origin.into())])?;
+            let reflected = r.header("access-control-allow-origin") == Some(origin);
+            let creds = r
+                .header("access-control-allow-credentials")
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+            if origin != self.origin && reflected && creds && found.is_none() {
+                found = Some(origin.to_string());
+            }
+        }
+        Ok(match found {
+            Some(o) => format!(
+                "VULNERABLE: refleja el origen '{o}' con Access-Control-Allow-Credentials: true"
+            ),
+            None => "OK: no refleja orígenes ajenos ni null junto con credenciales".into(),
+        })
+    }
+
+    fn auth_bypass(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
+        let random: String = rand::thread_rng()
+            .sample_iter(&Alphanumeric)
+            .take(16)
+            .map(char::from)
+            .collect();
+        let protected = self.exec(log, &t.method, path_of(t)?, vec![])?;
+        let baseline = self.exec(log, &t.method, &format!("/centinela-{random}"), vec![])?;
+        let distinct = !baseline.is_2xx() || protected.body != baseline.body;
+        Ok(if protected.is_2xx() && distinct {
+            format!(
+                "VULNERABLE: la ruta protegida responde {} con contenido distinto del baseline ({})",
+                protected.status, baseline.status
+            )
+        } else {
+            format!(
+                "OK: la ruta protegida responde {} y el baseline {}",
+                protected.status, baseline.status
+            )
+        })
+    }
+
+    fn idor(&self, t: &TestDef, now: &str, log: &mut Log) -> Result<String, Stop> {
+        let Some(auth) = &self.target.auth else {
+            return Err(Stop::NotRun("falta segunda identidad".into()));
+        };
+        let expired = config::identity_expired(&auth.identity_b, now)
+            .map_err(|e| Stop::NotRun(format!("fecha de credencial inválida: {e}")))?;
+        if expired {
+            return Err(Stop::NotRun("credencial vencida".into()));
+        }
+        let tpl = t
+            .path_template
+            .as_deref()
+            .ok_or_else(|| Stop::NotRun("la prueba no define path_template".into()))?;
+        let path = tpl.replace("{id}", &auth.identity_a.resource_id);
+        let r = self.exec(log, &t.method, &path, vec![credential(&auth.identity_b)?])?;
+        Ok(if r.is_2xx() && !r.body.trim().is_empty() {
+            format!(
+                "VULNERABLE: la identidad B leyó el recurso de la identidad A ({})",
+                r.status
+            )
+        } else {
+            format!(
+                "OK: la identidad B recibió {} sobre el recurso de A",
+                r.status
+            )
+        })
+    }
+}
+
+fn path_of(t: &TestDef) -> Result<&str, Stop> {
+    t.path
+        .as_deref()
+        .ok_or_else(|| Stop::NotRun("la prueba no define path".into()))
+}
+
+fn credential(id: &Identity) -> Result<(String, String), Stop> {
+    match id.type_.as_str() {
+        "cookie" => Ok(("Cookie".into(), id.value.clone())),
+        "bearer" => Ok(("Authorization".into(), format!("Bearer {}", id.value))),
+        other => Err(Stop::NotRun(format!(
+            "tipo de credencial '{other}' no soportado"
+        ))),
+    }
+}
+
+fn header_lines(headers: &[(String, String)]) -> String {
+    redact::redact_headers(headers)
+        .iter()
+        .map(|(k, v)| format!("{k}: {v}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{load_catalog, Auth};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    struct Req {
+        path: String,
+        headers: Vec<(String, String)>,
+    }
+
+    impl Req {
+        fn h(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+        }
+    }
+
+    struct Reply {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    fn reply(status: u16, headers: &[(&str, &str)], body: &str) -> Option<Reply> {
+        Some(Reply {
+            status,
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            body: body.as_bytes().to_vec(),
+        })
+    }
+
+    struct Fixture {
+        addr: SocketAddr,
+        hits: Arc<AtomicUsize>,
+    }
+
+    impl Fixture {
+        fn hits(&self) -> usize {
+            self.hits.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Servidor mínimo: `None` del handler = no responder (mantiene la conexión abierta).
+    fn spawn(handler: impl Fn(&Req) -> Option<Reply> + Send + Sync + 'static) -> Fixture {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let handler = Arc::new(handler);
+        let counter = hits.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (handler, counter) = (handler.clone(), counter.clone());
+                thread::spawn(move || serve(stream, &*handler, &counter));
+            }
+        });
+        Fixture { addr, hits }
+    }
+
+    fn serve(
+        mut stream: std::net::TcpStream,
+        handler: &(dyn Fn(&Req) -> Option<Reply> + Send + Sync),
+        counter: &AtomicUsize,
+    ) {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+        let mut headers = Vec::new();
+        loop {
+            let mut h = String::new();
+            if reader.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                break;
+            }
+            if let Some((k, v)) = h.split_once(':') {
+                headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+            }
+        }
+        counter.fetch_add(1, Ordering::SeqCst);
+        match handler(&Req { path, headers }) {
+            Some(r) => {
+                let mut out = format!("HTTP/1.1 {} X\r\n", r.status).into_bytes();
+                for (k, v) in &r.headers {
+                    out.extend(format!("{k}: {v}\r\n").bytes());
+                }
+                out.extend(
+                    format!(
+                        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        r.body.len()
+                    )
+                    .bytes(),
+                );
+                out.extend(&r.body);
+                let _ = stream.write_all(&out); // el cliente puede cortar la lectura (tope 1 MB)
+            }
+            None => thread::sleep(Duration::from_secs(3)),
+        }
+    }
+
+    fn identity(type_: &str, value: &str, id: &str, expires: Option<&str>) -> Identity {
+        Identity {
+            type_: type_.into(),
+            value: value.into(),
+            resource_id: id.into(),
+            expires_at: expires.map(str::to_string),
+            label: None,
+        }
+    }
+
+    fn auth(expires_b: Option<&str>) -> Auth {
+        Auth {
+            identity_a: identity("cookie", "session=TOPSECRET-a-1234", "42", None),
+            identity_b: identity("cookie", "session=TOPSECRET-b-9f8e", "77", expires_b),
+        }
+    }
+
+    fn target(url: String, auth: Option<Auth>) -> Target {
+        Target {
+            url,
+            owner: true,
+            allowed_methods: vec!["GET".into(), "HEAD".into(), "OPTIONS".into()],
+            follow_redirects: false,
+            allow_private: true,
+            auth,
+        }
+    }
+
+    const NOW: &str = "2026-11-08T00:00:00Z";
+
+    fn catalog(check: &str, method: &str, path_line: &str) -> Catalog {
+        load_catalog(&format!(
+            "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"high\"\nmethod = \"{method}\"\n{path_line}\ncheck = \"{check}\"\n"
+        ))
+        .unwrap()
+    }
+
+    fn run_one(
+        check: &str,
+        method: &str,
+        path_line: &str,
+        fx: &Fixture,
+        auth: Option<Auth>,
+    ) -> Finding {
+        let t = target(format!("http://{}", fx.addr), auth);
+        run(&catalog(check, method, path_line), &t, fx.addr, NOW).remove(0)
+    }
+
+    fn csp_with(value: Option<&'static str>) -> Finding {
+        let fx = spawn(move |_| match value {
+            Some(v) => reply(200, &[("Content-Security-Policy", v)], "ok"),
+            None => reply(200, &[], "ok"),
+        });
+        run_one("csp_no_unsafe_inline", "GET", "path = \"/\"", &fx, None)
+    }
+
+    #[test]
+    fn runner_csp_unsafe_inline_es_hallazgo() {
+        let f = csp_with(Some(
+            "default-src 'self'; script-src 'self' 'UNSAFE-INLINE'",
+        ));
+        assert_eq!(f.status, Status::Ran);
+        assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
+    }
+
+    #[test]
+    fn runner_csp_ausente_es_hallazgo_y_estricta_no() {
+        assert!(csp_with(None).evidence.starts_with("VULNERABLE"));
+        let ok = csp_with(Some(
+            "default-src 'self'; style-src-attr 'unsafe-inline'; script-src 'self'",
+        ));
+        assert!(ok.evidence.starts_with("OK"), "{}", ok.evidence);
+    }
+
+    fn cors_fixture(vulnerable: bool) -> Fixture {
+        spawn(move |r| {
+            let origin = r.h("origin").unwrap_or("").to_string();
+            let own = format!("http://{}", r.h("host").unwrap_or(""));
+            if vulnerable || origin == own {
+                reply(
+                    204,
+                    &[
+                        ("Access-Control-Allow-Origin", &origin),
+                        ("Access-Control-Allow-Credentials", "true"),
+                    ],
+                    "",
+                )
+            } else {
+                reply(204, &[], "")
+            }
+        })
+    }
+
+    #[test]
+    fn runner_cors_refleja_origen_ajeno_con_credenciales() {
+        let f = run_one(
+            "cors_matrix",
+            "OPTIONS",
+            "path = \"/api/*\"",
+            &cors_fixture(true),
+            None,
+        );
+        assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
+        assert_eq!(f.request.matches("OPTIONS ").count(), 3);
+    }
+
+    #[test]
+    fn runner_cors_solo_origen_propio_no_es_hallazgo() {
+        let f = run_one(
+            "cors_matrix",
+            "OPTIONS",
+            "path = \"/api/*\"",
+            &cors_fixture(false),
+            None,
+        );
+        assert_eq!(f.status, Status::Ran);
+        assert!(f.evidence.starts_with("OK"), "{}", f.evidence);
+    }
+
+    #[test]
+    fn runner_auth_bypass_detecta_ruta_abierta_contra_baseline() {
+        let fx = spawn(|r| {
+            if r.path == "/admin" {
+                reply(200, &[], "panel")
+            } else {
+                reply(404, &[], "nada")
+            }
+        });
+        let f = run_one(
+            "auth_bypass_baseline",
+            "GET",
+            "path = \"/admin\"",
+            &fx,
+            None,
+        );
+        assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
+        assert!(f.request.contains("/centinela-"));
+    }
+
+    #[test]
+    fn runner_auth_bypass_redirect_y_catch_all_no_son_hallazgo() {
+        let redir = spawn(|r| {
+            if r.path == "/admin" {
+                reply(302, &[("Location", "/login")], "")
+            } else {
+                reply(404, &[], "x")
+            }
+        });
+        let f = run_one(
+            "auth_bypass_baseline",
+            "GET",
+            "path = \"/admin\"",
+            &redir,
+            None,
+        );
+        assert!(f.evidence.starts_with("OK"), "{}", f.evidence);
+        assert!(f.evidence.contains("Location: /login"));
+        // SPA: todo responde 200 con el mismo cuerpo, no hay contenido distinto del baseline
+        let spa = spawn(|_| reply(200, &[], "<html>app</html>"));
+        let f = run_one(
+            "auth_bypass_baseline",
+            "GET",
+            "path = \"/admin\"",
+            &spa,
+            None,
+        );
+        assert!(f.evidence.starts_with("OK"), "{}", f.evidence);
+    }
+
+    const IDOR_LINE: &str = "path_template = \"/api/resource/{id}\"";
+
+    #[test]
+    fn runner_idor_detecta_lectura_cruzada() {
+        let fx = spawn(|_| reply(200, &[], "{\"owner\":\"a\",\"email\":\"a@x.test\"}"));
+        let f = run_one(
+            "idor_cross_identity",
+            "GET",
+            IDOR_LINE,
+            &fx,
+            Some(auth(None)),
+        );
+        assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
+        assert!(f.request.contains("/api/resource/42"));
+    }
+
+    #[test]
+    fn runner_idor_403_no_es_hallazgo() {
+        let fx = spawn(|_| reply(403, &[], "prohibido"));
+        let f = run_one(
+            "idor_cross_identity",
+            "GET",
+            IDOR_LINE,
+            &fx,
+            Some(auth(None)),
+        );
+        assert_eq!(f.status, Status::Ran);
+        assert!(f.evidence.starts_with("OK"), "{}", f.evidence);
+    }
+
+    #[test]
+    fn runner_idor_sin_identidad_o_vencida_es_not_run_sin_request() {
+        let fx = spawn(|_| reply(200, &[], "datos"));
+        let f = run_one("idor_cross_identity", "GET", IDOR_LINE, &fx, None);
+        assert_eq!(f.status, Status::NotRun("falta segunda identidad".into()));
+        let f = run_one(
+            "idor_cross_identity",
+            "GET",
+            IDOR_LINE,
+            &fx,
+            Some(auth(Some("2026-11-01T00:00:00Z"))),
+        );
+        assert_eq!(f.status, Status::NotRun("credencial vencida".into()));
+        assert_eq!(fx.hits(), 0);
+    }
+
+    #[test]
+    fn runner_429_es_degraded() {
+        let fx = spawn(|_| reply(429, &[], "slow down"));
+        let f = run_one("csp_no_unsafe_inline", "GET", "path = \"/\"", &fx, None);
+        assert!(matches!(f.status, Status::Degraded(_)), "{:?}", f.status);
+    }
+
+    #[test]
+    fn runner_timeout_es_timed_out_y_la_corrida_sigue() {
+        let hang = spawn(|r| {
+            if r.path == "/" {
+                None
+            } else {
+                reply(404, &[], "x")
+            }
+        });
+        let t = target(format!("http://{}", hang.addr), None);
+        let cat = load_catalog(
+            "[[test]]\nid=\"a\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/\"\ncheck=\"csp_no_unsafe_inline\"\n\
+             [[test]]\nid=\"b\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/x\"\ncheck=\"csp_no_unsafe_inline\"\n",
+        )
+        .unwrap();
+        let out = run_with_timeout(&cat, &t, hang.addr, NOW, Duration::from_millis(300));
+        assert!(
+            matches!(out[0].status, Status::TimedOut(_)),
+            "{:?}",
+            out[0].status
+        );
+        assert_eq!(out[1].status, Status::Ran);
+    }
+
+    #[test]
+    fn runner_metodo_no_permitido_no_llega_al_servidor() {
+        let fx = spawn(|_| reply(200, &[], "x"));
+        let f = run_one("csp_no_unsafe_inline", "DELETE", "path = \"/\"", &fx, None);
+        assert_eq!(f.status, Status::NotRun("método no permitido".into()));
+        assert_eq!(fx.hits(), 0);
+    }
+
+    #[test]
+    fn runner_redirect_no_se_sigue_y_deja_location() {
+        let dest = spawn(|_| reply(200, &[], "destino"));
+        let loc = format!("http://{}/landing", dest.addr);
+        let loc2 = loc.clone();
+        let src = spawn(move |_| reply(302, &[("Location", &loc2)], ""));
+        let f = run_one("csp_no_unsafe_inline", "GET", "path = \"/\"", &src, None);
+        assert_eq!(dest.hits(), 0);
+        assert!(f.evidence.contains(&loc), "{}", f.evidence);
+    }
+
+    #[test]
+    fn runner_ignora_proxy_de_entorno() {
+        let proxy = spawn(|_| reply(200, &[], "proxy"));
+        let real = spawn(|_| {
+            reply(
+                200,
+                &[("Content-Security-Policy", "default-src 'self'")],
+                "real",
+            )
+        });
+        let vars = ["HTTP_PROXY", "http_proxy"];
+        let prev: Vec<_> = vars.iter().map(std::env::var_os).collect();
+        for v in vars {
+            std::env::set_var(v, format!("http://{}", proxy.addr));
+        }
+        let t = target(format!("http://pinned.invalid:{}", real.addr.port()), None);
+        let f = run(
+            &catalog("csp_no_unsafe_inline", "GET", "path = \"/\""),
+            &t,
+            real.addr,
+            NOW,
+        )
+        .remove(0);
+        for (v, old) in vars.iter().zip(prev) {
+            match old {
+                Some(o) => std::env::set_var(v, o),
+                None => std::env::remove_var(v),
+            }
+        }
+        assert_eq!(proxy.hits(), 0);
+        assert!(f.evidence.starts_with("OK"), "{}", f.evidence);
+    }
+
+    #[test]
+    fn runner_ip_fijada_no_se_vuelve_a_resolver() {
+        // El host no resuelve en DNS: solo responde si el cliente usa la IP fijada.
+        let fx = spawn(|_| {
+            reply(
+                200,
+                &[("Content-Security-Policy", "default-src 'self'")],
+                "ok",
+            )
+        });
+        let t = target(format!("http://pinned.invalid:{}", fx.addr.port()), None);
+        let f = run(
+            &catalog("csp_no_unsafe_inline", "GET", "path = \"/\""),
+            &t,
+            fx.addr,
+            NOW,
+        )
+        .remove(0);
+        assert_eq!(f.status, Status::Ran, "{f:?}");
+        assert_eq!(fx.hits(), 1);
+    }
+
+    #[test]
+    fn runner_body_se_corta_en_1_mb() {
+        let big = "a".repeat(2 * 1024 * 1024);
+        let fx = spawn(move |_| reply(200, &[], &big));
+        let client = build_client("127.0.0.1", fx.addr, Duration::from_secs(5)).unwrap();
+        let r = fetch(&client, "GET", &format!("http://{}/", fx.addr), &[])
+            .ok()
+            .unwrap();
+        assert_eq!(r.body.len(), 1024 * 1024);
+    }
+
+    #[test]
+    fn runner_secreto_idor_no_aparece_en_el_finding() {
+        let fx = spawn(|r| {
+            let echoed = r.h("cookie").unwrap_or("").to_string();
+            reply(200, &[("Set-Cookie", &echoed)], &format!("hola {echoed}"))
+        });
+        let f = run_one(
+            "idor_cross_identity",
+            "GET",
+            IDOR_LINE,
+            &fx,
+            Some(auth(None)),
+        );
+        assert_eq!(f.status, Status::Ran);
+        let dump = format!("{f:?}");
+        assert!(!dump.contains("TOPSECRET"), "{dump}");
+        assert!(f.request.contains("Cookie: [REDACTED]"));
+    }
+
+    #[test]
+    fn runner_resolve_target_rechaza_loopback_sin_allow_private() {
+        let mut t = target("http://127.0.0.1:9".into(), None);
+        t.allow_private = false;
+        assert!(matches!(resolve_target(&t), Err(RunnerError::Config(_))));
+        t.allow_private = true;
+        assert_eq!(resolve_target(&t).unwrap(), "127.0.0.1:9".parse().unwrap());
+    }
+
+    #[test]
+    fn runner_catalogo_real_un_finding_por_prueba_en_orden() {
+        let fx = spawn(|_| reply(404, &[], "x"));
+        let cat = load_catalog(include_str!("../catalog.toml")).unwrap();
+        let t = target(format!("http://{}", fx.addr), None);
+        let out = run(&cat, &t, fx.addr, NOW);
+        assert_eq!(out.len(), 5);
+        for (i, f) in out.iter().enumerate() {
+            assert_eq!(f.order, i);
+            assert_eq!(f.id, format!("{}#1", f.test_id));
+        }
+        assert!(matches!(out[4].status, Status::NotRun(_))); // deshabilitada
+        assert_eq!(
+            out[3].status,
+            Status::NotRun("falta segunda identidad".into())
+        );
+    }
+
+    #[test]
+    fn runner_check_desconocido_es_not_run() {
+        let fx = spawn(|_| reply(200, &[], "x"));
+        let f = run_one("inventado", "GET", "path = \"/\"", &fx, None);
+        assert_eq!(f.status, Status::NotRun("check desconocido".into()));
+    }
+}
