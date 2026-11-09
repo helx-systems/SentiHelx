@@ -323,7 +323,7 @@ allowed_methods = ["GET", "HEAD", "OPTIONS"]
     #[test]
     fn config_catalogo_real_carga() {
         let cat = load_catalog(CATALOG).expect("catalog.toml debe ser válido");
-        assert_eq!(cat.tests.len(), 5);
+        assert_eq!(cat.tests.len(), 6);
         let disabled: Vec<_> = cat.tests.iter().filter(|t| !t.enabled).collect();
         assert_eq!(disabled.len(), 1);
         assert!(disabled[0].reason.is_some());
@@ -362,7 +362,7 @@ category = "headers"
 severity = "low"
 method = "GET"
 path = "/"
-check = "csp_no_unsafe_inline"
+check = "csp_script_unsafe_inline"
 enabled = false
 "#;
         assert!(matches!(

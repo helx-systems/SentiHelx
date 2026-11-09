@@ -2,12 +2,20 @@
 # Versionado en el repo. Cada [[test]] se valida al cargar (config::load_catalog).
 
 [[test]]
-id = "headers-csp-value"
+id = "headers-csp-script-unsafe"
 category = "headers"
 severity = "medium"       # fijo, el LLM nunca la modifica
 method = "GET"
 path = "/"
-check = "csp_no_unsafe_inline"
+check = "csp_script_unsafe_inline"   # falta CSP, o script-src/default-src con 'unsafe-inline'/'unsafe-eval'
+
+[[test]]
+id = "headers-csp-style-unsafe"
+category = "headers"
+severity = "low"
+method = "GET"
+path = "/"
+check = "csp_style_unsafe_inline"    # style-src/default-src con 'unsafe-inline'; sin CSP: OK (lo cubre la anterior)
 
 [[test]]
 id = "cors-reflected-credentials"
@@ -42,4 +50,4 @@ method = "GET"
 path = "/"
 check = "csp_legacy_probe"
 enabled = false
-reason = "reemplazada por headers-csp-value, se deja documentada por qué se descartó"
+reason = "reemplazada por headers-csp-script-unsafe y headers-csp-style-unsafe, se deja documentada por qué se descartó"
