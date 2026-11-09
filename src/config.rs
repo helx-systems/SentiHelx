@@ -245,21 +245,35 @@ pub fn check_target_ip(ip: IpAddr, allow_private: bool) -> Result<(), ConfigErro
 fn is_restricted(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_restricted_v4(v4),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => is_restricted_v4(v4),
-            None => {
-                let first = v6.segments()[0];
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || (first & 0xfe00) == 0xfc00 // unique local fc00::/7
-                    || (first & 0xffc0) == 0xfe80 // link-local fe80::/10
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_restricted_v4(v4);
             }
-        },
+            let seg = v6.segments();
+            // NAT64 64:ff9b::/96: se evalúa la IPv4 embebida en los últimos 32 bits.
+            if seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                let o = v6.octets();
+                return is_restricted_v4(Ipv4Addr::new(o[12], o[13], o[14], o[15]));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (seg[0] & 0xfe00) == 0xfc00 // unique local fc00::/7
+                || (seg[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || (seg[0] & 0xff00) == 0xff00 // multicast ff00::/8
+        }
     }
 }
 
 fn is_restricted_v4(v4: Ipv4Addr) -> bool {
-    v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+    let [a, b, c, _] = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || a == 0 // 0.0.0.0/8
+        || (a == 100 && (b & 0xc0) == 64) // 100.64.0.0/10 CGNAT
+        || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24
+        || (a == 198 && (b & 0xfe) == 18) // 198.18.0.0/15 benchmarking
+        || a >= 224 // multicast 224.0.0.0/4 y reservado 240.0.0.0/4 (incluye broadcast)
 }
 
 /// Comparación de método sin distinguir mayúsculas.
@@ -441,6 +455,58 @@ identity_b = { type = "cookie", value = "session=b", resource_id = "2" }
         assert!(check_target_ip(IpAddr::V6(Ipv6Addr::LOCALHOST), false).is_err());
         assert!(check_target_ip("fe80::1".parse().unwrap(), false).is_err());
         assert!(check_target_ip("8.8.8.8".parse().unwrap(), false).is_ok());
+    }
+
+    #[test]
+    fn config_rangos_restringidos_por_familia() {
+        let bloqueadas = [
+            "0.0.0.0",
+            "0.1.2.3",
+            "0.255.255.255",
+            "100.64.0.1",
+            "100.127.255.254",
+            "192.0.0.8",
+            "198.18.0.1",
+            "198.19.255.254",
+            "224.0.0.1",
+            "239.255.255.250",
+            "240.0.0.1",
+            "255.255.255.255",
+            "ff02::1",
+            "ffff::1",
+            "64:ff9b::7f00:1",
+            "64:ff9b::a00:5",
+            "64:ff9b::c0a8:1",
+            "64:ff9b::6440:1",
+        ];
+        for ip in bloqueadas {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(
+                check_target_ip(ip, false).is_err(),
+                "{ip} debería bloquearse"
+            );
+            assert!(check_target_ip(ip, true).is_ok(), "{ip} con allow_private");
+        }
+    }
+
+    #[test]
+    fn config_bordes_de_rangos_publicos_pasan() {
+        let publicas = [
+            "93.184.216.34",
+            "2606:4700::1111",
+            "100.63.255.255",
+            "100.128.0.1",
+            "192.0.1.1",
+            "198.17.255.255",
+            "198.20.0.1",
+            "223.255.255.255",
+            "1.1.1.1",
+            "64:ff9b::5db8:d822", // NAT64 hacia 93.184.216.34
+        ];
+        for ip in publicas {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(check_target_ip(ip, false).is_ok(), "{ip} debería pasar");
+        }
     }
 
     #[test]
