@@ -573,3 +573,52 @@ fn eval_invalid_llm_output_aborts_without_figures() {
     assert_eq!(code(&o), 1);
     assert!(!out(&o).contains("precisión"));
 }
+
+#[test]
+fn secrets_emitted_by_the_target_body_never_reach_report_or_llm_payload() {
+    const JWT: &str = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl";
+    const AKIA: &str = "AKIAIOSFODNN7EXAMPLE";
+    const BEARER: &str = "tok_live_9f8e7d6c5b4a";
+    const PEM_BODY: &str = "MIIEowIBAAKCAQEAzzzz";
+    let body = format!(
+        "jwt={JWT} id={AKIA} Authorization: Bearer {BEARER}\n-----BEGIN PRIVATE KEY-----\n{PEM_BODY}\n-----END PRIVATE KEY-----"
+    );
+    let t = serve(move |req| {
+        if req.starts_with("GET / ") {
+            http(
+                "200 OK",
+                "Content-Security-Policy: default-src 'self'\r\n",
+                &body,
+            )
+        } else {
+            http("404 Not Found", "", "nada")
+        }
+    });
+    let env = Env::new(t.port, false);
+    let completion =
+        serde_json::json!({"choices":[{"message":{"content": GOOD_VERDICTS}}]}).to_string();
+    let llm = serve(move |_| http("200 OK", "", &completion));
+    let llm_url = format!("http://127.0.0.1:{}/v1/chat/completions", llm.port);
+    let o = env.scan(
+        &env.url(),
+        &["--yes", "--llm-url", &llm_url, "--llm-model", "m"],
+        &[],
+    );
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+
+    let seen = llm.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let payload = seen[0].split("\r\n\r\n").nth(1).unwrap();
+    assert!(payload.contains("[REDACTED]"), "el body no llegó al LLM");
+    let report = std::fs::read_to_string(env.report()).unwrap();
+    for secret in [JWT, AKIA, BEARER, PEM_BODY] {
+        for (name, text) in [
+            ("payload LLM", payload.to_owned()),
+            ("reporte", report.clone()),
+            ("stdout", out(&o)),
+            ("stderr", err(&o)),
+        ] {
+            assert!(!text.contains(secret), "{name} filtra {secret}");
+        }
+    }
+}
