@@ -296,6 +296,19 @@ impl<'a> Ctx<'a> {
         path: &str,
         headers: Vec<(String, String)>,
     ) -> Result<Resp, Stop> {
+        self.exec_with(log, method, path, headers, true)
+    }
+
+    /// Igual que `exec`; con `show_body = false` el body no entra al `Finding` (archivos del target que
+    /// pueden traer secretos reales).
+    fn exec_with(
+        &self,
+        log: &mut Log,
+        method: &str,
+        path: &str,
+        headers: Vec<(String, String)>,
+        show_body: bool,
+    ) -> Result<Resp, Stop> {
         let url = format!("{}{}", self.origin, path);
         Url::parse(&url).map_err(|e| Stop::NotRun(format!("ruta inválida '{path}': {e}")))?;
         log.request.push_str(&format!(
@@ -306,7 +319,11 @@ impl<'a> Ctx<'a> {
         ));
         let resp = fetch(&self.client, method, &url, &headers)?;
         let body = redact::strip_ansi(&redact::redact_body(&resp.body));
-        let snippet: String = body.chars().take(SNIPPET_CHARS).collect();
+        let snippet: String = if show_body {
+            body.chars().take(SNIPPET_CHARS).collect()
+        } else {
+            format!("(body omitido, {} bytes)", resp.body.len())
+        };
         log.response.push_str(&format!(
             "HTTP {}\n{}\n\n{}\n\n",
             resp.status,
@@ -336,6 +353,9 @@ impl<'a> Ctx<'a> {
             "cors_matrix" => self.cors(t, log),
             "auth_bypass_baseline" => self.auth_bypass(t, log),
             "idor_cross_identity" => self.idor(t, now, log),
+            "cookie_flags" => self.cookie_flags(t, log),
+            "security_headers" => self.security_headers(t, log),
+            "exposed_files" => self.exposed_files(t, log),
             _ => Err(Stop::NotRun("check desconocido".into())),
         }
     }
@@ -459,6 +479,155 @@ impl<'a> Ctx<'a> {
             )
         })
     }
+
+    /// Solo nombres y flags de cada `Set-Cookie`: el valor nunca sale de esta función.
+    fn cookie_flags(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
+        let r = self.exec(log, &t.method, path_of(t)?, vec![])?;
+        let mut weak = Vec::new();
+        let mut no_samesite = Vec::new();
+        let mut total = 0;
+        for line in r.headers_named("set-cookie") {
+            total += 1;
+            let mut parts = line.split(';');
+            let name = parts
+                .next()
+                .and_then(|c| c.split('=').next())
+                .unwrap_or("")
+                .trim();
+            let attrs: Vec<String> = parts
+                .map(|a| {
+                    a.split('=')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase()
+                })
+                .collect();
+            let has = |flag: &str| attrs.iter().any(|a| a == flag);
+            let missing: Vec<&str> = [("HttpOnly", "httponly"), ("Secure", "secure")]
+                .iter()
+                .filter(|(_, k)| !has(k))
+                .map(|(label, _)| *label)
+                .collect();
+            if !missing.is_empty() {
+                weak.push(format!("'{name}' sin {}", missing.join(" ni ")));
+            }
+            if !has("samesite") {
+                no_samesite.push(format!("'{name}'"));
+            }
+        }
+        if total == 0 {
+            return Ok("OK: sin cookies".into());
+        }
+        let samesite = if no_samesite.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " | SameSite ausente (solo informativo): {}",
+                no_samesite.join(", ")
+            )
+        };
+        Ok(if weak.is_empty() {
+            format!("OK: {total} cookie(s) con HttpOnly y Secure{samesite}")
+        } else {
+            format!("VULNERABLE: cookie {}{samesite}", weak.join("; "))
+        })
+    }
+
+    fn security_headers(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
+        let r = self.exec(log, &t.method, path_of(t)?, vec![])?;
+        let mut missing = Vec::new();
+        if !r.headers_named("x-content-type-options").any(|v| {
+            v.split(',')
+                .any(|p| p.trim().eq_ignore_ascii_case("nosniff"))
+        }) {
+            missing.push("X-Content-Type-Options: nosniff");
+        }
+        if !r
+            .headers_named("referrer-policy")
+            .any(|v| !v.trim().is_empty())
+        {
+            missing.push("Referrer-Policy");
+        }
+        let framing = r.header("x-frame-options").is_some()
+            || r.headers_named("content-security-policy").any(|p| {
+                p.split(';').any(|d| {
+                    d.split_whitespace()
+                        .next()
+                        .is_some_and(|n| n.eq_ignore_ascii_case("frame-ancestors"))
+                })
+            });
+        if !framing {
+            missing.push("X-Frame-Options o frame-ancestors en la CSP");
+        }
+        Ok(if missing.is_empty() {
+            "OK: X-Content-Type-Options, Referrer-Policy y protección anti-framing presentes".into()
+        } else {
+            format!("VULNERABLE: faltan {}", missing.join(", "))
+        })
+    }
+
+    /// `path` es la base (p. ej. `/`). El body de los archivos no entra al `Finding`: solo marcador y largo.
+    fn exposed_files(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
+        let base = path_of(t)?.trim_end_matches('/');
+        let random: String = rand::thread_rng()
+            .sample_iter(&Alphanumeric)
+            .take(16)
+            .map(char::from)
+            .collect();
+        let baseline = self.exec(
+            log,
+            &t.method,
+            &format!("{base}/centinela-{random}"),
+            vec![],
+        )?;
+        let mut found = Vec::new();
+        for (rel, marker) in [(GIT_HEAD, "ref: "), ("/.env", "línea KEY=")] {
+            let r = self.exec_with(log, &t.method, &format!("{base}{rel}"), vec![], false)?;
+            let distinct = !baseline.is_2xx() || r.body != baseline.body;
+            if r.is_2xx() && distinct && has_marker(rel, &r.body) {
+                found.push(format!(
+                    "{rel} responde {} y contiene el marcador '{marker}' ({} bytes)",
+                    r.status,
+                    r.body.len()
+                ));
+            }
+        }
+        Ok(if found.is_empty() {
+            format!(
+                "OK: sin .git/HEAD ni .env expuestos (baseline {})",
+                baseline.status
+            )
+        } else {
+            format!("VULNERABLE: {}", found.join("; "))
+        })
+    }
+}
+
+const GIT_HEAD: &str = "/.git/HEAD";
+
+/// Marcador esperado según el archivo sondeado.
+fn has_marker(rel: &str, body: &str) -> bool {
+    if rel == GIT_HEAD {
+        body.trim_start().starts_with("ref: ")
+    } else {
+        has_env_line(body)
+    }
+}
+
+/// Alguna línea `KEY=...` con identificador válido (admite `export`).
+fn has_env_line(body: &str) -> bool {
+    body.lines().any(|l| {
+        let l = l.trim_start();
+        let l = l.strip_prefix("export ").unwrap_or(l).trim_start();
+        l.split_once('=').is_some_and(|(k, _)| {
+            let k = k.trim_end();
+            k.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    })
 }
 
 fn path_of(t: &TestDef) -> Result<&str, Stop> {
@@ -981,6 +1150,155 @@ mod tests {
         assert_eq!(r.body.len(), 1024 * 1024);
     }
 
+    fn root_with(check: &str, headers: &'static [(&'static str, &'static str)]) -> Finding {
+        let fx = spawn(move |_| reply(200, headers, "ok"));
+        run_one(check, "GET", "path = \"/\"", &fx, None)
+    }
+
+    #[test]
+    fn runner_cookies_sin_flags_es_hallazgo_sin_valores() {
+        let f = root_with(
+            "cookie_flags",
+            &[
+                ("Set-Cookie", "sid=VALOR-SECRETO-1; Path=/; HttpOnly"),
+                ("Set-Cookie", "ok=v2; Secure; HttpOnly; SameSite=Lax"),
+            ],
+        );
+        assert_eq!(f.status, Status::Ran);
+        assert!(
+            f.evidence
+                .starts_with("VULNERABLE: cookie 'sid' sin Secure"),
+            "{}",
+            f.evidence
+        );
+        assert!(f.evidence.contains("SameSite ausente"), "{}", f.evidence);
+        assert!(!f.evidence.contains("'ok' sin"));
+        assert!(!format!("{f:?}").contains("VALOR-SECRETO"));
+    }
+
+    #[test]
+    fn runner_cookies_completas_o_ausentes_son_ok() {
+        let f = root_with(
+            "cookie_flags",
+            &[("Set-Cookie", "a=1; secure; httponly; samesite=strict")],
+        );
+        assert!(f.evidence.starts_with("OK: 1 cookie"), "{}", f.evidence);
+        assert_eq!(root_with("cookie_flags", &[]).evidence, "OK: sin cookies");
+    }
+
+    #[test]
+    fn runner_cookies_429_no_es_ok() {
+        let fx = spawn(|_| reply(429, &[], "x"));
+        let f = run_one("cookie_flags", "GET", "path = \"/\"", &fx, None);
+        assert!(matches!(f.status, Status::Degraded(_)), "{:?}", f.status);
+    }
+
+    #[test]
+    fn runner_security_headers_faltantes_se_listan() {
+        let f = root_with("security_headers", &[("X-Content-Type-Options", "sniff")]);
+        assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
+        for falta in ["nosniff", "Referrer-Policy", "frame-ancestors"] {
+            assert!(f.evidence.contains(falta), "{}", f.evidence);
+        }
+    }
+
+    #[test]
+    fn runner_security_headers_completos_son_ok_con_csp_o_xfo() {
+        let con_csp = root_with(
+            "security_headers",
+            &[
+                ("X-Content-Type-Options", "nosniff"),
+                ("Referrer-Policy", "no-referrer"),
+                (
+                    "Content-Security-Policy",
+                    "default-src 'self'; frame-ancestors 'none'",
+                ),
+            ],
+        );
+        assert!(con_csp.evidence.starts_with("OK"), "{}", con_csp.evidence);
+        let con_xfo = root_with(
+            "security_headers",
+            &[
+                ("x-content-type-options", "NOSNIFF"),
+                ("Referrer-Policy", "same-origin"),
+                ("X-Frame-Options", "DENY"),
+            ],
+        );
+        assert!(con_xfo.evidence.starts_with("OK"), "{}", con_xfo.evidence);
+    }
+
+    fn exposed(fx: &Fixture) -> Finding {
+        run_one("exposed_files", "GET", "path = \"/\"", fx, None)
+    }
+
+    #[test]
+    fn runner_archivos_expuestos_detecta_marcadores_sin_guardar_contenido() {
+        let fx = spawn(|r| match r.path.as_str() {
+            "/.git/HEAD" => reply(200, &[], "ref: refs/heads/main\n"),
+            "/.env" => reply(200, &[], "# conf\nDB_PASSWORD=hunter2-real\n"),
+            _ => reply(404, &[], "nada"),
+        });
+        let f = exposed(&fx);
+        assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
+        assert!(f.evidence.contains("/.git/HEAD") && f.evidence.contains("/.env"));
+        let dump = format!("{f:?}");
+        for secreto in ["hunter2", "DB_PASSWORD", "refs/heads"] {
+            assert!(!dump.contains(secreto), "{secreto} en {dump}");
+        }
+        assert!(f.response.contains("body omitido"));
+    }
+
+    #[test]
+    fn runner_archivos_expuestos_spa_404_y_sin_marcador_no_son_hallazgo() {
+        // SPA: todo responde 200 con el mismo body (aunque parezca un .env, igual al baseline)
+        let spa = spawn(|_| reply(200, &[], "A=1\nref: x"));
+        assert!(exposed(&spa).evidence.starts_with("OK"));
+        // 2xx distinto del baseline pero sin marcador
+        let html = spawn(|r| match r.path.as_str() {
+            "/.env" | "/.git/HEAD" => reply(200, &[], "<html>prohibido</html>"),
+            _ => reply(404, &[], "x"),
+        });
+        assert!(exposed(&html).evidence.starts_with("OK"));
+        // redirect y 403
+        let redir = spawn(|_| reply(302, &[("Location", "/login")], ""));
+        assert!(exposed(&redir).evidence.starts_with("OK"));
+        let ok403 = spawn(|_| reply(403, &[], "no"));
+        assert!(exposed(&ok403).evidence.starts_with("OK"));
+    }
+
+    #[test]
+    fn runner_archivos_expuestos_429_y_timeout_no_son_ok() {
+        let rl = spawn(|r| {
+            if r.path == "/.env" {
+                reply(429, &[], "x")
+            } else {
+                reply(404, &[], "x")
+            }
+        });
+        assert!(matches!(exposed(&rl).status, Status::Degraded(_)));
+        let hang = spawn(|r| {
+            if r.path == "/.env" {
+                None
+            } else {
+                reply(404, &[], "x")
+            }
+        });
+        let t = target(format!("http://{}", hang.addr), None);
+        let cat = catalog("exposed_files", "GET", "path = \"/\"");
+        let out = run_with_timeout(&cat, &t, hang.addr, NOW, Duration::from_millis(300));
+        assert!(
+            matches!(out[0].status, Status::TimedOut(_)),
+            "{:?}",
+            out[0].status
+        );
+    }
+
+    #[test]
+    fn runner_has_env_line_exige_identificador() {
+        assert!(has_env_line("x\nexport API_KEY=abc"));
+        assert!(!has_env_line("<a href=\"x\">\nuna frase = rara"));
+    }
+
     #[test]
     fn runner_secreto_idor_no_aparece_en_el_finding() {
         let fx = spawn(|r| {
@@ -1015,7 +1333,7 @@ mod tests {
         let cat = load_catalog(include_str!("../catalog.toml")).unwrap();
         let t = target(format!("http://{}", fx.addr), None);
         let out = run(&cat, &t, fx.addr, NOW);
-        assert_eq!(out.len(), 6);
+        assert_eq!(out.len(), 9);
         for (i, f) in out.iter().enumerate() {
             assert_eq!(f.order, i);
             assert_eq!(f.id, format!("{}#1", f.test_id));
