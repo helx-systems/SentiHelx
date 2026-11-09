@@ -3,3 +3,4 @@ targets.toml
 expected.toml
 reporte.md
 *.tmp
+.claude/worktrees/

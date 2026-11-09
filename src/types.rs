@@ -3,7 +3,12 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Severity { Low, Medium, High, Critical }
+pub enum Severity {
+    Low,
+    Medium,
+    High,
+    Critical,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
@@ -30,7 +35,11 @@ pub struct Finding {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Label { Confirmed, LikelyFp, NeedsReview }
+pub enum Label {
+    Confirmed,
+    LikelyFp,
+    NeedsReview,
+}
 
 /// Lo que se deserializa de la respuesta del LLM. Sin `severity`.
 #[derive(Debug, Clone, Deserialize)]
@@ -43,13 +52,22 @@ pub struct LlmVerdict {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct LlmResponse { pub verdicts: Vec<LlmVerdict> }
+pub struct LlmResponse {
+    pub verdicts: Vec<LlmVerdict>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DegradedReason { Missing, Invalid }
+pub enum DegradedReason {
+    Missing,
+    Invalid,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Source { Llm, Degraded(DegradedReason), LlmUnavailable }
+pub enum Source {
+    Llm,
+    Degraded(DegradedReason),
+    LlmUnavailable,
+}
 
 #[derive(Debug, Clone)]
 pub struct Verdict {
