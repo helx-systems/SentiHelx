@@ -1,0 +1,45 @@
+# Catálogo de pruebas de centinela (specs/05_BACKEND_SCHEMA.md §1).
+# Versionado en el repo. Cada [[test]] se valida al cargar (config::load_catalog).
+
+[[test]]
+id = "headers-csp-value"
+category = "headers"
+severity = "medium"       # fijo, el LLM nunca la modifica
+method = "GET"
+path = "/"
+check = "csp_no_unsafe_inline"
+
+[[test]]
+id = "cors-reflected-credentials"
+category = "cors"
+severity = "high"
+method = "OPTIONS"
+path = "/api/*"
+check = "cors_matrix"      # corre contra 3 orígenes (ver PRD sección 3, no TRD)
+
+[[test]]
+id = "auth-bypass-admin"
+category = "auth"
+severity = "critical"
+method = "GET"
+path = "/admin"
+check = "auth_bypass_baseline"
+random_path = true        # compara /admin contra una ruta aleatoria generada en runtime, sin seguir redirects
+
+[[test]]
+id = "idor-second-identity"
+category = "idor"
+severity = "critical"
+method = "GET"
+path_template = "/api/resource/{id}"
+check = "idor_cross_identity"   # requiere [target.auth] en targets.toml, si no: NotRun("falta segunda identidad")
+
+[[test]]
+id = "legacy-probe-disabled"
+category = "headers"
+severity = "low"
+method = "GET"
+path = "/"
+check = "csp_legacy_probe"
+enabled = false
+reason = "reemplazada por headers-csp-value, se deja documentada por qué se descartó"
