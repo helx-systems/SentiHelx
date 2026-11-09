@@ -4,12 +4,13 @@ mod llm;
 mod redact;
 mod report;
 mod runner;
+mod settings;
 mod triage;
 mod types;
 
 use std::fmt;
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -83,43 +84,65 @@ struct ScanArgs {
     /// Salta la confirmación interactiva
     #[arg(long)]
     yes: bool,
-    #[arg(long, default_value = "targets.toml")]
-    targets: PathBuf,
-    #[arg(long, default_value = "catalog.toml")]
-    catalog: PathBuf,
-    #[arg(long, default_value = "reporte.md")]
-    report: PathBuf,
+    /// Por defecto `targets.toml` (o env CENTINELA_TARGETS, o [paths] de centinela.toml)
+    #[arg(long)]
+    targets: Option<PathBuf>,
+    /// Por defecto `catalog.toml` (o env CENTINELA_CATALOG, o [paths])
+    #[arg(long)]
+    catalog: Option<PathBuf>,
+    /// Por defecto `reporte.md` (o env CENTINELA_REPORT, o [paths])
+    #[arg(long)]
+    report: Option<PathBuf>,
     #[command(flatten)]
     llm: LlmArgs,
 }
 
-/// Selección de backend LLM compartida por `scan` y `eval`.
+/// Selección de backend LLM compartida por `scan` y `eval`. Precedencia: flag > env > centinela.toml.
 #[derive(Args)]
 struct LlmArgs {
-    /// Comando del LLM (prompt por stdin, respuesta por stdout), p. ej. `claude -p`
-    #[arg(long, env = "CENTINELA_LLM_CMD", conflicts_with_all = ["llm_url", "llm_model"])]
+    /// Preset de solo texto (sin herramientas): `claude` u `ollama:<modelo>` (env CENTINELA_LLM)
+    #[arg(long = "llm", conflicts_with_all = ["llm_cmd", "llm_url", "llm_model"])]
+    preset: Option<String>,
+    /// Comando del LLM (prompt por stdin, respuesta por stdout), p. ej. `claude -p` (env CENTINELA_LLM_CMD)
+    #[arg(long, conflicts_with_all = ["llm_url", "llm_model"])]
     llm_cmd: Option<String>,
     /// Endpoint compatible con OpenAI /v1/chat/completions (requiere --llm-model)
     #[arg(long, requires = "llm_model")]
     llm_url: Option<String>,
     #[arg(long, requires = "llm_url")]
     llm_model: Option<String>,
+    /// Archivo de configuración (por defecto `centinela.toml` en el cwd, si existe)
+    #[arg(long)]
+    config: Option<PathBuf>,
+}
+
+fn env_var(k: &str) -> Option<String> {
+    std::env::var(k).ok()
+}
+
+fn config_err(e: impl fmt::Display) -> CliError {
+    CliError::new(EXIT_CONFIG, e)
 }
 
 impl LlmArgs {
     /// `None` = sin LLM configurado (no es error). La key HTTP es opcional y solo viene del entorno.
-    fn backend(&self) -> Option<Backend> {
-        match (&self.llm_cmd, &self.llm_url, &self.llm_model) {
-            (Some(c), _, _) if !c.trim().is_empty() => Some(Backend::Cmd(c.clone())),
-            (_, Some(url), Some(model)) => Some(Backend::Http {
-                url: url.clone(),
-                model: model.clone(),
-                key: std::env::var("CENTINELA_LLM_KEY")
-                    .ok()
-                    .filter(|k| !k.is_empty()),
-            }),
-            _ => None,
-        }
+    fn backend(&self, file: &settings::FileConfig) -> Result<Option<Backend>, CliError> {
+        let flags = settings::LlmFlags {
+            preset: self.preset.as_deref(),
+            cmd: self.llm_cmd.as_deref(),
+            url: self.llm_url.as_deref(),
+            model: self.llm_model.as_deref(),
+        };
+        let choice = settings::resolve_llm(&flags, &env_var, file).map_err(config_err)?;
+        Ok(choice.map(|c| match c {
+            settings::LlmChoice::Preset(cmd) => Backend::Preset(cmd),
+            settings::LlmChoice::Cmd(cmd) => Backend::Cmd(cmd),
+            settings::LlmChoice::Http { url, model } => Backend::Http {
+                url,
+                model,
+                key: env_var("CENTINELA_LLM_KEY").filter(|k| !k.is_empty()),
+            },
+        }))
     }
 }
 
@@ -158,21 +181,52 @@ fn main() -> ExitCode {
 }
 
 fn scan(args: &ScanArgs) -> Result<(), CliError> {
-    let targets_src = std::fs::read_to_string(&args.targets).map_err(|e| {
+    // La configuración se resuelve entera antes de tocar nada: un error aquí es exit 1 sin requests.
+    let file = settings::load(args.llm.config.as_deref()).map_err(config_err)?;
+    let backend = args.llm.backend(&file)?;
+    let from_file = file.paths.as_ref();
+    let path_of = |flag: &Option<PathBuf>, key, file: Option<&PathBuf>, default| {
+        settings::resolve_path(
+            flag.as_deref(),
+            key,
+            &env_var,
+            file.map(PathBuf::as_path),
+            default,
+        )
+    };
+    let targets_path = path_of(
+        &args.targets,
+        "CENTINELA_TARGETS",
+        from_file.and_then(|p| p.targets.as_ref()),
+        "targets.toml",
+    );
+    let catalog_path = path_of(
+        &args.catalog,
+        "CENTINELA_CATALOG",
+        from_file.and_then(|p| p.catalog.as_ref()),
+        "catalog.toml",
+    );
+    let report_path = path_of(
+        &args.report,
+        "CENTINELA_REPORT",
+        from_file.and_then(|p| p.report.as_ref()),
+        "reporte.md",
+    );
+    let targets_src = std::fs::read_to_string(&targets_path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             CliError::new(
                 EXIT_CONFIG,
                 format!(
                     "no existe {}: créalo (fuera de git) con un [[target]] que declare url y owner = true, o indica otra ruta con --targets",
-                    args.targets.display()
+                    targets_path.display()
                 ),
             )
         } else {
-            CliError::new(EXIT_CONFIG, format!("no se pudo leer {}: {e}", args.targets.display()))
+            CliError::new(EXIT_CONFIG, format!("no se pudo leer {}: {e}", targets_path.display()))
         }
     })?;
     let targets = config::load_targets(&targets_src)
-        .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", args.targets.display())))?;
+        .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?;
     let wanted = args.target.trim_end_matches('/');
     let target: &Target = targets
         .targets
@@ -185,18 +239,18 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
             )
         })?;
 
-    let catalog_src = std::fs::read_to_string(&args.catalog).map_err(|e| {
+    let catalog_src = std::fs::read_to_string(&catalog_path).map_err(|e| {
         CliError::new(
             EXIT_CONFIG,
-            format!("no se pudo leer {}: {e}", args.catalog.display()),
+            format!("no se pudo leer {}: {e}", catalog_path.display()),
         )
     })?;
     let catalog: Catalog = config::load_catalog(&catalog_src)
-        .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", args.catalog.display())))?;
+        .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", catalog_path.display())))?;
 
     let addr = runner::resolve_target(target).map_err(|e| CliError::new(EXIT_CONFIG, e))?;
 
-    print_plan(args, target, addr, &catalog);
+    print_plan(&targets_path, target, addr, &catalog);
     if args.dry_run {
         println!("--dry-run: no se mandó ningún request.");
         return Ok(());
@@ -210,8 +264,13 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     let findings = runner::run(&catalog, target, addr, &now);
     print_progress(&findings);
 
+    if matches!(backend, Some(Backend::Preset(_))) {
+        println!(
+            "Aviso: preset LLM en modo solo texto (sin herramientas): la evidencia del target no puede disparar acciones."
+        );
+    }
     #[allow(unused_mut)] // solo se muta en debug (hook de test)
-    let (mut outcome, llm_failure) = triage_findings(&findings, args.llm.backend().as_ref());
+    let (mut outcome, llm_failure) = triage_findings(&findings, backend.as_ref());
     #[cfg(debug_assertions)]
     if std::env::var("CENTINELA_TEST_FORCE_ID_MISMATCH").as_deref() == Ok("1") {
         outcome.verdicts.pop(); // simula un bug de merge: solo para el test de exit 3
@@ -226,7 +285,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     }
 
     let writer = AtomicFileWriter {
-        path: args.report.clone(),
+        path: report_path.clone(),
     };
     triage::publish(
         &findings,
@@ -244,7 +303,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         );
     }
     println!("{}", summary(&findings, &outcome.verdicts));
-    println!("Reporte: {}", args.report.display());
+    println!("Reporte: {}", report_path.display());
     Ok(())
 }
 
@@ -257,10 +316,11 @@ fn run_eval(args: &EvalArgs) -> Result<(), CliError> {
     })?;
     let fixture = eval::load(&src)
         .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", args.expected.display())))?;
-    let backend = args.llm.backend().ok_or_else(|| {
+    let file = settings::load(args.llm.config.as_deref()).map_err(config_err)?;
+    let backend = args.llm.backend(&file)?.ok_or_else(|| {
         CliError::new(
             EXIT_CONFIG,
-            "eval requiere un LLM: usa --llm-cmd o --llm-url con --llm-model",
+            "eval requiere un LLM: usa --llm, --llm-cmd o --llm-url con --llm-model (o [llm] en centinela.toml)",
         )
     })?;
     println!("Evaluando el holdout con 1 llamada al LLM...");
@@ -281,11 +341,11 @@ fn run_eval(args: &EvalArgs) -> Result<(), CliError> {
     Ok(())
 }
 
-fn print_plan(args: &ScanArgs, target: &Target, addr: std::net::SocketAddr, catalog: &Catalog) {
+fn print_plan(targets_path: &Path, target: &Target, addr: std::net::SocketAddr, catalog: &Catalog) {
     println!("Target: {}", target.url);
     println!(
         "Autorizado por {} (owner = true); IP fijada para toda la corrida: {}",
-        args.targets.display(),
+        targets_path.display(),
         addr.ip()
     );
     println!("Pruebas:");

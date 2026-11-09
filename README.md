@@ -7,7 +7,8 @@ Escáner de seguridad local para tus propios targets, con triaje por LLM opciona
 ```
 centinela scan --target http://127.0.0.1:3000 [--dry-run] [--yes]
                [--targets targets.toml] [--catalog catalog.toml] [--report reporte.md]
-               [--llm-cmd "<comando>" | --llm-url <url> --llm-model <modelo>]
+               [--llm <preset> | --llm-cmd "<comando>" | --llm-url <url> --llm-model <modelo>]
+               [--config centinela.toml]
 ```
 
 - `targets.toml` (fuera de git) es la lista blanca: cada `[[target]]` declara `url`, `owner = true`,
@@ -17,7 +18,21 @@ centinela scan --target http://127.0.0.1:3000 [--dry-run] [--yes]
 
 ## Triaje LLM (cualquier modelo)
 
-El LLM solo etiqueta (`confirmed` / `likely_fp` / `needs_review`); la severidad sale del catálogo. Elige un backend:
+El LLM solo etiqueta (`confirmed` / `likely_fp` / `needs_review`); la severidad sale del catálogo. Elige un backend (`--llm`, `--llm-cmd` y `--llm-url` son excluyentes):
+
+**Preset seguro** (`--llm` o env `CENTINELA_LLM`): expande a la invocación de solo texto, sin herramientas. Recomendado.
+
+| Preset | Comando que arma | Verificado |
+|---|---|---|
+| `claude` | `claude -p --tools ""` | Claude Code 2.1.319 |
+| `ollama:<modelo>` | `ollama run <modelo>` | ollama 0.40.2 (solo el comando; el modelo debe estar descargado) |
+
+`<modelo>` admite solo `[A-Za-z0-9._:/-]` y no puede empezar con `-` (el nombre llega a un shell). `codex` y `gemini` no son presets: su modo solo-texto no se verificó; úsalos con `--llm-cmd`.
+
+```
+centinela scan --target <url> --llm claude
+centinela scan --target <url> --llm ollama:llama3.1:8b
+```
 
 **Comando** (`--llm-cmd` o env `CENTINELA_LLM_CMD`): el prompt entra por stdin, la respuesta sale por stdout (50 s máx.).
 
@@ -34,14 +49,35 @@ centinela scan --target <url> --llm-cmd "ollama run llama3"
 centinela scan --target <url> --llm-url http://localhost:11434/v1/chat/completions --llm-model llama3
 ```
 
-`--llm-cmd` y `--llm-url` son excluyentes. El comando lo define solo el operador.
+El comando lo define solo el operador. `--llm-cmd` es para casos avanzados: el CLI que invoques puede tener herramientas y la evidencia del target es dato no confiable, así que imprime un aviso de inyección. Con preset el aviso dice "modo solo texto". Riesgo residual: ninguna mitigación de prompt es una garantía; la defensa real es correr el CLI sin herramientas, y un preset solo la da mientras el CLI respete ese modo.
+
+## Configuración (`centinela.toml`)
+
+Archivo opcional en el cwd (fuera de control de versiones) o `--config <ruta>` (si se indica y no existe, exit 1). Evita repetir flags y olvidar el modo solo texto.
+
+```toml
+[llm]            # exactamente uno de: preset | cmd | url + model
+preset = "claude"
+# cmd = "claude -p --tools \"\""
+# url = "http://localhost:11434/v1/chat/completions"
+# model = "llama3"
+
+[paths]
+targets = "targets.toml"
+catalog = "catalog.toml"
+report = "reporte.md"
+```
+
+- Precedencia, nivel por nivel: flag > entorno > archivo > default. Entorno: `CENTINELA_LLM`, `CENTINELA_LLM_CMD`, `CENTINELA_TARGETS`, `CENTINELA_CATALOG`, `CENTINELA_REPORT`. Un nivel que define un backend lo reemplaza entero (no se mezclan campos entre niveles).
+- Campos desconocidos, backends en conflicto, preset inválido o `[llm]` vacío abortan con exit 1 antes de mandar requests.
+- La clave API va solo en `CENTINELA_LLM_KEY`; un campo `key` en el archivo se rechaza.
 
 ## Evaluación del triaje (`centinela eval`)
 
 Mide precisión y recall del triaje LLM contra un baseline heurístico ("la evidencia contiene `VULNERABLE`") sobre un holdout de verdad conocida. No usa `targets.toml` ni pide confirmación; exige un LLM (mismos flags que `scan`).
 
 ```
-centinela eval --llm-cmd "claude -p" [--expected expected.toml] [--out eval.md]
+centinela eval --llm claude [--expected expected.toml] [--out eval.md]
 ```
 
 - `expected.toml` (fuera de git) lleva por `[[entry]]`: `id`, `split` (`calibration`|`holdout`), `truth` (`confirmed`|`likely_fp`, etiquetada a mano, no por el LLM) y el snapshot ya redactado del hallazgo: `test_id`, `category`, `request`, `response`, `evidence`. Campos desconocidos se rechazan. Formato de referencia con datos SINTÉTICOS: `expected.example.toml`.
