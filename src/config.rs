@@ -260,6 +260,14 @@ fn is_restricted(ip: IpAddr) -> bool {
                 || (seg[0] & 0xfe00) == 0xfc00 // unique local fc00::/7
                 || (seg[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
                 || (seg[0] & 0xff00) == 0xff00 // multicast ff00::/8
+                || seg[0] == 0x2002 // 6to4 2002::/16
+                || (seg[0] == 0x2001 && seg[1] == 0) // Teredo 2001::/32
+                || (seg[0] == 0x2001 && seg[1] == 0xdb8) // documentación 2001:db8::/32
+                || seg[..6] == [0; 6] // compatible con IPv4 ::/96
+                || (seg[..4] == [0; 4] && seg[4] == 0xffff && seg[5] == 0) // SIIT ::ffff:0:0:0/96
+                || (seg[0] & 0xffc0) == 0xfec0 // site-local fec0::/10
+                || (seg[0] == 0x64 && seg[1] == 0xff9b && seg[2] == 1) // NAT64 local 64:ff9b:1::/48
+                || (seg[0] == 0x100 && seg[1..4] == [0; 3]) // descarte 100::/64
         }
     }
 }
@@ -273,6 +281,10 @@ fn is_restricted_v4(v4: Ipv4Addr) -> bool {
         || (a == 100 && (b & 0xc0) == 64) // 100.64.0.0/10 CGNAT
         || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24
         || (a == 198 && (b & 0xfe) == 18) // 198.18.0.0/15 benchmarking
+        || (a == 192 && b == 0 && c == 2) // 192.0.2.0/24 documentación
+        || (a == 198 && b == 51 && c == 100) // 198.51.100.0/24 documentación
+        || (a == 203 && b == 0 && c == 113) // 203.0.113.0/24 documentación
+        || (a == 192 && b == 88 && c == 99) // 192.88.99.0/24 relé 6to4
         || a >= 224 // multicast 224.0.0.0/4 y reservado 240.0.0.0/4 (incluye broadcast)
 }
 
@@ -478,6 +490,30 @@ identity_b = { type = "cookie", value = "session=b", resource_id = "2" }
             "64:ff9b::a00:5",
             "64:ff9b::c0a8:1",
             "64:ff9b::6440:1",
+            "192.0.2.0",
+            "192.0.2.255",
+            "198.51.100.0",
+            "198.51.100.255",
+            "203.0.113.0",
+            "203.0.113.255",
+            "192.88.99.0",
+            "192.88.99.255",
+            "2002::",
+            "2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "2001::",
+            "2001:0:ffff:ffff:ffff:ffff:ffff:ffff",
+            "::2",
+            "::ffff:ffff",
+            "::ffff:0:0:0",
+            "::ffff:0:ffff:ffff",
+            "fec0::",
+            "feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "64:ff9b:1::",
+            "64:ff9b:1:ffff:ffff:ffff:ffff:ffff",
+            "100::",
+            "100::ffff:ffff:ffff:ffff",
+            "2001:db8::",
+            "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff",
         ];
         for ip in bloqueadas {
             let ip: IpAddr = ip.parse().unwrap();
@@ -502,6 +538,24 @@ identity_b = { type = "cookie", value = "session=b", resource_id = "2" }
             "223.255.255.255",
             "1.1.1.1",
             "64:ff9b::5db8:d822", // NAT64 hacia 93.184.216.34
+            "64:ff9b::808:808",
+            "192.0.3.1",
+            "192.88.98.255",
+            "192.88.100.0",
+            "198.51.99.255",
+            "198.51.101.0",
+            "203.0.112.255",
+            "203.0.114.0",
+            "2001:1::1",
+            "2001:200::1",
+            "2620:4f:8000::1",
+            "2001:db7::1",
+            "2001:db9::1",
+            "2003::1",
+            "::1:0:0",
+            "::ffff:1:0:0",
+            "64:ff9b:2::1",
+            "100:0:0:1::",
         ];
         for ip in publicas {
             let ip: IpAddr = ip.parse().unwrap();
