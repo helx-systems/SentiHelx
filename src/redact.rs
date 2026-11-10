@@ -81,7 +81,7 @@ pub fn redact_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
             } else if is_sensitive(k) {
                 MASK.to_string()
             } else {
-                mask_secrets(&redact_urls(v))
+                mask_secrets(v)
             };
             (k.clone(), value)
         })
@@ -120,7 +120,12 @@ pub fn redact_urls(text: &str) -> String {
             let seg = &text[i + 1..i + 1 + n];
             if b[i] == b'?' || seg.contains('=') {
                 out.push_str(&text[last..=i]);
-                out.push_str(&mask_url_pairs(seg));
+                match seg.split_once('?').filter(|_| b[i] == b'#') {
+                    Some((route, pairs)) => {
+                        out.push_str(&format!("{route}?{}", mask_url_pairs(pairs)));
+                    }
+                    None => out.push_str(&mask_url_pairs(seg)),
+                }
                 last = i + 1 + n;
             }
             i += 1 + n;
@@ -133,14 +138,16 @@ pub fn redact_urls(text: &str) -> String {
 }
 
 fn mask_url_pairs(pairs: &str) -> String {
-    let masked: Vec<String> = pairs
-        .split('&')
-        .map(|pair| match pair.split_once('=') {
-            Some((k, _)) if is_url_sensitive(k) => format!("{k}={MASK}"),
-            _ => pair.to_string(),
+    pairs
+        .split_inclusive(['&', ';'])
+        .map(|piece| {
+            let (pair, sep) = piece.split_at(piece.trim_end_matches(['&', ';']).len());
+            match pair.split_once('=') {
+                Some((k, _)) if is_url_sensitive(k) => format!("{k}={MASK}{sep}"),
+                _ => piece.to_string(),
+            }
         })
-        .collect();
-    masked.join("&")
+        .collect()
 }
 
 /// Enmascara por pares `clave=valor` separados por `&` cuando la clave es sensible.
@@ -220,7 +227,7 @@ fn b64_decode(s: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// `Basic <b64>`: base64 de >= 8 caracteres, múltiplo de 4, que decodifica a ASCII imprimible
+/// `Basic <b64>`: base64 de >= 8 caracteres, múltiplo de 4, que decodifica a UTF-8 sin controles
 /// con `:` (usuario:clave). Devuelve el largo de `Basic ` + el tramo.
 fn basic_len(b: &[u8]) -> Option<usize> {
     if b.len() < 6 || !b[..6].eq_ignore_ascii_case(b"basic ") {
@@ -231,7 +238,8 @@ fn basic_len(b: &[u8]) -> Option<usize> {
     let pad = run(&rest[n..], |c| c == b'=').min(2);
     let total = n + pad;
     let dec = b64_decode(&rest[..total]).filter(|_| total >= 8 && total % 4 == 0)?;
-    let ok = dec.iter().all(|c| (0x20..0x7f).contains(c)) && dec.contains(&b':');
+    let ok = std::str::from_utf8(&dec)
+        .is_ok_and(|t| t.contains(':') && !t.chars().any(char::is_control));
     ok.then_some(6 + total)
 }
 
@@ -279,14 +287,27 @@ fn secret_len(b: &[u8]) -> Option<usize> {
     None
 }
 
-/// Patrones que conservan su etiqueta: `cookie:`/`set-cookie:` (resto de la línea) y
+/// Patrones que conservan su etiqueta: `cookie:`/`set-cookie:` al inicio de línea (resto de la línea) y
 /// `clave=valor` de `KV_KEYS`. Devuelve (bytes que se conservan, fin del tramo a enmascarar).
-fn labeled(b: &[u8], prev: Option<u8>) -> Option<(usize, usize)> {
+fn labeled(b: &[u8], before: &[u8]) -> Option<(usize, usize)> {
+    let prev = before.last().copied();
     if prev.is_some_and(|p| p.is_ascii_alphanumeric()) {
         return None;
     }
-    if b.len() > 7 && b[..7].eq_ignore_ascii_case(b"cookie:") {
-        let keep = 7 + run(&b[7..], |c| c == b' ' || c == b'\t');
+    let label = [&b"set-cookie:"[..], b"cookie:"]
+        .into_iter()
+        .find(|l| b.len() > l.len() && b[..l.len()].eq_ignore_ascii_case(l));
+    if let Some(label) = label {
+        // Solo al inicio de línea (espacios opcionales antes).
+        let blanks = before
+            .iter()
+            .rev()
+            .take_while(|&&c| c == b' ' || c == b'\t')
+            .count();
+        if before.len() > blanks && !matches!(before[before.len() - blanks - 1], b'\n' | b'\r') {
+            return None;
+        }
+        let keep = label.len() + run(&b[label.len()..], |c| c == b' ' || c == b'\t');
         let end = keep + run(&b[keep..], |c| c != b'\n' && c != b'\r');
         return (end > keep).then_some((keep, end));
     }
@@ -311,17 +332,20 @@ fn labeled(b: &[u8], prev: Option<u8>) -> Option<(usize, usize)> {
 /// bloques `-----BEGIN ... PRIVATE KEY-----`; y el valor de `cookie:` y de `clave=valor`
 /// (lista `KV_KEYS`). Matchers manuales, sin la crate `regex`.
 fn mask_secrets(text: &str) -> String {
+    let text = &redact_urls(text);
     let b = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let (mut i, mut last) = (0, 0);
     while i < b.len() {
-        let boundary = i == 0 || !b[i - 1].is_ascii_alphanumeric();
+        // `-`/`_` no abren un JWT: evita re-recorrer el mismo tramo base64url en cada `eyJ`.
+        let jwt_blocked = i > 0 && matches!(b[i - 1], b'-' | b'_') && b[i..].starts_with(b"eyJ");
+        let boundary = (i == 0 || !b[i - 1].is_ascii_alphanumeric()) && !jwt_blocked;
         if let Some(n) = boundary.then(|| secret_len(&b[i..])).flatten() {
             out.push_str(&text[last..i]);
             out.push_str(MASK);
             i += n;
             last = i;
-        } else if let Some((keep, end)) = labeled(&b[i..], i.checked_sub(1).map(|p| b[p])) {
+        } else if let Some((keep, end)) = labeled(&b[i..], &b[..i]) {
             out.push_str(&text[last..i + keep]);
             out.push_str(MASK);
             i += end;
@@ -688,5 +712,80 @@ MIIE",
     fn redact_body_keeps_harmless_text_and_unicode() {
         let body = "Bearer corto, eyJ sin puntos, año ñ AKIA";
         assert_eq!(redact_body(body), body);
+    }
+
+    #[test]
+    fn redact_urls_masks_pairs_after_question_mark_in_hash_route() {
+        assert_eq!(
+            redact_urls("https://a.test/#/cb?code=S&x=1"),
+            format!("https://a.test/#/cb?code={MASK}&x=1")
+        );
+        let headers = vec![(
+            "Location".to_string(),
+            "https://a.test/#/cb?code=S".to_string(),
+        )];
+        assert_eq!(
+            redact_headers(&headers)[0].1,
+            format!("https://a.test/#/cb?code={MASK}")
+        );
+    }
+
+    #[test]
+    fn mask_secrets_cookie_only_at_line_start() {
+        let js = "var o={cookie:document.cookie,a:1};function f(){}";
+        assert_eq!(redact_body(js), js);
+        let html = "<p>Politica de cookie: usamos cookies</p><script>alert(1)</script>";
+        assert_eq!(redact_body(html), html);
+        assert_eq!(
+            redact_body("ok\n  Set-Cookie: sid=S; Path=/\nfin"),
+            format!("ok\n  Set-Cookie: {MASK}\nfin")
+        );
+    }
+
+    #[test]
+    fn mask_secrets_jwt_candidate_scan_is_linear() {
+        for unit in ["-eyJ", "_eyJ"] {
+            let text = unit.repeat(65536);
+            let t = std::time::Instant::now();
+            assert_eq!(redact_body(&text), text);
+            assert!(t.elapsed().as_secs_f64() < 1.0, "{:?}", t.elapsed());
+        }
+    }
+
+    #[test]
+    fn mask_secrets_applies_url_rules_in_bodies() {
+        assert_eq!(
+            redact_body("postgres://admin:S@db:5432/x"),
+            format!("postgres://{MASK}@db:5432/x")
+        );
+        assert_eq!(
+            redact_body(r#"{"db":"postgres://admin:S@db/x"}"#),
+            format!(r#"{{"db":"postgres://{MASK}@db/x"}}"#)
+        );
+        assert_eq!(
+            redact_body("ver https://a.test/r?session_id=S&page=1"),
+            format!("ver https://a.test/r?session_id={MASK}&page=1")
+        );
+        assert_eq!(
+            redact_body(r#"<a href="https://a.test/cb?code=S">"#),
+            format!(r#"<a href="https://a.test/cb?code={MASK}">"#)
+        );
+    }
+
+    #[test]
+    fn redact_urls_semicolon_separates_pairs() {
+        assert_eq!(
+            redact_urls("https://a.test/p?x=1;session_id=S"),
+            format!("https://a.test/p?x=1;session_id={MASK}")
+        );
+        assert_eq!(
+            redact_urls("<https://a.test/p?x=1;code=S&y=2>; rel=next"),
+            format!("<https://a.test/p?x=1;code={MASK}&y=2>; rel=next")
+        );
+    }
+
+    #[test]
+    fn mask_secrets_basic_accepts_utf8_credentials() {
+        assert_eq!(redact_body("Basic YW5hOmNvbnRyYXNlw7Fh"), MASK);
     }
 }

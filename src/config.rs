@@ -263,6 +263,8 @@ fn is_restricted(ip: IpAddr) -> bool {
                 || seg[0] == 0x2002 // 6to4 2002::/16
                 || (seg[0] == 0x2001 && seg[1] == 0) // Teredo 2001::/32
                 || (seg[0] == 0x2001 && seg[1] == 0xdb8) // documentación 2001:db8::/32
+                || (seg[0] == 0x2001 && seg[1] == 2 && seg[2] == 0) // benchmarking 2001:2::/48
+                || seg[0] == 0x5f00 // SRv6 5f00::/16
                 || seg[..6] == [0; 6] // compatible con IPv4 ::/96
                 || (seg[..4] == [0; 4] && seg[4] == 0xffff && seg[5] == 0) // SIIT ::ffff:0:0:0/96
                 || (seg[0] & 0xffc0) == 0xfec0 // site-local fec0::/10
@@ -514,6 +516,10 @@ identity_b = { type = "cookie", value = "session=b", resource_id = "2" }
             "100::ffff:ffff:ffff:ffff",
             "2001:db8::",
             "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff",
+            "2001:2::",
+            "2001:2:0:ffff:ffff:ffff:ffff:ffff",
+            "5f00::",
+            "5f00:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
         ];
         for ip in bloqueadas {
             let ip: IpAddr = ip.parse().unwrap();
@@ -551,6 +557,10 @@ identity_b = { type = "cookie", value = "session=b", resource_id = "2" }
             "2620:4f:8000::1",
             "2001:db7::1",
             "2001:db9::1",
+            "2001:2:1::1",
+            "2001:3::1",
+            "5eff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "5f01::",
             "2003::1",
             "::1:0:0",
             "::ffff:1:0:0",
