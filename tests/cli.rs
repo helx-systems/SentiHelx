@@ -193,11 +193,14 @@ fn code(o: &Output) -> i32 {
 
 #[test]
 fn unauthorized_target_exits_1_without_requests() {
+    // `t` está autorizado en targets.toml; `u` está vivo pero no figura en él.
     let t = target_server();
+    let u = target_server();
     let env = Env::new(t.port, false);
-    let o = env.scan("http://127.0.0.1:1", &["--yes"], &[]);
+    let o = env.scan(&format!("http://127.0.0.1:{}", u.port), &["--yes"], &[]);
     assert_eq!(code(&o), 1, "{}", err(&o));
-    assert!(err(&o).contains("target no autorizado"));
+    assert!(err(&o).contains("target no autorizado"), "{}", err(&o));
+    assert_eq!(u.hits.load(Ordering::SeqCst), 0);
     assert_eq!(t.hits.load(Ordering::SeqCst), 0);
 }
 
@@ -207,7 +210,8 @@ fn missing_targets_file_exits_1_with_hint() {
     std::fs::remove_file(env.dir.path().join("targets.toml")).unwrap();
     let o = env.scan("http://127.0.0.1:1", &["--yes"], &[]);
     assert_eq!(code(&o), 1);
-    assert!(err(&o).contains("targets.toml"));
+    assert!(err(&o).contains("créalo"), "{}", err(&o));
+    assert!(err(&o).contains("[[target]]"), "{}", err(&o));
 }
 
 #[test]
