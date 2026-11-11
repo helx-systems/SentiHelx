@@ -477,7 +477,7 @@ impl<'a> Ctx<'a> {
         let distinct = !baseline.is_2xx() || protected.body != baseline.body;
         Ok(if protected.is_2xx() && distinct {
             format!(
-                "VULNERABLE: la ruta protegida responde {} con contenido distinto del baseline ({})",
+                "VULNERABLE: la ruta protegida responde {} con contenido distinto del baseline ({}); un 200 distinto del baseline puede ser una pantalla de login: verificar a mano",
                 protected.status, baseline.status
             )
         } else {
@@ -579,10 +579,10 @@ impl<'a> Ctx<'a> {
         }) {
             missing.push("X-Content-Type-Options: nosniff");
         }
-        if !r
-            .headers_named("referrer-policy")
-            .any(|v| !v.trim().is_empty())
-        {
+        if !r.headers_named("referrer-policy").any(|v| {
+            v.split(',')
+                .any(|t| VALID_REFERRER_POLICIES.contains(&t.trim().to_ascii_lowercase().as_str()))
+        }) {
             missing.push("Referrer-Policy");
         }
         let framing = r.header("x-frame-options").is_some()
@@ -641,6 +641,17 @@ impl<'a> Ctx<'a> {
 }
 
 const GIT_HEAD: &str = "/.git/HEAD";
+
+/// Valores de `Referrer-Policy` que limitan la fuga del referrer (`unsafe-url` y los desconocidos no cuentan).
+const VALID_REFERRER_POLICIES: [&str; 7] = [
+    "no-referrer",
+    "no-referrer-when-downgrade",
+    "same-origin",
+    "origin",
+    "strict-origin",
+    "origin-when-cross-origin",
+    "strict-origin-when-cross-origin",
+];
 
 /// Marcador esperado según el archivo sondeado.
 fn has_marker(rel: &str, body: &str) -> bool {
@@ -1120,6 +1131,48 @@ mod tests {
         assert!(f.evidence.contains(&loc), "{}", f.evidence);
     }
 
+    /// Fija variables de entorno y las restaura al salir, también si el test entra en pánico.
+    struct EnvGuard(Vec<(String, Option<std::ffi::OsString>)>);
+
+    impl EnvGuard {
+        fn set(vars: &[&str], value: &str) -> Self {
+            let saved = vars
+                .iter()
+                .map(|v| ((*v).to_owned(), std::env::var_os(v)))
+                .collect();
+            for v in vars {
+                std::env::set_var(v, value);
+            }
+            Self(saved)
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (v, old) in self.0.drain(..) {
+                match old {
+                    Some(o) => std::env::set_var(&v, o),
+                    None => std::env::remove_var(&v),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn runner_env_guard_restaura_aunque_haya_panico() {
+        const VAR: &str = "CENTINELA_TEST_ENV_GUARD";
+        std::env::set_var(VAR, "antes");
+        let r = std::panic::catch_unwind(|| {
+            let _g = EnvGuard::set(&[VAR, "CENTINELA_TEST_ENV_GUARD_NUEVA"], "durante");
+            assert_eq!(std::env::var(VAR).unwrap(), "durante");
+            panic!("a propósito");
+        });
+        assert!(r.is_err());
+        assert_eq!(std::env::var(VAR).unwrap(), "antes");
+        assert_eq!(std::env::var_os("CENTINELA_TEST_ENV_GUARD_NUEVA"), None);
+        std::env::remove_var(VAR);
+    }
+
     #[test]
     fn runner_ignora_proxy_de_entorno() {
         let proxy = spawn(|_| reply(200, &[], "proxy"));
@@ -1130,11 +1183,10 @@ mod tests {
                 "real",
             )
         });
-        let vars = ["HTTP_PROXY", "http_proxy"];
-        let prev: Vec<_> = vars.iter().map(std::env::var_os).collect();
-        for v in vars {
-            std::env::set_var(v, format!("http://{}", proxy.addr));
-        }
+        let _guard = EnvGuard::set(
+            &["HTTP_PROXY", "http_proxy"],
+            &format!("http://{}", proxy.addr),
+        );
         let t = target(format!("http://pinned.invalid:{}", real.addr.port()), None);
         let f = run(
             &catalog("csp_script_unsafe_inline", "GET", "path = \"/\""),
@@ -1143,12 +1195,6 @@ mod tests {
             NOW,
         )
         .remove(0);
-        for (v, old) in vars.iter().zip(prev) {
-            match old {
-                Some(o) => std::env::set_var(v, o),
-                None => std::env::remove_var(v),
-            }
-        }
         assert_eq!(proxy.hits(), 0);
         assert!(f.evidence.starts_with("OK"), "{}", f.evidence);
     }
@@ -1180,10 +1226,11 @@ mod tests {
         let big = "a".repeat(2 * 1024 * 1024);
         let fx = spawn(move |_| reply(200, &[], &big));
         let client = build_client("127.0.0.1", fx.addr, Duration::from_secs(5)).unwrap();
-        let r = fetch(&client, "GET", &format!("http://{}/", fx.addr), &[])
-            .ok()
-            .unwrap();
-        assert_eq!(r.body.len(), 1024 * 1024);
+        let r = match fetch(&client, "GET", &format!("http://{}/", fx.addr), &[]) {
+            Ok(r) => r,
+            Err(e) => panic!("{}", stop_text(Err(e))),
+        };
+        assert_eq!((r.status, r.body.len()), (200, 1024 * 1024));
     }
 
     fn root_with(check: &str, headers: &'static [(&'static str, &'static str)]) -> Finding {
@@ -1525,12 +1572,12 @@ mod tests {
         // Baseline 200 pero con otro cuerpo: la ruta protegida tiene contenido propio.
         assert_eq!(
             bypass((200, "panel"), (200, "home")),
-            "VULNERABLE: la ruta protegida responde 200 con contenido distinto del baseline (200)"
+            "VULNERABLE: la ruta protegida responde 200 con contenido distinto del baseline (200); un 200 distinto del baseline puede ser una pantalla de login: verificar a mano"
         );
         // Baseline 404 con el mismo cuerpo: un 200 sigue siendo distinto de un 404.
         assert_eq!(
             bypass((200, "igual"), (404, "igual")),
-            "VULNERABLE: la ruta protegida responde 200 con contenido distinto del baseline (404)"
+            "VULNERABLE: la ruta protegida responde 200 con contenido distinto del baseline (404); un 200 distinto del baseline puede ser una pantalla de login: verificar a mano"
         );
         // Baseline 200 con el mismo cuerpo: no hay contenido distinto.
         assert_eq!(
@@ -1582,6 +1629,106 @@ mod tests {
             exposed(&fx).evidence,
             "VULNERABLE: /.git/HEAD responde 200 y contiene el marcador 'ref: ' (20 bytes)"
         );
+    }
+
+    #[test]
+    fn runner_idor_200_con_cuerpo_vacio_es_ok() {
+        for body in ["", "  \n"] {
+            let fx = spawn(move |_| reply(200, &[], body));
+            let f = run_one(
+                "idor_cross_identity",
+                "GET",
+                IDOR_LINE,
+                &fx,
+                Some(auth(None)),
+            );
+            assert_eq!(
+                f.evidence, "OK: la identidad B recibió 200 sobre el recurso de A",
+                "{body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn runner_cors_origen_ajeno_sin_credenciales_es_ok() {
+        let fx = spawn(|r| {
+            let origin = r.h("origin").unwrap_or("").to_string();
+            reply(204, &[("Access-Control-Allow-Origin", &origin)], "")
+        });
+        let f = run_one("cors_matrix", "OPTIONS", "path = \"/api/*\"", &fx, None);
+        assert_eq!(
+            f.evidence,
+            "OK: no refleja orígenes ajenos ni null junto con credenciales"
+        );
+    }
+
+    #[test]
+    fn runner_cors_solo_null_con_credenciales_es_vulnerable() {
+        let fx = spawn(|r| match r.h("origin") {
+            Some("null") => reply(
+                204,
+                &[
+                    ("Access-Control-Allow-Origin", "null"),
+                    ("Access-Control-Allow-Credentials", "true"),
+                ],
+                "",
+            ),
+            _ => reply(204, &[], ""),
+        });
+        let f = run_one("cors_matrix", "OPTIONS", "path = \"/api/*\"", &fx, None);
+        assert_eq!(
+            f.evidence,
+            "VULNERABLE: refleja el origen 'null' con Access-Control-Allow-Credentials: true"
+        );
+    }
+
+    #[test]
+    fn runner_cookie_con_secure_y_samesite_sin_httponly_nombra_httponly() {
+        let fx = spawn(|_| reply(200, &[("Set-Cookie", "c=v; Secure; SameSite=Strict")], "ok"));
+        let f = run_one("cookie_flags", "GET", "path = \"/\"", &fx, None);
+        assert_eq!(f.evidence, "VULNERABLE: cookie 'c' sin HttpOnly");
+    }
+
+    fn referrer_evidence(value: &'static str) -> String {
+        let fx = spawn(move |_| {
+            reply(
+                200,
+                &[
+                    ("X-Content-Type-Options", "nosniff"),
+                    ("X-Frame-Options", "DENY"),
+                    ("Referrer-Policy", value),
+                ],
+                "ok",
+            )
+        });
+        run_one("security_headers", "GET", "path = \"/\"", &fx, None).evidence
+    }
+
+    #[test]
+    fn runner_referrer_policy_invalida_o_unsafe_url_cuenta_como_faltante() {
+        for value in ["banana", "unsafe-url", "", "unsafe-url, banana"] {
+            assert_eq!(
+                referrer_evidence(value),
+                "VULNERABLE: faltan Referrer-Policy",
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn runner_referrer_policy_con_algun_token_valido_es_ok() {
+        for value in [
+            "no-referrer, strict-origin-when-cross-origin",
+            "same-origin",
+            "Strict-Origin",
+            "banana, origin",
+        ] {
+            assert_eq!(
+                referrer_evidence(value),
+                "OK: X-Content-Type-Options, Referrer-Policy y protección anti-framing presentes",
+                "{value:?}"
+            );
+        }
     }
 
     #[test]
