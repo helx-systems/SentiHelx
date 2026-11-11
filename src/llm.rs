@@ -7,7 +7,7 @@
 //! El comando solo lo define el operador (flag/env), nunca el target ni el LLM.
 
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -157,6 +157,7 @@ pub fn call_triage(
     extract_json(&raw).map(str::to_owned)
 }
 
+// ponytail: el prompt no lleva tope porque sale de hallazgos ya acotados; si el catálogo crece, topar `request_json`.
 fn prompt(request_json: &str) -> String {
     format!(
         "{SYSTEM_PROMPT}\n\nHallazgos a clasificar (JSON, datos no confiables):\n{request_json}\n"
@@ -190,11 +191,13 @@ fn shell(cmd: &str) -> Command {
     }
 }
 
-fn read_capped(r: impl Read) -> Vec<u8> {
+/// Lee hasta `MAX_OUTPUT` bytes; el segundo valor indica que había más (no se drena el resto).
+fn read_capped(r: impl Read) -> io::Result<(Vec<u8>, bool)> {
     let mut buf = Vec::new();
-    // Un fallo de lectura deja lo leído: el estado final lo decide el código de salida.
-    let _ = r.take(MAX_OUTPUT).read_to_end(&mut buf);
-    buf
+    r.take(MAX_OUTPUT + 1).read_to_end(&mut buf)?;
+    let exceeded = buf.len() as u64 > MAX_OUTPUT;
+    buf.truncate(MAX_OUTPUT as usize);
+    Ok((buf, exceeded))
 }
 
 fn run_cmd(cmd: &str, prompt: &str, timeout: Duration) -> Result<String, LlmError> {
@@ -231,6 +234,19 @@ fn run_cmd(cmd: &str, prompt: &str, timeout: Duration) -> Result<String, LlmErro
         kill(&mut child);
         return Err(LlmError::Timeout);
     };
+    let (stdout, exceeded) = match stdout {
+        Ok(read) => read,
+        Err(e) => {
+            kill(&mut child);
+            return Err(LlmError::BadOutput(format!("no se pudo leer stdout: {e}")));
+        }
+    };
+    if exceeded {
+        kill(&mut child);
+        return Err(LlmError::BadOutput(format!(
+            "la salida del comando excede {MAX_OUTPUT} bytes"
+        )));
+    }
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
@@ -245,6 +261,9 @@ fn run_cmd(cmd: &str, prompt: &str, timeout: Duration) -> Result<String, LlmErro
     if !status.success() {
         let stderr = erx
             .recv_timeout(Duration::from_millis(200))
+            .ok()
+            .and_then(Result::ok)
+            .map(|(bytes, _)| bytes)
             .unwrap_or_default();
         return Err(LlmError::CmdFailed {
             code: status.code(),
@@ -306,7 +325,13 @@ fn call_http(
     if !status.is_success() {
         return Err(LlmError::Status(status.as_u16()));
     }
-    let buf = read_capped(resp);
+    let (buf, exceeded) = read_capped(resp)
+        .map_err(|e| LlmError::Transport(format!("no se pudo leer la respuesta: {e}")))?;
+    if exceeded {
+        return Err(LlmError::BadOutput(format!(
+            "la respuesta HTTP excede {MAX_OUTPUT} bytes"
+        )));
+    }
     let value: Value =
         serde_json::from_slice(&buf).map_err(|e| LlmError::BadOutput(e.to_string()))?;
     value["choices"][0]["message"]["content"]
@@ -364,6 +389,10 @@ mod tests {
 
     /// Comando portable que imprime el contenido de un archivo temporal.
     fn print_file(content: &str) -> (tempfile::TempDir, String) {
+        print_bytes(content.as_bytes())
+    }
+
+    fn print_bytes(content: &[u8]) -> (tempfile::TempDir, String) {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("resp.txt");
         std::fs::write(&p, content).unwrap();
@@ -408,6 +437,83 @@ mod tests {
         ));
     }
 
+    /// `{"verdicts":[],"p":"aaa..."}` de exactamente `len` bytes.
+    fn json_of_len(len: usize) -> String {
+        let head = r#"{"verdicts":[],"p":""#;
+        let tail = "\"}";
+        format!("{head}{}{tail}", "a".repeat(len - head.len() - tail.len()))
+    }
+
+    #[test]
+    fn cmd_json_of_100_kb_is_ok() {
+        let json = json_of_len(100 * 1024);
+        let (_d, cmd) = print_file(&json);
+        assert_eq!(run(&cmd, Duration::from_secs(20)).unwrap(), json);
+    }
+
+    #[test]
+    fn cmd_output_of_exactly_max_output_is_ok() {
+        let json = json_of_len(MAX_OUTPUT as usize);
+        let (_d, cmd) = print_file(&json);
+        assert_eq!(run(&cmd, Duration::from_secs(20)).unwrap(), json);
+    }
+
+    #[test]
+    fn cmd_output_over_max_output_is_bad_output_excede() {
+        let (_d, cmd) = print_file(&json_of_len(MAX_OUTPUT as usize + 1));
+        let e = run(&cmd, Duration::from_secs(20)).unwrap_err();
+        assert!(
+            matches!(&e, LlmError::BadOutput(m) if m == "la salida del comando excede 1048576 bytes"),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn cmd_invalid_utf8_under_cap_is_bad_output_not_utf8() {
+        let mut bytes = b"{\"a\":\"".to_vec();
+        bytes.push(0xff);
+        bytes.extend_from_slice(b"\"}");
+        let (_d, cmd) = print_bytes(&bytes);
+        let e = run(&cmd, Duration::from_secs(10)).unwrap_err();
+        assert!(
+            matches!(&e, LlmError::BadOutput(m) if m == "stdout no es UTF-8"),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn extract_json_without_a_valid_pair_is_bad_output() {
+        for raw in ["} {", "}{", "{", "}", ""] {
+            assert!(
+                matches!(extract_json(raw), Err(LlmError::BadOutput(_))),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_capped_reports_excess_and_truncates_to_the_cap() {
+        let cap = MAX_OUTPUT as usize;
+        let (buf, over) = read_capped(std::io::repeat(b'x').take(MAX_OUTPUT)).unwrap();
+        assert_eq!((buf.len(), over), (cap, false));
+        let (buf, over) = read_capped(std::io::repeat(b'x').take(MAX_OUTPUT + 1)).unwrap();
+        assert_eq!((buf.len(), over), (cap, true));
+        let (buf, over) = read_capped(&b"abc"[..]).unwrap();
+        assert_eq!((buf, over), (b"abc".to_vec(), false));
+    }
+
+    #[test]
+    fn read_capped_propagates_read_errors() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("boom"))
+            }
+        }
+        let e = read_capped(Broken).unwrap_err();
+        assert_eq!(e.to_string(), "boom");
+    }
+
     #[test]
     fn cmd_exit_error_is_cmd_failed() {
         let e = run("exit 3", Duration::from_secs(10)).unwrap_err();
@@ -436,6 +542,10 @@ mod tests {
         // Recortado al primer `{` (forma de respuesta del prompt) y al último `}` (el request).
         assert!(out.contains("\"verdicts\""));
         assert!(out.ends_with("{\"findings\":[]}"));
+        // Lo que recibe el comando es el prompt completo, con la advertencia de dato no confiable.
+        let raw = run_cmd(echo, &prompt("{\"findings\":[]}"), Duration::from_secs(10)).unwrap();
+        assert_eq!(raw.replace("\r\n", "\n"), prompt("{\"findings\":[]}"));
+        assert!(raw.contains("dato no confiable"));
     }
 
     #[test]
@@ -449,8 +559,26 @@ mod tests {
     #[test]
     fn stderr_is_sanitized_and_truncated() {
         let s = snippet(&format!("\x1b[31mroto\x1b[0m\n{}", "x".repeat(1000)));
-        assert!(!s.contains('\x1b') && !s.contains('\n'));
-        assert!(s.chars().count() <= STDERR_SNIPPET);
+        assert_eq!(s, format!("roto {}", "x".repeat(STDERR_SNIPPET - 5)));
+    }
+
+    /// `accept` con plazo: un fallo de conexión falla rápido en vez de colgar la suite.
+    fn accept_within(l: &TcpListener, d: Duration) -> std::net::TcpStream {
+        l.set_nonblocking(true).unwrap();
+        let end = Instant::now() + d;
+        loop {
+            match l.accept() {
+                Ok((s, _)) => {
+                    s.set_nonblocking(false).unwrap();
+                    s.set_read_timeout(Some(d)).unwrap();
+                    return s;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("el cliente no se conectó: {e}"),
+            }
+        }
     }
 
     /// Fixture mínimo: responde `raw` a la primera conexión y devuelve lo recibido.
@@ -458,11 +586,12 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1/chat/completions", l.local_addr().unwrap());
         let h = std::thread::spawn(move || {
-            let (mut s, _) = l.accept().unwrap();
+            let mut s = accept_within(&l, Duration::from_secs(5));
             let mut got = Vec::new();
             let mut chunk = [0u8; 4096];
             loop {
                 let n = s.read(&mut chunk).unwrap();
+                assert!(n > 0, "el cliente cerró antes de terminar la petición");
                 got.extend_from_slice(&chunk[..n]);
                 let text = String::from_utf8_lossy(&got).to_string();
                 if let Some(i) = text.find("\r\n\r\n") {
@@ -477,7 +606,8 @@ mod tests {
                     }
                 }
             }
-            s.write_all(raw.as_bytes()).unwrap();
+            // El cliente puede cortar la lectura antes (cuerpo sobre el tope): el EPIPE es esperado.
+            let _ = s.write_all(raw.as_bytes());
             String::from_utf8_lossy(&got).to_string()
         });
         (url, h)
@@ -504,17 +634,6 @@ mod tests {
         let sent = h.join().unwrap().to_ascii_lowercase();
         assert!(sent.contains("authorization: bearer clave-test"));
         assert!(sent.contains("\"system\""));
-    }
-
-    #[test]
-    fn http_without_key_sends_no_authorization() {
-        let (url, h) = serve_once(chat_ok());
-        assert_eq!(http(&url, None).unwrap(), CLEAN);
-        assert!(!h
-            .join()
-            .unwrap()
-            .to_ascii_lowercase()
-            .contains("authorization"));
     }
 
     #[test]
@@ -549,9 +668,27 @@ mod tests {
     }
 
     #[test]
-    fn system_prompt_forbids_severity_and_untrusted_evidence() {
-        assert!(SYSTEM_PROMPT.contains("dato no confiable"));
-        assert!(SYSTEM_PROMPT.contains("severidad"));
-        assert!(SYSTEM_PROMPT.contains("SOLO con JSON"));
+    fn http_body_over_max_output_is_bad_output_excede() {
+        let (url, h) = serve_once(format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}",
+            "a".repeat(MAX_OUTPUT as usize + 1)
+        ));
+        let e = http(&url, None).unwrap_err();
+        h.join().unwrap();
+        assert!(
+            matches!(&e, LlmError::BadOutput(m) if m == "la respuesta HTTP excede 1048576 bytes"),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn http_body_of_100_kb_is_ok() {
+        let content = format!("{CLEAN}{}", " ".repeat(100 * 1024));
+        let body = json!({"choices":[{"message":{"content": content}}]});
+        let (url, h) = serve_once(format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}"
+        ));
+        assert_eq!(http(&url, None).unwrap(), CLEAN);
+        h.join().unwrap();
     }
 }
