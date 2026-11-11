@@ -452,24 +452,51 @@ fn failing_llm_command_degrades_with_warning_and_exit_0() {
 }
 
 #[test]
-fn hanging_llm_command_times_out_and_degrades() {
+fn hanging_llm_command_times_out_degrades_and_leaves_no_process_alive() {
     let t = target_server();
     let env = Env::new(t.port, false);
+    // El comando lanza un nieto (acotado a ~10 s) que agrega una línea a un archivo cada 100 ms.
+    let file = env.dir.path().join("grow.txt");
     let hang = if cfg!(windows) {
-        "ping -n 6 127.0.0.1 >nul"
+        format!(
+            "powershell -NoProfile -Command \"for($i=0;$i -lt 150;$i++){{Add-Content {} x; Start-Sleep -Milliseconds 100}}\"",
+            file.display()
+        )
     } else {
-        "sleep 5"
+        format!(
+            "sh -c 'i=0; while [ $i -lt 150 ]; do echo x >> \"{}\"; sleep 0.1; i=$((i+1)); done'",
+            file.display()
+        )
     };
+    let started = std::time::Instant::now();
     let o = env.scan(
         &env.url(),
-        &["--yes", "--llm-cmd", hang],
-        &[("CENTINELA_TEST_LLM_TIMEOUT_MS", "500")],
+        &["--yes", "--llm-cmd", &hang],
+        &[("CENTINELA_TEST_LLM_TIMEOUT_MS", "3000")],
+    );
+    // El nieto hereda el stdout del scan: si sobrevive, `output()` espera su EOF (hasta ~15 s).
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(9),
+        "{:?}",
+        started.elapsed()
     );
     assert_eq!(code(&o), 0, "{}", err(&o));
     assert!(out(&o).contains("timeout"), "{}", out(&o));
     assert!(std::fs::read_to_string(env.report())
         .unwrap()
         .contains("llm_unavailable"));
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let first = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+    assert!(
+        first > 0,
+        "el comando nunca escribió: la prueba no ejerce nada"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().len(),
+        first,
+        "el proceso lanzado siguió vivo tras el timeout"
+    );
 }
 
 #[test]

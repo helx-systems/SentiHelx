@@ -186,7 +186,10 @@ fn shell(cmd: &str) -> Command {
     #[cfg(not(windows))]
     {
         let mut c = Command::new("sh");
+        use std::os::unix::process::CommandExt;
         c.args(["-c", cmd]);
+        // Grupo propio: `kill` alcanza al hijo y a sus descendientes con `-<pid>`.
+        c.process_group(0);
         c
     }
 }
@@ -231,18 +234,18 @@ fn run_cmd(cmd: &str, prompt: &str, timeout: Duration) -> Result<String, LlmErro
     }
 
     let Ok(stdout) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
-        kill(&mut child);
+        kill(&mut child)?;
         return Err(LlmError::Timeout);
     };
     let (stdout, exceeded) = match stdout {
         Ok(read) => read,
         Err(e) => {
-            kill(&mut child);
+            kill(&mut child)?;
             return Err(LlmError::BadOutput(format!("no se pudo leer stdout: {e}")));
         }
     };
     if exceeded {
-        kill(&mut child);
+        kill(&mut child)?;
         return Err(LlmError::BadOutput(format!(
             "la salida del comando excede {MAX_OUTPUT} bytes"
         )));
@@ -252,7 +255,7 @@ fn run_cmd(cmd: &str, prompt: &str, timeout: Duration) -> Result<String, LlmErro
             Ok(Some(s)) => break s,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
             Ok(None) => {
-                kill(&mut child);
+                kill(&mut child)?;
                 return Err(LlmError::Timeout);
             }
             Err(e) => return Err(LlmError::Spawn(e.to_string())),
@@ -273,10 +276,34 @@ fn run_cmd(cmd: &str, prompt: &str, timeout: Duration) -> Result<String, LlmErro
     String::from_utf8(stdout).map_err(|_| LlmError::BadOutput("stdout no es UTF-8".into()))
 }
 
-fn kill(child: &mut std::process::Child) {
-    // Si el proceso ya terminó, kill falla sin consecuencias; wait recoge el zombi.
-    let _ = child.kill();
-    let _ = child.wait();
+/// Mata al hijo y a sus descendientes. Un fallo de matar con el hijo todavía vivo es un error;
+/// si el hijo ya había salido no lo es.
+// ponytail: un nieto cuyo padre ya salió no se alcanza (taskkill /T y el grupo parten del pid del hijo);
+// mejora: `process-wrap` o un Job Object.
+fn kill(child: &mut std::process::Child) -> Result<(), LlmError> {
+    let pid = child.id().to_string();
+    let mut tree = Command::new(if cfg!(windows) { "taskkill" } else { "kill" });
+    if cfg!(windows) {
+        tree.args(["/T", "/F", "/PID", &pid]);
+    } else {
+        tree.args(["-s", "KILL", "--", &format!("-{pid}")]);
+    }
+    let tree_ok = tree
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    let direct = child.kill();
+    if !tree_ok && direct.is_err() && matches!(child.try_wait(), Ok(None)) {
+        return Err(LlmError::Spawn(format!(
+            "no se pudo matar el proceso {pid} del comando"
+        )));
+    }
+    child
+        .wait()
+        .map(|_| ())
+        .map_err(|e| LlmError::Spawn(format!("no se pudo esperar al proceso {pid}: {e}")))
 }
 
 /// stderr del comando es texto no confiable: sin ANSI/control, truncado y en una línea.
@@ -515,6 +542,13 @@ mod tests {
     }
 
     #[test]
+    fn kill_on_an_already_exited_child_is_not_an_error() {
+        let mut child = shell("exit 0").spawn().unwrap();
+        child.wait().unwrap();
+        assert!(matches!(kill(&mut child), Ok(())));
+    }
+
+    #[test]
     fn cmd_exit_error_is_cmd_failed() {
         let e = run("exit 3", Duration::from_secs(10)).unwrap_err();
         assert!(
@@ -529,6 +563,82 @@ mod tests {
         let e = run(hang_cmd(), Duration::from_millis(500)).unwrap_err();
         assert!(matches!(e, LlmError::Timeout), "{e}");
         assert!(t.elapsed() < Duration::from_secs(4));
+    }
+
+    /// Comando que lanza un nieto (acotado a ~10 s) que agrega una línea a `file` cada 100 ms.
+    fn growing_grandchild_cmd(file: &std::path::Path) -> String {
+        if cfg!(windows) {
+            format!(
+                "powershell -NoProfile -Command \"for($i=0;$i -lt 100;$i++){{Add-Content {} x; Start-Sleep -Milliseconds 100}}\"",
+                file.display()
+            )
+        } else {
+            format!(
+                "sh -c 'i=0; while [ $i -lt 100 ]; do echo x >> \"{}\"; sleep 0.1; i=$((i+1)); done'",
+                file.display()
+            )
+        }
+    }
+
+    #[test]
+    fn cmd_timeout_kills_the_grandchild_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("grow.txt");
+        let started = Instant::now();
+        let e = run(&growing_grandchild_cmd(&file), Duration::from_secs(3)).unwrap_err();
+        assert!(matches!(e, LlmError::Timeout), "{e}");
+        assert!(started.elapsed() < Duration::from_secs(6));
+        std::thread::sleep(Duration::from_secs(1));
+        let first = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+        assert!(
+            first > 0,
+            "el nieto nunca escribió: la prueba no ejerce nada"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+        let second = std::fs::metadata(&file).unwrap().len();
+        assert_eq!(second, first, "el nieto siguió escribiendo tras el timeout");
+    }
+
+    /// Padre que sale enseguida y deja un nieto con la tubería de stdout abierta, dormido ~30 s.
+    /// Devuelve el comando; el pid del nieto queda en `pidfile`.
+    fn detached_grandchild_cmd(pidfile: &std::path::Path) -> String {
+        if cfg!(windows) {
+            format!(
+                "powershell -NoProfile -Command \"$p=Start-Process -FilePath ping -ArgumentList '-n','31','127.0.0.1' -NoNewWindow -PassThru; $p.Id | Out-File -Encoding ascii {}\"",
+                pidfile.display()
+            )
+        } else {
+            format!("sleep 30 & echo $! > \"{}\"", pidfile.display())
+        }
+    }
+
+    fn kill_pid(pid: &str) {
+        if cfg!(windows) {
+            let _ = Command::new("taskkill").args(["/F", "/PID", pid]).output();
+        } else {
+            let _ = Command::new("kill").args(["-s", "KILL", pid]).output();
+        }
+    }
+
+    #[test]
+    fn cmd_parent_exits_but_grandchild_holds_stdout_does_not_hang() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid.txt");
+        let timeout = Duration::from_secs(4);
+        let started = Instant::now();
+        let r = run(&detached_grandchild_cmd(&pidfile), timeout);
+        let elapsed = started.elapsed();
+        // Limpieza del nieto antes de afirmar, para no dejarlo vivo si la aserción falla.
+        let pid = std::fs::read_to_string(&pidfile)
+            .unwrap_or_default()
+            .trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+            .to_owned();
+        kill_pid(&pid);
+        assert!(!pid.is_empty(), "el nieto no registró su pid: {r:?}");
+        assert!(elapsed < timeout + Duration::from_secs(3), "{elapsed:?}");
+        // El nieto retiene stdout: el lector no ve EOF y run_cmd espera todo el plazo, ni más ni menos.
+        assert!(matches!(r, Err(LlmError::Timeout)), "{r:?}");
+        assert!(elapsed >= timeout, "{elapsed:?}");
     }
 
     #[test]
