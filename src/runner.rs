@@ -350,7 +350,7 @@ impl<'a> Ctx<'a> {
         log.request.push_str(&format!(
             "{} {}\n{}\n\n",
             method.to_ascii_uppercase(),
-            redact::redact_query(&url),
+            redact::redact_urls(&url),
             header_lines(&headers)
         ));
         let resp = fetch(&self.client, method, &url, &headers)?;
@@ -371,7 +371,7 @@ impl<'a> Ctx<'a> {
             log.notes.push(format!(
                 "redirect {} no seguido, Location: {}",
                 resp.status,
-                redact::redact_query(loc)
+                redact::redact_urls(loc)
             ));
         }
         if resp.status == 429 {
