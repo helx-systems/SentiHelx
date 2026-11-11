@@ -171,13 +171,18 @@ impl Env {
 
     /// Comando portable que imprime un archivo con la respuesta del LLM.
     fn cmd_printing(&self, content: &str) -> String {
-        let p = self.dir.path().join("llm_resp.txt");
-        std::fs::write(&p, content).unwrap();
-        if cfg!(windows) {
-            format!("type \"{}\"", p.display())
-        } else {
-            format!("cat \"{}\"", p.display())
-        }
+        cmd_printing_in(self.dir.path(), content)
+    }
+}
+
+/// Comando portable que imprime un archivo con la respuesta del LLM.
+fn cmd_printing_in(dir: &std::path::Path, content: &str) -> String {
+    let p = dir.join("llm_resp.txt");
+    std::fs::write(&p, content).unwrap();
+    if cfg!(windows) {
+        format!("type \"{}\"", p.display())
+    } else {
+        format!("cat \"{}\"", p.display())
     }
 }
 
@@ -247,26 +252,191 @@ fn successful_run_with_cmd_llm() {
         stdout.contains("[1/9] headers-csp-script-unsafe... OK"),
         "{stdout}"
     );
-    assert!(
-        stdout.contains("3 confirmed, 1 needs_review, 3 likely_fp, 2 NotRun"),
-        "{stdout}"
-    );
     assert!(!stdout.contains("ADVERTENCIA"));
+    assert_eq!(
+        summary_line(&stdout),
+        "3 confirmed, 1 needs_review, 3 likely_fp, 2 NotRun"
+    );
+    // Los NotRun no van al LLM: su veredicto es el de `no_enviado_verdict` (needs_review, llm_unavailable).
     let report = std::fs::read_to_string(env.report()).unwrap();
-    for id in [
-        "headers-csp-script-unsafe#1",
-        "headers-csp-style-unsafe#1",
-        "cors-reflected-credentials#1",
-        "auth-bypass-admin#1",
-        "idor-second-identity#1",
-        "legacy-probe-disabled#1",
-        "cookies-flags#1",
-        "headers-security-basic#1",
-        "exposed-files#1",
+    for (test_id, label) in [
+        ("headers-csp-script-unsafe", "confirmed"),
+        ("headers-csp-style-unsafe", "confirmed"),
+        ("cors-reflected-credentials", "likely_fp"),
+        ("auth-bypass-admin", "needs_review"),
+        ("idor-second-identity", "needs_review"),
+        ("legacy-probe-disabled", "needs_review"),
+        ("cookies-flags", "likely_fp"),
+        ("headers-security-basic", "confirmed"),
+        ("exposed-files", "likely_fp"),
     ] {
-        assert!(report.contains(id), "falta {id}");
+        let sec = section(&report, test_id);
+        assert!(sec.contains(&format!("- ID: {test_id}#1\n")), "{sec}");
+        assert!(sec.contains(&format!("- Etiqueta: {label}\n")), "{sec}");
     }
     assert!(report.contains("llm"));
+}
+
+/// Línea de resumen de `scan`: la única con el desglose por etiqueta.
+fn summary_line(stdout: &str) -> &str {
+    stdout
+        .lines()
+        .find(|l| l.contains(" needs_review, "))
+        .unwrap_or_else(|| panic!("falta la línea de resumen: {stdout}"))
+}
+
+/// Sección del reporte de una prueba: desde su encabezado hasta el siguiente.
+fn section<'a>(report: &'a str, test_id: &str) -> &'a str {
+    report
+        .split(&format!("## {test_id} ("))
+        .nth(1)
+        .and_then(|s| s.split("\n## ").next())
+        .unwrap_or_else(|| panic!("falta la sección {test_id}: {report}"))
+}
+
+fn target_server_without_csp() -> Server {
+    serve(|req| {
+        let line = req.lines().next().unwrap_or_default();
+        if line.starts_with("GET / ") {
+            http("200 OK", "", "hola")
+        } else if line.starts_with("OPTIONS ") {
+            http("204 No Content", "", "")
+        } else {
+            http("404 Not Found", "", "nada")
+        }
+    })
+}
+
+/// #H11: sin LLM todas las pruebas quedan NotRun, o el scan no las envía; el marcador no debe existir.
+#[test]
+fn all_not_run_scan_never_invokes_the_llm() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    std::fs::write(
+        env.dir.path().join("targets.toml"),
+        format!(
+            "[[target]]\nurl = \"{}\"\nowner = true\nallow_private = true\nallowed_methods = [\"HEAD\"]\n",
+            env.url()
+        ),
+    )
+    .unwrap();
+    let marker = env.dir.path().join("marcador.txt");
+    let cmd = if cfg!(windows) {
+        format!("type nul > \"{}\"", marker.display())
+    } else {
+        format!("touch \"{}\"", marker.display())
+    };
+    let o = env.scan(&env.url(), &["--yes", "--llm-cmd", &cmd], &[]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    assert!(!marker.exists(), "el LLM se invocó sin hallazgos enviables");
+    assert_eq!(
+        summary_line(&out(&o)),
+        "0 confirmed, 0 needs_review, 0 likely_fp, 9 NotRun"
+    );
+}
+
+/// Un 429 del target en una prueba la deja Degraded: el resumen lo cuenta una sola vez, aparte.
+#[test]
+fn summary_counts_one_degraded_finding() {
+    let t = serve(|req| {
+        let line = req.lines().next().unwrap_or_default();
+        if line.starts_with("OPTIONS /api/") {
+            http("429 Too Many Requests", "", "lento")
+        } else if line.starts_with("GET / ") {
+            http(
+                "200 OK",
+                "Content-Security-Policy: default-src 'self'\r\n",
+                "hola",
+            )
+        } else if line.starts_with("OPTIONS ") {
+            http("204 No Content", "", "")
+        } else if line.starts_with("GET /admin ") {
+            http("403 Forbidden", "", "no")
+        } else {
+            http("404 Not Found", "", "nada")
+        }
+    });
+    let env = Env::new(t.port, false);
+    let cmd = env.cmd_printing(GOOD_VERDICTS);
+    let o = env.scan(&env.url(), &["--yes", "--llm-cmd", &cmd], &[]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    // cors-reflected-credentials es la Degraded: no entra en needs_review ni en likely_fp.
+    assert_eq!(
+        summary_line(&out(&o)),
+        "3 confirmed, 1 needs_review, 2 likely_fp, 2 NotRun, 1 Degraded"
+    );
+}
+
+/// Sin LLM todos los Ran quedan needs_review: el resumen no nombra TimedOut ni Degraded en cero.
+#[test]
+fn summary_omits_zero_timed_out_and_degraded() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let o = env.scan(&env.url(), &["--yes"], &[]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    let stdout = out(&o);
+    let line = summary_line(&stdout);
+    assert_eq!(line, "0 confirmed, 7 needs_review, 0 likely_fp, 2 NotRun");
+    assert!(!line.contains("0 TimedOut"), "{line}");
+    assert!(!line.contains("0 Degraded"), "{line}");
+}
+
+#[test]
+fn scan_progress_line_ends_in_vulnerable_for_missing_csp() {
+    let t = target_server_without_csp();
+    let env = Env::new(t.port, false);
+    let o = env.scan(&env.url(), &["--yes"], &[]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    let line = out(&o)
+        .lines()
+        .find(|l| l.starts_with("[1/9] headers-csp-script-unsafe..."))
+        .map(str::to_owned)
+        .expect("falta la línea de progreso");
+    assert_eq!(line, "[1/9] headers-csp-script-unsafe... VULNERABLE");
+}
+
+/// La severidad sale del catálogo: el LLM solo etiqueta, aunque responda confirmed o likely_fp a todo.
+#[test]
+fn llm_labels_never_change_catalog_severity() {
+    const RAN: [&str; 7] = [
+        "headers-csp-script-unsafe",
+        "headers-csp-style-unsafe",
+        "cors-reflected-credentials",
+        "auth-bypass-admin",
+        "cookies-flags",
+        "headers-security-basic",
+        "exposed-files",
+    ];
+    const SEVERITIES: [(&str, &str); 9] = [
+        ("headers-csp-script-unsafe", "medium"),
+        ("headers-csp-style-unsafe", "low"),
+        ("cors-reflected-credentials", "high"),
+        ("auth-bypass-admin", "critical"),
+        ("idor-second-identity", "critical"),
+        ("legacy-probe-disabled", "low"),
+        ("cookies-flags", "medium"),
+        ("headers-security-basic", "low"),
+        ("exposed-files", "high"),
+    ];
+    for label in ["confirmed", "likely_fp"] {
+        let t = target_server();
+        let env = Env::new(t.port, false);
+        let items: Vec<String> = RAN
+            .iter()
+            .map(|id| format!(r#"{{"finding_id":"{id}#1","label":"{label}","rationale":"x"}}"#))
+            .collect();
+        let cmd = env.cmd_printing(&format!(r#"{{"verdicts":[{}]}}"#, items.join(",")));
+        let o = env.scan(&env.url(), &["--yes", "--llm-cmd", &cmd], &[]);
+        assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+        let report = std::fs::read_to_string(env.report()).unwrap();
+        for (test_id, sev) in SEVERITIES {
+            let sec = section(&report, test_id);
+            assert!(sec.contains(&format!("- Severidad: {sev}\n")), "{sec}");
+            if RAN.contains(&test_id) {
+                assert!(sec.contains(&format!("- Etiqueta: {label}\n")), "{sec}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -651,13 +821,7 @@ impl EvalEnv {
     }
 
     fn cmd_printing(&self, content: &str) -> String {
-        let p = self.dir.path().join("llm_resp.txt");
-        std::fs::write(&p, content).unwrap();
-        if cfg!(windows) {
-            format!("type \"{}\"", p.display())
-        } else {
-            format!("cat \"{}\"", p.display())
-        }
+        cmd_printing_in(self.dir.path(), content)
     }
 }
 
