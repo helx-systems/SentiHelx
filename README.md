@@ -2,6 +2,41 @@
 
 Escáner de seguridad local para tus propios targets, con triaje por LLM opcional.
 
+## Instalación y Requisitos
+
+- **Requisitos**: Rust 1.75+ y `cargo`.
+- **Compilación en release**:
+  ```bash
+  cargo build --release
+  ```
+  El binario queda en `target/release/centinela` (o `target/release/centinela.exe` en Windows).
+- **Instalación local en PATH**:
+  ```bash
+  cargo install --path .
+  ```
+
+## Inicio rápido (Demo reproducible)
+
+Prueba el escáner completo localmente en 30 segundos sin configurar staging ni infraestructura:
+
+1. **Inicia el target de prueba vulnerable**:
+   ```bash
+   python scripts/demo_target.py --port 3000
+   ```
+2. **Copia los objetivos de ejemplo**:
+   ```bash
+   cp targets.example.toml targets.toml
+   ```
+3. **Lanza el scan** (con `--yes` para confirmación no interactiva):
+   ```bash
+   cargo run --release -- scan --target http://127.0.0.1:3000 --yes
+   ```
+4. **Verifica la remediación** (inicia el demo con `--fixed` y re-escanea):
+   ```bash
+   python scripts/demo_target.py --port 3000 --fixed
+   cargo run --release -- scan --target http://127.0.0.1:3000 --yes
+   ```
+
 ## Uso
 
 ```
@@ -84,3 +119,20 @@ centinela eval --llm claude [--expected expected.toml] [--out eval.md]
 - Aborta con exit 1 antes de llamar al LLM si el holdout no tiene exactamente 20 entradas, si `calibration` tiene más de 10 o si hay ids repetidos. `calibration` no entra en la cifra: solo se lista aparte.
 - Clase positiva = `confirmed`; `needs_review` y los veredictos degradados cuentan como NO confirmed. Denominador 0 imprime `n/a (sin casos)`.
 - El reporte (stdout y `--out`, escritura atómica) trae precisión y recall del LLM y del baseline, cada cifra con su intervalo de Clopper-Pearson 95%, y el hash SHA-256 del prompt congelado. Un lote del LLM caído o fuera de esquema aborta sin cifras.
+
+## Catálogo activo de pruebas
+
+| ID | Categoría | Severidad | Descripción del chequeo |
+|---|---|---|---|
+| `headers-csp-script-unsafe` | `headers` | Medium | Falta CSP, o `script-src` / `default-src` con `'unsafe-inline'` o `'unsafe-eval'` |
+| `headers-csp-style-unsafe` | `headers` | Low | `style-src` / `default-src` con `'unsafe-inline'` (sin CSP es cubierto por el anterior) |
+| `cors-reflected-credentials` | `cors` | High | Reflejo de origen ajeno o null con `Access-Control-Allow-Credentials: true` |
+| `auth-bypass-admin` | `auth` | Critical | Comparación de ruta `/admin` contra baseline aleatorio sin seguir redirecciones |
+| `idor-second-identity` | `idor` | Critical | Intento de acceso cruzado a recursos privados usando credenciales de otra identidad |
+| `cookies-flags` | `cookies` | Medium | `Set-Cookie` sin flags de protección `HttpOnly` o `Secure` |
+| `headers-security-basic` | `headers` | Low | Falta de `X-Content-Type-Options: nosniff`, `Referrer-Policy` o `X-Frame-Options` |
+| `exposed-files` | `exposure` | High | Exposición pública de archivos sensibles (`/.git/HEAD`, `/.env`) |
+
+## Licencia
+
+Pendiente de definición por el autor del proyecto.
