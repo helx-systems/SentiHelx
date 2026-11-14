@@ -24,7 +24,7 @@ const PATTERNS: [&str; 14] = [
 /// Palabras que solo cuentan como segmento entero (`bypass`, `compass` no).
 const SEGMENTS: [&str; 3] = ["pass", "otp", "passcode"];
 /// Claves de `clave=valor` en texto libre: lista estricta, sin subcadenas.
-const KV_KEYS: [&str; 12] = [
+const KV_KEYS: [&str; 13] = [
     "password",
     "passwd",
     "pwd",
@@ -37,6 +37,7 @@ const KV_KEYS: [&str; 12] = [
     "api_key",
     "apikey",
     "jwt",
+    "session_id",
 ];
 
 /// Decodifica `%XX` para que `sess%69on` no esquive el patrón.
@@ -298,7 +299,7 @@ fn secret_len(b: &[u8]) -> Option<usize> {
         }
         return Some(i + 1 + run(&b[i + 1..], is_b64url));
     }
-    if b.starts_with(b"AKIA") {
+    if b.starts_with(b"AKIA") || b.starts_with(b"ASIA") {
         let n = run(&b[4..], |c| c.is_ascii_uppercase() || c.is_ascii_digit());
         return (n == 16).then_some(20);
     }
@@ -325,8 +326,34 @@ fn secret_len(b: &[u8]) -> Option<usize> {
     None
 }
 
+/// Coincidencia de una clave de `KV_KEYS`, con o sin comillas simples/dobles.
+/// Devuelve el largo consumido por la clave y sus comillas.
+fn match_kv_key(b: &[u8], prev: Option<u8>) -> Option<usize> {
+    if prev.is_some_and(|p| p.is_ascii_alphanumeric() || p == b'_' || p == b'-') {
+        return None;
+    }
+    for &key in &KV_KEYS {
+        let kb = key.as_bytes();
+        // Caso con comilla: "clave" o 'clave'
+        if (b.starts_with(b"\"") || b.starts_with(b"'")) && b.len() >= kb.len() + 2 {
+            let q = b[0];
+            if b[1..1 + kb.len()].eq_ignore_ascii_case(kb) && b[1 + kb.len()] == q {
+                return Some(1 + kb.len() + 1);
+            }
+        }
+        // Caso sin comilla: clave (requiere límite de palabra)
+        if b.len() >= kb.len() && b[..kb.len()].eq_ignore_ascii_case(kb) {
+            let next = b.get(kb.len()).copied();
+            if next.is_none_or(|c| !c.is_ascii_alphanumeric() && c != b'_' && c != b'-') {
+                return Some(kb.len());
+            }
+        }
+    }
+    None
+}
+
 /// Patrones que conservan su etiqueta: `cookie:`/`set-cookie:` al inicio de línea (resto de la línea) y
-/// `clave=valor` de `KV_KEYS`. Devuelve (bytes que se conservan, fin del tramo a enmascarar).
+/// `clave=valor` o `"clave": "valor"` de `KV_KEYS`. Devuelve (bytes que se conservan, fin del tramo a enmascarar).
 fn labeled(b: &[u8], before: &[u8]) -> Option<(usize, usize)> {
     let prev = before.last().copied();
     if prev.is_some_and(|p| p.is_ascii_alphanumeric()) {
@@ -349,24 +376,72 @@ fn labeled(b: &[u8], before: &[u8]) -> Option<(usize, usize)> {
         let end = keep + run(&b[keep..], |c| c != b'\n' && c != b'\r');
         return (end > keep).then_some((keep, end));
     }
-    if prev.is_some_and(|p| p == b'_' || p == b'-') {
+
+    let key_len = match_kv_key(b, prev)?;
+    let mut cursor = key_len;
+    cursor += run(&b[cursor..], |c| c == b' ' || c == b'\t');
+    if cursor >= b.len() || (b[cursor] != b'=' && b[cursor] != b':') {
         return None;
     }
-    let key = KV_KEYS.iter().find(|k| {
-        b.len() > k.len() && b[..k.len()].eq_ignore_ascii_case(k.as_bytes()) && b[k.len()] == b'='
-    })?;
-    let mut keep = key.len() + 1;
-    let mut lead = 0;
-    if matches!(b.get(keep), Some(b'"' | b'\'')) {
-        keep += 1;
-        // Entre comillas el valor puede abrir con espacios: `password=" S"`.
-        lead = run(&b[keep..], |c| c == b' ' || c == b'\t');
+    let sep = b[cursor];
+    cursor += 1;
+    if sep == b':' {
+        cursor += run(&b[cursor..], |c| c == b' ' || c == b'\t');
+    } else {
+        let blanks = run(&b[cursor..], |c| c == b' ' || c == b'\t');
+        if blanks > 0 && !matches!(b.get(cursor + blanks), Some(b'"' | b'\'')) {
+            return None;
+        }
+        cursor += blanks;
     }
-    let start = keep + lead;
-    let end = start
-        + run(&b[start..], |c| {
+    if cursor >= b.len() {
+        return None;
+    }
+
+    let mut keep = cursor;
+    let quote = match b.get(keep) {
+        Some(&q @ (b'"' | b'\'')) => {
+            keep += 1;
+            Some(q)
+        }
+        _ => None,
+    };
+
+    let start = keep;
+    let end = if let Some(q) = quote {
+        // Con comilla: consumir hasta la comilla de cierre homóloga o fin de línea (\n, \r),
+        // respetando escapes como `\"`. Si la comilla no cierra antes del fin de línea,
+        // enmascara toda la línea para no dejar bytes del secreto en claro.
+        let rest = &b[start..];
+        let mut idx = 0;
+        while idx < rest.len() {
+            let c = rest[idx];
+            if c == b'\n' || c == b'\r' {
+                break;
+            }
+            if c == b'\\' && idx + 1 < rest.len() {
+                idx += 2;
+                continue;
+            }
+            if c == q {
+                break;
+            }
+            idx += 1;
+        }
+        let val = &rest[..idx];
+        if val.iter().all(|&c| c == b' ' || c == b'\t') {
+            return None;
+        }
+        start + idx
+    } else {
+        // Sin comilla: hasta whitespace, fin de línea o delimitadores &;,"'
+        let rest = &b[start..];
+        let len = run(rest, |c| {
             !c.is_ascii_whitespace() && !b"&;,\"'".contains(&c)
         });
+        start + len
+    };
+
     (end > start).then_some((keep, end))
 }
 
@@ -728,6 +803,55 @@ abc123
     fn redact_body_masks_aws_access_key() {
         let out = redact_body(&format!("id {AKIA} y {AKIA}X no, AKIASHORT"));
         assert_eq!(out, format!("id {MASK} y {AKIA}X no, AKIASHORT"));
+        const ASIA: &str = "ASIATEXAMPLEKEY12345";
+        let out_asia = redact_body(&format!("token {ASIA} y {ASIA}X no"));
+        assert_eq!(out_asia, format!("token {MASK} y {ASIA}X no"));
+    }
+
+    #[test]
+    fn redact_body_masks_yaml_colon_and_quotes_with_spaces() {
+        assert_eq!(
+            redact_body("password: \"secret with spaces\" fin"),
+            format!("password: \"{MASK}\" fin")
+        );
+        assert_eq!(
+            redact_body("session_id: my_session_value\nuser: ana"),
+            format!("session_id: {MASK}\nuser: ana")
+        );
+        assert_eq!(
+            mask_secrets("{\"session_id\": \"val_123\", \"api_key\": \"key with spaces\"}"),
+            format!("{{\"session_id\": \"{MASK}\", \"api_key\": \"{MASK}\"}}")
+        );
+        assert_eq!(
+            redact_body("data: password='hello world 123'&other=1"),
+            format!("data: password='{MASK}'&other=1")
+        );
+        // Comillas escapadas dentro del valor:
+        assert_eq!(
+            mask_secrets(r#"{"password": "pa\"ss word", "next": 1}"#),
+            format!(r#"{{"password": "{MASK}", "next": 1}}"#)
+        );
+        // Negativos de límite de palabra en texto libre:
+        assert_eq!(redact_body("campo mypassword=123"), "campo mypassword=123");
+        assert_eq!(redact_body("xpassword: 123"), "xpassword: 123");
+    }
+
+    #[test]
+    fn redact_body_handles_long_and_unclosed_quotes_without_leaks() {
+        // Secreto largo con comilla cerrada: todo el secreto queda enmascarado
+        let long_secret = format!("info: password=\"{}\" fin", "X".repeat(1000));
+        let redacted = redact_body(&long_secret);
+        assert_eq!(redacted, format!("info: password=\"{MASK}\" fin"));
+        assert!(!redacted.contains('X'));
+
+        // Secreto sin comilla de cierre en una línea: se enmascara hasta el fin de línea
+        let unclosed = format!("info: password=\"{}\nnext_line=ok", "B".repeat(1000));
+        let redacted_unclosed = redact_body(&unclosed);
+        assert_eq!(
+            redacted_unclosed,
+            format!("info: password=\"{MASK}\nnext_line=ok")
+        );
+        assert!(!redacted_unclosed.contains('B'));
     }
 
     #[test]

@@ -435,7 +435,20 @@ impl<'a> Ctx<'a> {
                     None => continue,
                 },
             };
-            for v in values {
+            let val_list: Vec<&str> = values.collect();
+            let has_modern_script_protection = script
+                && val_list.iter().any(|v| {
+                    let lower = v.to_ascii_lowercase();
+                    lower.starts_with("'nonce-")
+                        || lower.starts_with("'sha256-")
+                        || lower.starts_with("'sha384-")
+                        || lower.starts_with("'sha512-")
+                        || lower == "'strict-dynamic'"
+                });
+            for v in val_list {
+                if v.eq_ignore_ascii_case("'unsafe-inline'") && has_modern_script_protection {
+                    continue;
+                }
                 if let Some(k) = kinds.iter().find(|k| v.eq_ignore_ascii_case(k)) {
                     return Ok(format!("VULNERABLE: {name} permite {k}"));
                 }
@@ -451,7 +464,11 @@ impl<'a> Ctx<'a> {
         let path = path_of(t)?;
         let mut found = None;
         for origin in [self.origin.as_str(), EVIL_ORIGIN, "null"] {
-            let r = self.exec(log, &t.method, path, vec![("Origin".into(), origin.into())])?;
+            let headers = vec![
+                ("Origin".into(), origin.into()),
+                ("Access-Control-Request-Method".into(), "GET".into()),
+            ];
+            let r = self.exec(log, &t.method, path, headers)?;
             let reflected = r.header("access-control-allow-origin") == Some(origin);
             let creds = r
                 .header("access-control-allow-credentials")
@@ -620,10 +637,19 @@ impl<'a> Ctx<'a> {
             vec![],
         )?;
         let mut found = Vec::new();
-        for (rel, marker) in [(GIT_HEAD, "ref: "), ("/.env", "línea KEY=")] {
+        for (rel, default_marker) in [
+            (GIT_HEAD, "ref: "),
+            (GIT_CONFIG, "[core]"),
+            ("/.env", "línea KEY="),
+        ] {
             let r = self.exec_with(log, &t.method, &format!("{base}{rel}"), vec![], false)?;
             let distinct = !baseline.is_2xx() || r.body != baseline.body;
             if r.is_2xx() && distinct && has_marker(rel, &r.body) {
+                let marker = if rel == GIT_HEAD && !r.body.trim_start().starts_with("ref: ") {
+                    "40 hex"
+                } else {
+                    default_marker
+                };
                 found.push(format!(
                     "{rel} responde {} y contiene el marcador '{marker}' ({} bytes)",
                     r.status,
@@ -633,7 +659,7 @@ impl<'a> Ctx<'a> {
         }
         Ok(if found.is_empty() {
             format!(
-                "OK: sin .git/HEAD ni .env expuestos (baseline {})",
+                "OK: sin archivos sensibles expuestos (.git/HEAD, .git/config, .env) (baseline {})",
                 baseline.status
             )
         } else {
@@ -643,6 +669,7 @@ impl<'a> Ctx<'a> {
 }
 
 const GIT_HEAD: &str = "/.git/HEAD";
+const GIT_CONFIG: &str = "/.git/config";
 
 /// Valores de `Referrer-Policy` que limitan la fuga del referrer (`unsafe-url` y los desconocidos no cuentan).
 const VALID_REFERRER_POLICIES: [&str; 7] = [
@@ -657,8 +684,12 @@ const VALID_REFERRER_POLICIES: [&str; 7] = [
 
 /// Marcador esperado según el archivo sondeado.
 fn has_marker(rel: &str, body: &str) -> bool {
+    let t = body.trim();
     if rel == GIT_HEAD {
-        body.trim_start().starts_with("ref: ")
+        t.starts_with("ref: ")
+            || (matches!(t.len(), 40 | 64) && t.chars().all(|c| c.is_ascii_hexdigit()))
+    } else if rel == GIT_CONFIG {
+        t.lines().any(|l| l.trim_start().starts_with("[core]"))
     } else {
         has_env_line(body)
     }
@@ -897,6 +928,41 @@ mod tests {
     }
 
     #[test]
+    fn runner_csp_tolera_unsafe_inline_con_nonce_o_strict_dynamic_pero_no_eval() {
+        assert_eq!(
+            csp_pair(Some(
+                "default-src 'self'; script-src 'self' 'nonce-abc123' 'unsafe-inline'"
+            )),
+            (false, false)
+        );
+        // Case-insensitive ('NONCE-') y hashes ('sha256-'):
+        assert_eq!(
+            csp_pair(Some(
+                "default-src 'self'; script-src 'self' 'NONCE-ABC123' 'unsafe-inline'"
+            )),
+            (false, false)
+        );
+        assert_eq!(
+            csp_pair(Some(
+                "default-src 'self'; script-src 'sha256-RFWz2N1l2Hz7hf2DZty8X580Ka80UAAMdOW647U7V9U=' 'unsafe-inline'"
+            )),
+            (false, false)
+        );
+        assert_eq!(
+            csp_pair(Some(
+                "default-src 'self'; script-src 'strict-dynamic' 'unsafe-inline'"
+            )),
+            (false, false)
+        );
+        assert_eq!(
+            csp_pair(Some(
+                "default-src 'self'; script-src 'nonce-abc123' 'unsafe-inline' 'unsafe-eval'"
+            )),
+            (true, false)
+        );
+    }
+
+    #[test]
     fn runner_csp_style_inseguro_solo_marca_style() {
         // helx.page: script estricto, style con unsafe-inline.
         assert_eq!(
@@ -960,6 +1026,10 @@ mod tests {
         );
         assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
         assert_eq!(f.request.matches("OPTIONS ").count(), 3);
+        assert!(f
+            .request
+            .to_ascii_lowercase()
+            .contains("access-control-request-method: get"));
     }
 
     #[test]
@@ -1331,6 +1401,42 @@ mod tests {
             assert!(!dump.contains(secreto), "{secreto} en {dump}");
         }
         assert!(f.response.contains("body omitido"));
+    }
+
+    #[test]
+    fn runner_archivos_expuestos_detecta_detached_head_y_git_config() {
+        let fx = spawn(|r| match r.path.as_str() {
+            "/.git/HEAD" => reply(200, &[], "0123456789abcdef0123456789abcdef01234567\n"),
+            "/.git/config" => reply(200, &[], "[core]\n\trepositoryformatversion = 0\n"),
+            _ => reply(404, &[], "nada"),
+        });
+        let f = exposed(&fx);
+        assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
+        assert!(f.evidence.contains("/.git/HEAD") && f.evidence.contains("/.git/config"));
+
+        // Repositorio sha256 con commit hash de 64 hex:
+        let fx_sha256 = spawn(|r| match r.path.as_str() {
+            "/.git/HEAD" => reply(
+                200,
+                &[],
+                "0123456789abcdef0123456789abcdef012345670123456789abcdef01234567\n",
+            ),
+            _ => reply(404, &[], "nada"),
+        });
+        assert!(exposed(&fx_sha256).evidence.starts_with("VULNERABLE"));
+
+        // Negativos: 38 hex o texto no hexadecimal no se consideran commit hash
+        let fx_neg = spawn(|r| match r.path.as_str() {
+            "/.git/HEAD" => reply(200, &[], "0123456789abcdef0123456789abcdef012345\n"), // 38 hex
+            _ => reply(404, &[], "nada"),
+        });
+        assert!(exposed(&fx_neg).evidence.starts_with("OK"));
+
+        let fx_not_hex = spawn(|r| match r.path.as_str() {
+            "/.git/HEAD" => reply(200, &[], "0123456789abcdef0123456789abcdef0123456Z\n"), // 40 chars pero con 'Z'
+            _ => reply(404, &[], "nada"),
+        });
+        assert!(exposed(&fx_not_hex).evidence.starts_with("OK"));
     }
 
     #[test]

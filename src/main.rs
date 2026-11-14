@@ -130,6 +130,9 @@ struct ScanArgs {
     /// Código de salida 4 si hay hallazgos (o 5 si hay pruebas incompletas) con severidad >= umbral
     #[arg(long, value_enum)]
     fail_on: Option<FailOnSeverity>,
+    /// Con --fail-on, permite que un veredicto likely_fp del LLM descarte el hallazgo del fallo de CI
+    #[arg(long, requires = "fail_on")]
+    trust_llm_fp: bool,
 }
 
 /// Selección de backend LLM compartida por `scan` y `eval`. Precedencia: flag > env > centinela.toml.
@@ -346,9 +349,12 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
             f.severity >= min_sev
                 && f.status == Status::Ran
                 && f.evidence.starts_with("VULNERABLE")
-                && !outcome.verdicts.iter().any(|v| {
-                    v.finding_id == f.id && v.label == Label::LikelyFp && v.source == Source::Llm
-                })
+                && !(args.trust_llm_fp
+                    && outcome.verdicts.iter().any(|v| {
+                        v.finding_id == f.id
+                            && v.label == Label::LikelyFp
+                            && v.source == Source::Llm
+                    }))
         });
         if has_findings {
             return Err(CliError::new(

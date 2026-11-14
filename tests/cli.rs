@@ -1076,7 +1076,23 @@ fn fail_on_threshold_matches_or_exceeds() {
         &["--yes", "--fail-on", "medium", "--llm-cmd", &cmd],
         &[],
     );
-    assert_eq!(code(&o_fp), 0, "{}{}", out(&o_fp), err(&o_fp));
+    // Por defecto el likely_fp del LLM no anula la evidencia determinista VULNERABLE en CI
+    assert_eq!(code(&o_fp), 4, "{}{}", out(&o_fp), err(&o_fp));
+
+    let o_trust = env.scan(
+        &env.url(),
+        &[
+            "--yes",
+            "--fail-on",
+            "medium",
+            "--trust-llm-fp",
+            "--llm-cmd",
+            &cmd,
+        ],
+        &[],
+    );
+    // Con --trust-llm-fp explícito, el descarte del LLM sí se respeta
+    assert_eq!(code(&o_trust), 0, "{}{}", out(&o_trust), err(&o_trust));
 }
 
 #[test]

@@ -28,6 +28,8 @@ pub fn escape_markdown(s: &str) -> String {
                 '|' => out.push_str("\\|"),
                 '<' => out.push_str("\\<"),
                 '>' => out.push_str("\\>"),
+                '[' => out.push_str("\\["),
+                ']' => out.push_str("\\]"),
                 c => out.push(c),
             }
         }
@@ -271,6 +273,16 @@ mod tests {
     }
 
     #[test]
+    fn escape_markdown_escapes_brackets_preventing_markdown_injection() {
+        let input = "Payload: ![tracker](https://evil.com/leak.png) and [click](http://evil.com)";
+        let escaped = escape_markdown(input);
+        assert_eq!(
+            escaped,
+            "Payload: !\\[tracker\\](https://evil.com/leak.png) and \\[click\\](http://evil.com)"
+        );
+    }
+
+    #[test]
     fn render_report_marks_finding_without_verdict_as_absent() {
         let findings = vec![finding(0, "T0#0", Status::Ran)];
         let out = render_report(&findings, &[]);
@@ -327,5 +339,21 @@ mod tests {
         assert!(out.contains("- Referencia: https://example.com/ref"));
         assert!(!out.contains("No debe salir"));
         assert!(!out.contains("https://example.com/no"));
+    }
+
+    #[test]
+    fn render_report_escapes_markdown_injections_in_rationale() {
+        let findings = vec![finding(0, "T0#0", Status::Ran)];
+        let verdicts = vec![verdict(
+            "T0#0",
+            Label::Confirmed,
+            "Mira este exploit: ![leak](https://attacker.com/leak.png) y [click](http://evil.com)",
+            Source::Llm,
+        )];
+        let out = render_report(&findings, &verdicts);
+        assert!(!out.contains("![leak]"));
+        assert!(!out.contains("[click]"));
+        assert!(out.contains("!\\[leak\\]"));
+        assert!(out.contains("\\[click\\]"));
     }
 }
