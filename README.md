@@ -135,6 +135,12 @@ centinela eval --llm claude [--expected expected.toml] [--out eval.md]
 | `headers-security-basic` | `headers` | Low | Falta de `X-Content-Type-Options: nosniff`, `Referrer-Policy` o `X-Frame-Options` |
 | `exposed-files` | `exposure` | High | Exposición pública de archivos sensibles (`/.git/HEAD`, `/.env`) |
 
+## Nombre y versionado
+
+- **Binario y producto**: `centinela` (CLI ejecutable `centinela scan`, `centinela eval`).
+- **Repositorio**: `Zemamo`.
+- **Versionado**: SemVer (`0.1.0`). Los tags y releases formales se publican según el ciclo de releases del autor.
+
 ## Licencia
 
 Pendiente de definición por el autor del proyecto.
