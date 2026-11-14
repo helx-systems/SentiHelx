@@ -436,12 +436,31 @@ fn print_plan(targets_path: &Path, target: &Target, addr: std::net::SocketAddr, 
     }
 }
 
+/// Rechaza salvo que stdin y stderr sean ambos terminales.
+fn must_refuse(stdin_tty: bool, stderr_tty: bool) -> bool {
+    !(stdin_tty && stderr_tty)
+}
+
+/// Etiqueta de progreso de una prueba `Ran` según el prefijo de su evidencia.
+fn progress_label(evidence: &str) -> &'static str {
+    if evidence.starts_with("VULNERABLE") {
+        "VULNERABLE"
+    } else if evidence.starts_with("OK") {
+        "OK"
+    } else {
+        "Ran"
+    }
+}
+
 /// Sin TTY y sin --yes no se asume consentimiento.
 fn confirm(yes: bool) -> Result<(), CliError> {
     if yes {
         return Ok(());
     }
-    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+    if must_refuse(
+        std::io::stdin().is_terminal(),
+        std::io::stderr().is_terminal(),
+    ) {
         return Err(CliError::new(
             EXIT_DECLINED,
             "sin terminal interactiva y sin --yes: no se manda ningún request",
@@ -465,9 +484,7 @@ fn print_progress(findings: &[Finding]) {
     let total = findings.len();
     for (i, f) in findings.iter().enumerate() {
         let outcome = match &f.status {
-            Status::Ran if f.evidence.starts_with("VULNERABLE") => "VULNERABLE".to_owned(),
-            Status::Ran if f.evidence.starts_with("OK") => "OK".to_owned(),
-            Status::Ran => "Ran".to_owned(),
+            Status::Ran => progress_label(&f.evidence).to_owned(),
             Status::NotRun(r) => format!("NotRun ({r})"),
             Status::TimedOut(r) => format!("TimedOut ({r})"),
             Status::Degraded(r) => format!("Degraded ({r})"),
@@ -588,5 +605,51 @@ mod tests {
             summary(&findings, &verdicts),
             "1 confirmed, 1 needs_review, 1 likely_fp, 1 NotRun, 1 TimedOut"
         );
+    }
+
+    #[test]
+    fn must_refuse_only_when_both_streams_are_tty() {
+        assert!(!must_refuse(true, true));
+    }
+
+    #[test]
+    fn must_refuse_when_stdin_is_not_tty() {
+        assert!(must_refuse(true, false));
+    }
+
+    #[test]
+    fn must_refuse_when_stderr_is_not_tty() {
+        assert!(must_refuse(false, true));
+    }
+
+    #[test]
+    fn must_refuse_when_neither_stream_is_tty() {
+        assert!(must_refuse(false, false));
+    }
+
+    #[test]
+    fn progress_label_reads_vulnerable_prefix() {
+        assert_eq!(progress_label("VULNERABLE: x"), "VULNERABLE");
+    }
+
+    #[test]
+    fn progress_label_reads_ok_prefix() {
+        assert_eq!(progress_label("OK: x"), "OK");
+    }
+
+    #[test]
+    fn progress_label_defaults_to_ran_without_prefix() {
+        assert_eq!(progress_label("otra cosa"), "Ran");
+    }
+
+    #[test]
+    fn progress_label_empty_evidence_is_ran() {
+        assert_eq!(progress_label(""), "Ran");
+    }
+
+    #[test]
+    fn progress_label_requires_prefix_at_start() {
+        assert_eq!(progress_label("x VULNERABLE: y"), "Ran");
+        assert_eq!(progress_label("x OK: y"), "Ran");
     }
 }

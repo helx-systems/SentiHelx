@@ -257,9 +257,7 @@ fn is_restricted(ip: IpAddr) -> bool {
                 let o = v6.octets();
                 return is_restricted_v4(Ipv4Addr::new(o[12], o[13], o[14], o[15]));
             }
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || (seg[0] & 0xfe00) == 0xfc00 // unique local fc00::/7
+            (seg[0] & 0xfe00) == 0xfc00 // unique local fc00::/7
                 || (seg[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
                 || (seg[0] & 0xff00) == 0xff00 // multicast ff00::/8
                 || seg[0] == 0x2002 // 6to4 2002::/16
@@ -588,13 +586,122 @@ identity_b = { type = "cookie", value = "session=b", resource_id = "2" }
         assert!(identity_expired(&identity(Some("2026-11-01T00:00:00Z")), now).unwrap());
         assert!(!identity_expired(&identity(Some("2026-12-01T00:00:00Z")), now).unwrap());
         assert!(!identity_expired(&identity(None), now).unwrap());
-        assert!(identity_expired(&identity(Some("ayer")), now).is_err());
+        assert!(matches!(
+            identity_expired(&identity(Some("ayer")), now),
+            Err(ConfigError::InvalidTime { ref value, .. }) if value == "ayer"
+        ));
     }
 
     #[test]
     fn config_debug_de_identidad_oculta_valor() {
         let dbg = format!("{:?}", identity(None));
         assert!(!dbg.contains("session=abc"));
+        assert!(!dbg.contains("abc"), "{dbg}");
+        assert!(dbg.contains("<oculto>"), "{dbg}");
+        assert!(dbg.contains("resource_id: \"42\""), "{dbg}");
+    }
+
+    #[test]
+    fn config_ula_fc00_7_bloqueada_y_borde_inferior_pasa() {
+        for ip in [
+            "fc00::1",
+            "fd12:3456:789a::1",
+            "fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        ] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert_eq!(
+                check_target_ip(ip, false),
+                Err(ConfigError::PrivateAddress(ip)),
+                "{ip}"
+            );
+        }
+        let borde: IpAddr = "fbff:ffff::1".parse().unwrap();
+        assert_eq!(check_target_ip(borde, false), Ok(()));
+    }
+
+    #[test]
+    fn config_loopback_y_no_especificada_v6_bloqueadas_exactas() {
+        for ip in ["::1", "::"] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert_eq!(
+                check_target_ip(ip, false),
+                Err(ConfigError::PrivateAddress(ip)),
+                "{ip}"
+            );
+            assert_eq!(check_target_ip(ip, true), Ok(()));
+        }
+    }
+
+    #[test]
+    fn config_template_con_placeholder_extra_y_id_termina() {
+        let src = r#"
+[[test]]
+id = "idor-x"
+category = "idor"
+severity = "critical"
+method = "GET"
+path_template = "/a/{}/{id}"
+check = "idor_cross_identity"
+"#;
+        let cat = load_catalog(src).unwrap();
+        assert_eq!(cat.tests[0].path_template.as_deref(), Some("/a/{}/{id}"));
+    }
+
+    #[test]
+    fn config_template_sin_id_falla_con_variante_exacta() {
+        let src = r#"
+[[test]]
+id = "idor-x"
+category = "idor"
+severity = "critical"
+method = "GET"
+path_template = "/a/{x}"
+check = "idor_cross_identity"
+"#;
+        assert_eq!(
+            load_catalog(src).unwrap_err(),
+            ConfigError::MissingIdPlaceholder {
+                test_id: "idor-x".into(),
+                path_template: "/a/{x}".into()
+            }
+        );
+    }
+
+    #[test]
+    fn config_identidades_cookie_y_bearer_cargan() {
+        let src = r#"
+[[target]]
+url = "https://x.test"
+owner = true
+
+[target.auth]
+identity_a = { type = "cookie", value = "session=a", resource_id = "1" }
+identity_b = { type = "bearer", value = "tok", resource_id = "2" }
+"#;
+        let t = load_targets(src).unwrap();
+        let auth = t.targets[0].auth.as_ref().unwrap();
+        assert_eq!(auth.identity_a.type_, "cookie");
+        assert_eq!(auth.identity_b.type_, "bearer");
+    }
+
+    #[test]
+    fn config_identidad_b_basic_falla_con_found() {
+        let src = r#"
+[[target]]
+url = "https://x.test"
+owner = true
+
+[target.auth]
+identity_a = { type = "cookie", value = "session=a", resource_id = "1" }
+identity_b = { type = "basic", value = "u:p", resource_id = "2" }
+"#;
+        assert_eq!(
+            load_targets(src).unwrap_err(),
+            ConfigError::InvalidIdentityType {
+                url: "https://x.test".into(),
+                found: "basic".into()
+            }
+        );
     }
 
     #[test]

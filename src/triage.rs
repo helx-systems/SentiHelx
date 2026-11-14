@@ -299,8 +299,79 @@ mod tests {
                             {"finding_id":"prueba-2#1","label":"likely_fp","rationale":"no"}]}"#,
         )
         .unwrap();
-        assert_eq!(v.len(), 2);
-        assert_eq!(v[1].label, Label::LikelyFp);
+        let got: Vec<_> = v
+            .iter()
+            .map(|x| (x.finding_id.as_str(), x.label, x.rationale.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("prueba-1#1", Label::Confirmed, "ok"),
+                ("prueba-2#1", Label::LikelyFp, "no"),
+            ]
+        );
+    }
+
+    #[test]
+    fn triage_merge_happy_path_marks_every_sent_verdict_as_llm() {
+        let findings = vec![
+            ran(2),
+            finding(3, Status::NotRun("sin credencial".into())),
+            ran(1),
+        ];
+        let llm = llm_ok(
+            r#"{"verdicts":[{"finding_id":"prueba-2#1","label":"likely_fp","rationale":"dos"},
+                            {"finding_id":"prueba-1#1","label":"confirmed","rationale":"uno"}]}"#,
+        );
+        let out = merge(&findings, llm);
+        assert!(out.anomalies.is_empty());
+        let got: Vec<_> = out
+            .verdicts
+            .iter()
+            .map(|v| {
+                (
+                    v.finding_id.as_str(),
+                    v.label,
+                    v.rationale.as_str(),
+                    v.source.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("prueba-1#1", Label::Confirmed, "uno", Source::Llm),
+                ("prueba-2#1", Label::LikelyFp, "dos", Source::Llm),
+                (
+                    "prueba-3#1",
+                    Label::NeedsReview,
+                    "prueba no ejecutada: sin credencial",
+                    Source::LlmUnavailable
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn triage_error_display_es_exacto_por_variante() {
+        let parse = TriageError::Parse("campo".into());
+        assert_eq!(
+            parse.to_string(),
+            "respuesta del LLM fuera de esquema: campo"
+        );
+        let mismatch = TriageError::IdMismatch {
+            missing: vec!["a#1".into()],
+            unexpected: vec!["b#1".into(), "c#1".into()],
+        };
+        assert_eq!(
+            mismatch.to_string(),
+            r#"discrepancia de IDs tras el merge (bug): faltan ["a#1"], sobran ["b#1", "c#1"]"#
+        );
+        let io = TriageError::Io(std::io::Error::other("disco lleno"));
+        assert_eq!(
+            io.to_string(),
+            "no se pudo escribir el reporte: disco lleno"
+        );
     }
 
     #[test]

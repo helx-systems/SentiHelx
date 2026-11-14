@@ -120,14 +120,50 @@ fn run_with_timeout(
         .collect()
 }
 
+/// Formas en que una credencial puede reaparecer en el target: el valor completo, cada par `n=v` de un
+/// valor `a=1; b=2`, cada `v` de 8 o más caracteres y las formas `%`-codificadas de todo eso.
+/// Largo primero, para que un secreto contenido en otro no deje resto. Un `v` corto solo se enmascara como par.
+// ponytail: no cubre base64 ni escapes JSON; mejora = derivar esas formas aquí.
 fn secrets(target: &Target) -> Vec<String> {
-    target
+    let mut out: Vec<String> = Vec::new();
+    for value in target
         .auth
         .iter()
         .flat_map(|a| [&a.identity_a, &a.identity_b])
-        .map(|i| i.value.clone())
-        .filter(|v| !v.is_empty())
-        .collect()
+        .map(|i| i.value.as_str())
+    {
+        let mut forms = vec![value.to_owned()];
+        for pair in value.split(';').map(str::trim) {
+            if let Some((_, v)) = pair.split_once('=').filter(|(_, v)| !v.is_empty()) {
+                forms.push(pair.to_owned());
+                if v.chars().count() >= 8 {
+                    forms.push(v.to_owned());
+                }
+            }
+        }
+        for form in forms.clone() {
+            let encoded = percent_encode(&form);
+            forms.push(encoded.replace("%20", "+"));
+            forms.push(encoded);
+        }
+        out.extend(forms);
+    }
+    out.retain(|s| !s.is_empty());
+    out.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    out.dedup();
+    out
+}
+
+/// `%XX` para todo byte fuera de los no reservados (RFC 3986); el espacio sale como `%20`.
+fn percent_encode(s: &str) -> String {
+    s.bytes().fold(String::new(), |mut out, b| {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+        out
+    })
 }
 
 /// Última barrera: aunque el target repita una credencial en texto plano, no sale en el Finding.
@@ -316,7 +352,7 @@ impl<'a> Ctx<'a> {
         log.request.push_str(&format!(
             "{} {}\n{}\n\n",
             method.to_ascii_uppercase(),
-            redact::redact_query(&url),
+            redact::redact_urls(&url),
             header_lines(&headers)
         ));
         let resp = fetch(&self.client, method, &url, &headers)?;
@@ -337,7 +373,7 @@ impl<'a> Ctx<'a> {
             log.notes.push(format!(
                 "redirect {} no seguido, Location: {}",
                 resp.status,
-                redact::redact_query(loc)
+                redact::redact_urls(loc)
             ));
         }
         if resp.status == 429 {
@@ -443,7 +479,7 @@ impl<'a> Ctx<'a> {
         let distinct = !baseline.is_2xx() || protected.body != baseline.body;
         Ok(if protected.is_2xx() && distinct {
             format!(
-                "VULNERABLE: la ruta protegida responde {} con contenido distinto del baseline ({})",
+                "VULNERABLE: la ruta protegida responde {} con contenido distinto del baseline ({}); un 200 distinto del baseline puede ser una pantalla de login: verificar a mano",
                 protected.status, baseline.status
             )
         } else {
@@ -545,10 +581,10 @@ impl<'a> Ctx<'a> {
         }) {
             missing.push("X-Content-Type-Options: nosniff");
         }
-        if !r
-            .headers_named("referrer-policy")
-            .any(|v| !v.trim().is_empty())
-        {
+        if !r.headers_named("referrer-policy").any(|v| {
+            v.split(',')
+                .any(|t| VALID_REFERRER_POLICIES.contains(&t.trim().to_ascii_lowercase().as_str()))
+        }) {
             missing.push("Referrer-Policy");
         }
         let framing = r.header("x-frame-options").is_some()
@@ -607,6 +643,17 @@ impl<'a> Ctx<'a> {
 }
 
 const GIT_HEAD: &str = "/.git/HEAD";
+
+/// Valores de `Referrer-Policy` que limitan la fuga del referrer (`unsafe-url` y los desconocidos no cuentan).
+const VALID_REFERRER_POLICIES: [&str; 7] = [
+    "no-referrer",
+    "no-referrer-when-downgrade",
+    "same-origin",
+    "origin",
+    "strict-origin",
+    "origin-when-cross-origin",
+    "strict-origin-when-cross-origin",
+];
 
 /// Marcador esperado según el archivo sondeado.
 fn has_marker(rel: &str, body: &str) -> bool {
@@ -1086,6 +1133,48 @@ mod tests {
         assert!(f.evidence.contains(&loc), "{}", f.evidence);
     }
 
+    /// Fija variables de entorno y las restaura al salir, también si el test entra en pánico.
+    struct EnvGuard(Vec<(String, Option<std::ffi::OsString>)>);
+
+    impl EnvGuard {
+        fn set(vars: &[&str], value: &str) -> Self {
+            let saved = vars
+                .iter()
+                .map(|v| ((*v).to_owned(), std::env::var_os(v)))
+                .collect();
+            for v in vars {
+                std::env::set_var(v, value);
+            }
+            Self(saved)
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (v, old) in self.0.drain(..) {
+                match old {
+                    Some(o) => std::env::set_var(&v, o),
+                    None => std::env::remove_var(&v),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn runner_env_guard_restaura_aunque_haya_panico() {
+        const VAR: &str = "CENTINELA_TEST_ENV_GUARD";
+        std::env::set_var(VAR, "antes");
+        let r = std::panic::catch_unwind(|| {
+            let _g = EnvGuard::set(&[VAR, "CENTINELA_TEST_ENV_GUARD_NUEVA"], "durante");
+            assert_eq!(std::env::var(VAR).unwrap(), "durante");
+            panic!("a propósito");
+        });
+        assert!(r.is_err());
+        assert_eq!(std::env::var(VAR).unwrap(), "antes");
+        assert_eq!(std::env::var_os("CENTINELA_TEST_ENV_GUARD_NUEVA"), None);
+        std::env::remove_var(VAR);
+    }
+
     #[test]
     fn runner_ignora_proxy_de_entorno() {
         let proxy = spawn(|_| reply(200, &[], "proxy"));
@@ -1096,11 +1185,10 @@ mod tests {
                 "real",
             )
         });
-        let vars = ["HTTP_PROXY", "http_proxy"];
-        let prev: Vec<_> = vars.iter().map(std::env::var_os).collect();
-        for v in vars {
-            std::env::set_var(v, format!("http://{}", proxy.addr));
-        }
+        let _guard = EnvGuard::set(
+            &["HTTP_PROXY", "http_proxy"],
+            &format!("http://{}", proxy.addr),
+        );
         let t = target(format!("http://pinned.invalid:{}", real.addr.port()), None);
         let f = run(
             &catalog("csp_script_unsafe_inline", "GET", "path = \"/\""),
@@ -1109,12 +1197,6 @@ mod tests {
             NOW,
         )
         .remove(0);
-        for (v, old) in vars.iter().zip(prev) {
-            match old {
-                Some(o) => std::env::set_var(v, o),
-                None => std::env::remove_var(v),
-            }
-        }
         assert_eq!(proxy.hits(), 0);
         assert!(f.evidence.starts_with("OK"), "{}", f.evidence);
     }
@@ -1146,10 +1228,11 @@ mod tests {
         let big = "a".repeat(2 * 1024 * 1024);
         let fx = spawn(move |_| reply(200, &[], &big));
         let client = build_client("127.0.0.1", fx.addr, Duration::from_secs(5)).unwrap();
-        let r = fetch(&client, "GET", &format!("http://{}/", fx.addr), &[])
-            .ok()
-            .unwrap();
-        assert_eq!(r.body.len(), 1024 * 1024);
+        let r = match fetch(&client, "GET", &format!("http://{}/", fx.addr), &[]) {
+            Ok(r) => r,
+            Err(e) => panic!("{}", stop_text(Err(e))),
+        };
+        assert_eq!((r.status, r.body.len()), (200, 1024 * 1024));
     }
 
     fn root_with(check: &str, headers: &'static [(&'static str, &'static str)]) -> Finding {
@@ -1295,10 +1378,371 @@ mod tests {
         );
     }
 
+    fn auth_of(a: &str, b: (&str, &str)) -> Target {
+        let auth = Auth {
+            identity_a: identity("cookie", a, "1", None),
+            identity_b: identity(b.0, b.1, "2", None),
+        };
+        target("http://127.0.0.1:1".into(), Some(auth))
+    }
+
+    fn scrubbed(t: &Target, text: &str) -> String {
+        scrub(text, &secrets(t))
+    }
+
+    #[test]
+    fn runner_scrub_cookie_enmascara_valor_completo_pares_y_valores_largos() {
+        let t = auth_of(
+            "session=abc123XYZ; a=1; b=2",
+            ("bearer", "tok_abcdefgh12345678"),
+        );
+        assert_eq!(
+            scrubbed(&t, "Set-Cookie: session=abc123XYZ; a=1; b=2"),
+            "Set-Cookie: [REDACTED]"
+        );
+        assert_eq!(
+            scrubbed(&t, r#"{"debug":"abc123XYZ"}"#),
+            r#"{"debug":"[REDACTED]"}"#
+        );
+        assert_eq!(scrubbed(&t, "q=session%3Dabc123XYZ"), "q=[REDACTED]");
+        assert_eq!(
+            scrubbed(&t, "q=session%3Dabc123XYZ%3B%20a%3D1%3B%20b%3D2"),
+            "q=[REDACTED]"
+        );
+        assert_eq!(
+            scrubbed(&t, "q=session%3Dabc123XYZ%3B+a%3D1%3B+b%3D2"),
+            "q=[REDACTED]"
+        );
+        assert_eq!(scrubbed(&t, "b=2 y a=1"), "[REDACTED] y [REDACTED]");
+    }
+
+    #[test]
+    fn runner_scrub_valor_corto_suelto_no_se_enmascara() {
+        let t = auth_of(
+            "session=abc123XYZ; a=1; b=2",
+            ("bearer", "tok_abcdefgh12345678"),
+        );
+        assert_eq!(
+            scrubbed(&t, "el valor 1 y el 2 sueltos"),
+            "el valor 1 y el 2 sueltos"
+        );
+        // Frontera: 8 caracteres se enmascaran, 7 no.
+        let t = auth_of("k=1234567; j=12345678", ("bearer", "zzzzzzzz"));
+        assert_eq!(scrubbed(&t, "1234567 12345678"), "1234567 [REDACTED]");
+    }
+
+    #[test]
+    fn runner_scrub_bearer_suelto_y_secretos_anidados_largo_primero() {
+        let t = auth_of("session=abc123XYZ", ("bearer", "tok_abcdefgh12345678"));
+        assert_eq!(
+            scrubbed(&t, "token tok_abcdefgh12345678 fin"),
+            "token [REDACTED] fin"
+        );
+        // Un secreto contiene al otro: el largo se reemplaza primero y no queda resto.
+        let t = auth_of(
+            "tok_abcdefgh12345678",
+            ("bearer", "tok_abcdefgh12345678XYZ"),
+        );
+        assert_eq!(
+            scrubbed(&t, "x tok_abcdefgh12345678XYZ y tok_abcdefgh12345678 z"),
+            "x [REDACTED] y [REDACTED] z"
+        );
+    }
+
+    #[test]
+    fn runner_secrets_va_de_mayor_a_menor_largo_sin_duplicados() {
+        let t = auth_of("session=abc123XYZ", ("bearer", "session=abc123XYZ"));
+        assert_eq!(
+            secrets(&t),
+            vec![
+                "session%3Dabc123XYZ".to_owned(),
+                "session=abc123XYZ".to_owned(),
+                "abc123XYZ".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn runner_display_de_runner_error_es_exacto() {
+        let casos = [
+            (
+                RunnerError::InvalidUrl {
+                    url: "x".into(),
+                    detail: "d".into(),
+                },
+                "URL de target inválida 'x': d",
+            ),
+            (
+                RunnerError::Resolve {
+                    host: "h".into(),
+                    detail: "d".into(),
+                },
+                "no se pudo resolver 'h': d",
+            ),
+            (
+                RunnerError::NoAddress("h".into()),
+                "'h' no resolvió a ninguna IP",
+            ),
+            (
+                RunnerError::Config(config::ConfigError::DuplicateId("t".into())),
+                "id de prueba duplicado: 't'",
+            ),
+        ];
+        for (e, esperado) in casos {
+            assert_eq!(e.to_string(), esperado);
+        }
+    }
+
+    #[test]
+    fn runner_finish_une_veredicto_y_notas_con_barra() {
+        let cat = catalog("exposed_files", "GET", "path = \"/\"");
+        let t = &cat.tests[0];
+        let log = || Log {
+            notes: vec!["n1".into(), "n2".into()],
+            ..Log::default()
+        };
+        let f = finish(t, 0, Ok("OK: v".into()), log(), &[]);
+        assert_eq!(f.evidence, "OK: v | n1 | n2");
+        let f = finish(t, 0, Err(Stop::NotRun("r".into())), log(), &[]);
+        assert_eq!(f.status, Status::NotRun("r".into()));
+        assert_eq!(f.evidence, "n1 | n2");
+    }
+
+    /// Servidor crudo: manda la cabecera con Content-Length 100 y solo `partial`; luego cierra o se cuelga.
+    fn raw_server(partial: &'static str, hang: bool) -> SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        thread::spawn(move || {
+            if let Ok((mut s, _)) = l.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = std::io::Read::read(&mut s, &mut buf);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{partial}"
+                );
+                let _ = s.write_all(head.as_bytes());
+                if hang {
+                    thread::sleep(Duration::from_secs(3));
+                }
+            }
+        });
+        addr
+    }
+
+    fn stop_text(r: Result<Resp, Stop>) -> String {
+        match r {
+            Ok(r) => format!("Ok({})", r.status),
+            Err(Stop::NotRun(m)) => format!("NotRun({m})"),
+            Err(Stop::TimedOut(m)) => format!("TimedOut({m})"),
+            Err(Stop::Degraded(m)) => format!("Degraded({m})"),
+        }
+    }
+
+    fn fetch_from(addr: SocketAddr, timeout: Duration) -> String {
+        let client = build_client("127.0.0.1", addr, timeout).unwrap();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        stop_text(fetch(&client, "GET", &url, &[]))
+    }
+
+    #[test]
+    fn runner_fetch_body_cortado_por_el_servidor_no_es_timeout() {
+        let r = fetch_from(raw_server("0123456789", false), Duration::from_secs(5));
+        assert!(r.starts_with("NotRun(error leyendo el body"), "{r}");
+    }
+
+    #[test]
+    fn runner_fetch_body_colgado_es_timed_out_de_lectura() {
+        let r = fetch_from(raw_server("0123456789", true), Duration::from_millis(400));
+        assert_eq!(r, "TimedOut(la lectura del body agotó su timeout)");
+    }
+
+    #[test]
+    fn runner_auth_bypass_catch_all_200_con_contenido_distinto_es_hallazgo() {
+        let bypass = |protegida: (u16, &'static str), resto: (u16, &'static str)| {
+            let fx = spawn(move |r| {
+                let (s, b) = if r.path == "/admin" { protegida } else { resto };
+                reply(s, &[], b)
+            });
+            run_one(
+                "auth_bypass_baseline",
+                "GET",
+                "path = \"/admin\"",
+                &fx,
+                None,
+            )
+            .evidence
+        };
+        // Baseline 200 pero con otro cuerpo: la ruta protegida tiene contenido propio.
+        assert_eq!(
+            bypass((200, "panel"), (200, "home")),
+            "VULNERABLE: la ruta protegida responde 200 con contenido distinto del baseline (200); un 200 distinto del baseline puede ser una pantalla de login: verificar a mano"
+        );
+        // Baseline 404 con el mismo cuerpo: un 200 sigue siendo distinto de un 404.
+        assert_eq!(
+            bypass((200, "igual"), (404, "igual")),
+            "VULNERABLE: la ruta protegida responde 200 con contenido distinto del baseline (404); un 200 distinto del baseline puede ser una pantalla de login: verificar a mano"
+        );
+        // Baseline 200 con el mismo cuerpo: no hay contenido distinto.
+        assert_eq!(
+            bypass((200, "igual"), (200, "igual")),
+            "OK: la ruta protegida responde 200 y el baseline 200"
+        );
+    }
+
+    #[test]
+    fn runner_cookies_samesite_presente_o_ausente_se_lista_exacto() {
+        let ev = |c: &'static str| {
+            let fx = spawn(move |_| reply(200, &[("Set-Cookie", c)], "ok"));
+            run_one("cookie_flags", "GET", "path = \"/\"", &fx, None).evidence
+        };
+        assert_eq!(
+            ev("sid=v; Path=/; HttpOnly; SameSite=Lax"),
+            "VULNERABLE: cookie 'sid' sin Secure"
+        );
+        assert_eq!(
+            ev("sid=v; HttpOnly"),
+            "VULNERABLE: cookie 'sid' sin Secure | SameSite ausente (solo informativo): 'sid'"
+        );
+        assert_eq!(
+            ev("a=1; Secure; HttpOnly"),
+            "OK: 1 cookie(s) con HttpOnly y Secure | SameSite ausente (solo informativo): 'a'"
+        );
+        assert_eq!(
+            ev("b=1; Path=/"),
+            "VULNERABLE: cookie 'b' sin HttpOnly ni Secure | SameSite ausente (solo informativo): 'b'"
+        );
+    }
+
+    #[test]
+    fn runner_archivos_expuestos_baseline_200_con_otro_cuerpo_no_oculta_el_hallazgo() {
+        let fx = spawn(|r| match r.path.as_str() {
+            "/.env" => reply(200, &[], "DB_PASSWORD=x\n"),
+            _ => reply(200, &[], "home"),
+        });
+        assert_eq!(
+            exposed(&fx).evidence,
+            "VULNERABLE: /.env responde 200 y contiene el marcador 'línea KEY=' (14 bytes)"
+        );
+        // Baseline 404 con el mismo cuerpo que el archivo: un 200 sigue siendo distinto de un 404.
+        let fx = spawn(|r| match r.path.as_str() {
+            "/.git/HEAD" => reply(200, &[], "ref: refs/heads/main"),
+            _ => reply(404, &[], "ref: refs/heads/main"),
+        });
+        assert_eq!(
+            exposed(&fx).evidence,
+            "VULNERABLE: /.git/HEAD responde 200 y contiene el marcador 'ref: ' (20 bytes)"
+        );
+    }
+
+    #[test]
+    fn runner_idor_200_con_cuerpo_vacio_es_ok() {
+        for body in ["", "  \n"] {
+            let fx = spawn(move |_| reply(200, &[], body));
+            let f = run_one(
+                "idor_cross_identity",
+                "GET",
+                IDOR_LINE,
+                &fx,
+                Some(auth(None)),
+            );
+            assert_eq!(
+                f.evidence, "OK: la identidad B recibió 200 sobre el recurso de A",
+                "{body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn runner_cors_origen_ajeno_sin_credenciales_es_ok() {
+        let fx = spawn(|r| {
+            let origin = r.h("origin").unwrap_or("").to_string();
+            reply(204, &[("Access-Control-Allow-Origin", &origin)], "")
+        });
+        let f = run_one("cors_matrix", "OPTIONS", "path = \"/api/*\"", &fx, None);
+        assert_eq!(
+            f.evidence,
+            "OK: no refleja orígenes ajenos ni null junto con credenciales"
+        );
+    }
+
+    #[test]
+    fn runner_cors_solo_null_con_credenciales_es_vulnerable() {
+        let fx = spawn(|r| match r.h("origin") {
+            Some("null") => reply(
+                204,
+                &[
+                    ("Access-Control-Allow-Origin", "null"),
+                    ("Access-Control-Allow-Credentials", "true"),
+                ],
+                "",
+            ),
+            _ => reply(204, &[], ""),
+        });
+        let f = run_one("cors_matrix", "OPTIONS", "path = \"/api/*\"", &fx, None);
+        assert_eq!(
+            f.evidence,
+            "VULNERABLE: refleja el origen 'null' con Access-Control-Allow-Credentials: true"
+        );
+    }
+
+    #[test]
+    fn runner_cookie_con_secure_y_samesite_sin_httponly_nombra_httponly() {
+        let fx = spawn(|_| reply(200, &[("Set-Cookie", "c=v; Secure; SameSite=Strict")], "ok"));
+        let f = run_one("cookie_flags", "GET", "path = \"/\"", &fx, None);
+        assert_eq!(f.evidence, "VULNERABLE: cookie 'c' sin HttpOnly");
+    }
+
+    fn referrer_evidence(value: &'static str) -> String {
+        let fx = spawn(move |_| {
+            reply(
+                200,
+                &[
+                    ("X-Content-Type-Options", "nosniff"),
+                    ("X-Frame-Options", "DENY"),
+                    ("Referrer-Policy", value),
+                ],
+                "ok",
+            )
+        });
+        run_one("security_headers", "GET", "path = \"/\"", &fx, None).evidence
+    }
+
+    #[test]
+    fn runner_referrer_policy_invalida_o_unsafe_url_cuenta_como_faltante() {
+        for value in ["banana", "unsafe-url", "", "unsafe-url, banana"] {
+            assert_eq!(
+                referrer_evidence(value),
+                "VULNERABLE: faltan Referrer-Policy",
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn runner_referrer_policy_con_algun_token_valido_es_ok() {
+        for value in [
+            "no-referrer, strict-origin-when-cross-origin",
+            "same-origin",
+            "Strict-Origin",
+            "banana, origin",
+        ] {
+            assert_eq!(
+                referrer_evidence(value),
+                "OK: X-Content-Type-Options, Referrer-Policy y protección anti-framing presentes",
+                "{value:?}"
+            );
+        }
+    }
+
     #[test]
     fn runner_has_env_line_exige_identificador() {
         assert!(has_env_line("x\nexport API_KEY=abc"));
         assert!(!has_env_line("<a href=\"x\">\nuna frase = rara"));
+        assert!(has_env_line("_SECRET=1"));
+        assert!(has_env_line("  export _k2=v"));
+        assert!(!has_env_line("1KEY=v"));
+        assert!(!has_env_line("KE-Y=v"));
+        assert!(!has_env_line("=v"));
+        assert!(!has_env_line(""));
     }
 
     #[test]
