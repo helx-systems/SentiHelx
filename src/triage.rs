@@ -269,6 +269,8 @@ mod tests {
             request: format!("GET /{n}"),
             response: "200 OK".into(),
             evidence: String::new(),
+            fix: None,
+            reference: None,
         }
     }
 

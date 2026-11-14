@@ -554,6 +554,8 @@ mod tests {
             request: String::new(),
             response: String::new(),
             evidence: String::new(),
+            fix: None,
+            reference: None,
         }
     }
 

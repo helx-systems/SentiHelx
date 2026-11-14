@@ -165,6 +165,8 @@ fn synthetic_finding(e: &Entry, order: usize) -> Finding {
         request: e.request.clone(),
         response: e.response.clone(),
         evidence: e.evidence.clone(),
+        fix: None,
+        reference: None,
     }
 }
 

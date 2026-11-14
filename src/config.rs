@@ -30,6 +30,8 @@ pub struct TestDef {
     #[serde(default = "enabled_default")]
     pub enabled: bool,
     pub reason: Option<String>,
+    pub fix: Option<String>,
+    pub reference: Option<String>,
 }
 
 fn enabled_default() -> bool {

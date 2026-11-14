@@ -31,6 +31,8 @@ pub struct Finding {
     pub request: String,  // ya redactado
     pub response: String, // ya redactado
     pub evidence: String,
+    pub fix: Option<String>,
+    pub reference: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -169,6 +169,8 @@ fn finish(
         request: scrub(&log.request, secrets),
         response: scrub(&log.response, secrets),
         evidence: scrub(&evidence, secrets),
+        fix: t.fix.clone(),
+        reference: t.reference.clone(),
     }
 }
 

@@ -111,7 +111,16 @@ pub fn render_report(findings: &[Finding], verdicts: &[Verdict]) -> String {
         }
         out.push_str(&format!("- Petición: {}\n", clean(&f.request)));
         out.push_str(&format!("- Respuesta: {}\n", clean(&f.response)));
-        out.push_str(&format!("- Evidencia: {}\n\n", clean(&f.evidence)));
+        out.push_str(&format!("- Evidencia: {}\n", clean(&f.evidence)));
+        if f.evidence.starts_with("VULNERABLE") {
+            if let Some(fix) = &f.fix {
+                out.push_str(&format!("- Remediación sugerida: {}\n", clean(fix)));
+            }
+            if let Some(reference) = &f.reference {
+                out.push_str(&format!("- Referencia: {}\n", clean(reference)));
+            }
+        }
+        out.push('\n');
     }
     out
 }
@@ -163,6 +172,8 @@ mod tests {
             request: "GET /x".to_string(),
             response: "200 OK".to_string(),
             evidence: "evidencia".to_string(),
+            fix: None,
+            reference: None,
         }
     }
 
@@ -294,5 +305,27 @@ mod tests {
         let writer = AtomicFileWriter { path: path.clone() };
         assert!(writer.write_report("x").is_err());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn render_report_renders_fix_and_reference_only_when_vulnerable_and_present() {
+        let mut f_vuln = finding(0, "T0#0", Status::Ran);
+        f_vuln.evidence = "VULNERABLE: falta cabecera".into();
+        f_vuln.fix = Some("Configurar directiva X".into());
+        f_vuln.reference = Some("https://example.com/ref".into());
+
+        let mut f_ok = finding(1, "T1#0", Status::Ran);
+        f_ok.evidence = "OK: cabecera presente".into();
+        f_ok.fix = Some("No debe salir".into());
+        f_ok.reference = Some("https://example.com/no".into());
+
+        let mut f_no_fix = finding(2, "T2#0", Status::Ran);
+        f_no_fix.evidence = "VULNERABLE: otra falla".into();
+
+        let out = render_report(&[f_vuln, f_ok, f_no_fix], &[]);
+        assert!(out.contains("- Remediación sugerida: Configurar directiva X"));
+        assert!(out.contains("- Referencia: https://example.com/ref"));
+        assert!(!out.contains("No debe salir"));
+        assert!(!out.contains("https://example.com/no"));
     }
 }

@@ -8,6 +8,8 @@ severity = "medium"       # fijo, el LLM nunca la modifica
 method = "GET"
 path = "/"
 check = "csp_script_unsafe_inline"   # falta CSP, o script-src/default-src con 'unsafe-inline'/'unsafe-eval'
+fix = "Definir Content-Security-Policy sin 'unsafe-inline' ni 'unsafe-eval' en script-src o default-src. Utilizar hashes SHA-256 o nonces para scripts embebidos legítimos."
+reference = "https://developer.mozilla.org/es/docs/Web/HTTP/Headers/Content-Security-Policy/script-src"
 
 [[test]]
 id = "headers-csp-style-unsafe"
@@ -16,6 +18,8 @@ severity = "low"
 method = "GET"
 path = "/"
 check = "csp_style_unsafe_inline"    # style-src/default-src con 'unsafe-inline'; sin CSP: OK (lo cubre la anterior)
+fix = "Restringir style-src o default-src eliminando 'unsafe-inline'. Migrar estilos en línea a hojas de estilo externas o emplear hashes de contenido."
+reference = "https://developer.mozilla.org/es/docs/Web/HTTP/Headers/Content-Security-Policy/style-src"
 
 [[test]]
 id = "cors-reflected-credentials"
@@ -24,6 +28,8 @@ severity = "high"
 method = "OPTIONS"
 path = "/api/*"
 check = "cors_matrix"      # corre contra 3 orígenes (ver PRD sección 3, no TRD)
+fix = "Configurar una lista blanca explícita de dominios confiables para Access-Control-Allow-Origin en vez de reflejar el header Origin, y evitar combinar comodines o null con Access-Control-Allow-Credentials: true."
+reference = "https://owasp.org/www-community/attacks/CORS_OriginHeaderScrutiny"
 
 [[test]]
 id = "auth-bypass-admin"
@@ -33,6 +39,8 @@ method = "GET"
 path = "/admin"
 check = "auth_bypass_baseline"
 random_path = true        # compara /admin contra una ruta aleatoria generada en runtime, sin seguir redirects
+fix = "Asegurar que las rutas de administración validen sesión y rol en un middleware o filtro del lado del servidor antes de despachar respuestas 200, retornando 401 o 403 ante accesos no autorizados."
+reference = "https://owasp.org/www-project-top-ten/2017/A5_2017-Broken_Access_Control"
 
 [[test]]
 id = "idor-second-identity"
@@ -41,6 +49,8 @@ severity = "critical"
 method = "GET"
 path_template = "/api/resource/{id}"
 check = "idor_cross_identity"   # requiere [target.auth] en targets.toml, si no: NotRun("falta segunda identidad")
+fix = "Validar la propiedad o autorización del recurso solicitado contra el identificador del usuario autenticado en la consulta a la base de datos o capa de servicio, nunca confiando ciegamente en IDs de la URL."
+reference = "https://cheatsheetseries.owasp.org/cheatsheets/Insecure_Direct_Object_Reference_Prevention_Cheat_Sheet.html"
 
 [[test]]
 id = "legacy-probe-disabled"
@@ -59,6 +69,8 @@ severity = "medium"
 method = "GET"
 path = "/"
 check = "cookie_flags"     # Set-Cookie sin HttpOnly o Secure; SameSite ausente solo se anota. Nunca registra valores
+fix = "Añadir las banderas HttpOnly (para prevenir acceso vía JavaScript) y Secure (para forzar transmisión solo sobre HTTPS) en toda cookie sensible de sesión o autenticación."
+reference = "https://owasp.org/www-community/controls/SecureCookieAttribute"
 
 [[test]]
 id = "headers-security-basic"
@@ -67,6 +79,8 @@ severity = "low"
 method = "GET"
 path = "/"
 check = "security_headers" # falta nosniff, Referrer-Policy, o X-Frame-Options/frame-ancestors
+fix = "Emitir las cabeceras defensivas básicas: X-Content-Type-Options: nosniff, Referrer-Policy: strict-origin-when-cross-origin, y X-Frame-Options: DENY (o frame-ancestors 'none' en CSP)."
+reference = "https://owasp.org/www-project-secure-headers/"
 
 [[test]]
 id = "exposed-files"
@@ -75,3 +89,5 @@ severity = "high"
 method = "GET"
 path = "/"                 # base de las sondas /.git/HEAD y /.env, contra baseline aleatorio, sin seguir redirects
 check = "exposed_files"    # hallazgo solo con 2xx, body distinto del baseline y marcador; el contenido no entra al Finding
+fix = "Configurar el servidor web o proxy inverso para denegar explícitamente el acceso a archivos y carpetas ocultas que comiencen con punto (ej. /.git, /.env), retornando 404 Not Found."
+reference = "https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/02-Configuration_and_Deployment_Management_Testing/05-Enumerate_Infrastructure"
