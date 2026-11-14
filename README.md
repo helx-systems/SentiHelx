@@ -42,13 +42,15 @@ Prueba el escáner completo localmente en 30 segundos sin configurar staging ni 
 ```
 centinela scan --target http://127.0.0.1:3000 [--dry-run] [--yes]
                [--targets targets.toml] [--catalog catalog.toml] [--report reporte.md]
+               [--fail-on <low|medium|high|critical>]
                [--llm <preset> | --llm-cmd "<comando>" | --llm-url <url> --llm-model <modelo>]
                [--config centinela.toml]
 ```
 
 - `targets.toml` (fuera de git) es la lista blanca: cada `[[target]]` declara `url`, `owner = true`,
   `allowed_methods` y, para IDOR, `[target.auth.identity_a|identity_b]`. Un target ausente o sin `owner` aborta (exit 1) sin mandar requests.
-- Sin terminal interactiva y sin `--yes` aborta con exit 2. Salidas: 0 ok (incluso con triaje degradado), 1 config/autorización, 2 rechazo, 3 bug de IDs (sin reporte), 130 Ctrl+C.
+- Sin terminal interactiva y sin `--yes` aborta con exit 2. Salidas: 0 ok (incluso con triaje degradado), 1 config/autorización, 2 rechazo, 3 bug de IDs (sin reporte), 4 hallazgos sobre umbral (`--fail-on`), 5 scan incompleto (`--fail-on`), 130 Ctrl+C.
+- `--fail-on <severidad>`: compuerta para CI. Sale con exit 4 si existen vulnerabilidades no descartadas con severidad $\ge$ umbral; sale con exit 5 si alguna prueba quedó incompleta (`Status::TimedOut` o `Status::Degraded` por 429).
 - Sin LLM configurado el scan corre igual y todo queda `needs_review` (`llm_unavailable`) con aviso.
 
 ## Triaje LLM (cualquier modelo)

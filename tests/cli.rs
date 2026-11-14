@@ -819,3 +819,91 @@ fn secrets_emitted_by_the_target_body_never_reach_report_or_llm_payload() {
         }
     }
 }
+
+#[test]
+fn fail_on_clean_target_exits_0() {
+    let t = serve(|req| {
+        let line = req.lines().next().unwrap_or_default();
+        if line.starts_with("GET / ") {
+            http(
+                "200 OK",
+                "Content-Security-Policy: default-src 'self'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nX-Frame-Options: DENY\r\n",
+                "ok",
+            )
+        } else if line.starts_with("OPTIONS ") {
+            http("204 No Content", "", "")
+        } else if line.starts_with("GET /admin ") {
+            http("403 Forbidden", "", "no")
+        } else {
+            http("404 Not Found", "", "nada")
+        }
+    });
+    let env = Env::new(t.port, false);
+    let o = env.scan(&env.url(), &["--yes", "--fail-on", "low"], &[]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+}
+
+#[test]
+fn fail_on_threshold_matches_or_exceeds() {
+    let t = serve(|req| {
+        let line = req.lines().next().unwrap_or_default();
+        if line.starts_with("GET / ") {
+            http(
+                "200 OK",
+                "X-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nX-Frame-Options: DENY\r\n",
+                "sin csp",
+            )
+        } else if line.starts_with("OPTIONS ") {
+            http("204 No Content", "", "")
+        } else if line.starts_with("GET /admin ") {
+            http("403 Forbidden", "", "no")
+        } else {
+            http("404 Not Found", "", "nada")
+        }
+    });
+    let env = Env::new(t.port, false);
+
+    let o_high = env.scan(&env.url(), &["--yes", "--fail-on", "high"], &[]);
+    assert_eq!(code(&o_high), 0, "{}{}", out(&o_high), err(&o_high));
+
+    let o_med = env.scan(&env.url(), &["--yes", "--fail-on", "medium"], &[]);
+    assert_eq!(code(&o_med), 4, "{}{}", out(&o_med), err(&o_med));
+    assert!(
+        err(&o_med).contains("severidad >= medium"),
+        "{}",
+        err(&o_med)
+    );
+
+    let llm_fp = r#"{"verdicts": [{"finding_id":"headers-csp-script-unsafe#1","label":"likely_fp","rationale":"falso positivo"}]}"#.to_string();
+    let cmd = env.cmd_printing(&format!("```json\n{llm_fp}\n```"));
+    let o_fp = env.scan(
+        &env.url(),
+        &["--yes", "--fail-on", "medium", "--llm-cmd", &cmd],
+        &[],
+    );
+    assert_eq!(code(&o_fp), 0, "{}{}", out(&o_fp), err(&o_fp));
+}
+
+#[test]
+fn fail_on_incomplete_scan_exits_5() {
+    let t = serve(|req| {
+        let line = req.lines().next().unwrap_or_default();
+        if line.starts_with("GET / ") {
+            http("429 Too Many Requests", "", "rate limit")
+        } else if line.starts_with("OPTIONS ") {
+            http("204 No Content", "", "")
+        } else if line.starts_with("GET /admin ") {
+            http("403 Forbidden", "", "no")
+        } else {
+            http("404 Not Found", "", "nada")
+        }
+    });
+    let env = Env::new(t.port, false);
+
+    let o_med = env.scan(&env.url(), &["--yes", "--fail-on", "medium"], &[]);
+    assert_eq!(code(&o_med), 5, "{}{}", out(&o_med), err(&o_med));
+    assert!(err(&o_med).contains("incompleto"), "{}", err(&o_med));
+
+    let o_crit = env.scan(&env.url(), &["--yes", "--fail-on", "critical"], &[]);
+    assert_eq!(code(&o_crit), 0, "{}{}", out(&o_crit), err(&o_crit));
+}

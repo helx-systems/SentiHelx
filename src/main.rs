@@ -23,7 +23,7 @@ use crate::llm::Backend;
 use crate::redact::strip_ansi;
 use crate::report::{render_report, AtomicFileWriter, ReportWriter};
 use crate::triage::LlmFailure;
-use crate::types::{Finding, Label, Source, Status, Verdict};
+use crate::types::{Finding, Label, Severity, Source, Status, Verdict};
 
 const LLM_TIMEOUT: Duration = Duration::from_secs(50);
 
@@ -40,6 +40,8 @@ fn llm_timeout() -> Duration {
 }
 const EXIT_CONFIG: u8 = 1;
 const EXIT_DECLINED: u8 = 2;
+const EXIT_FINDINGS: u8 = 4;
+const EXIT_INCOMPLETE: u8 = 5;
 /// Ctrl+C: 128 + SIGINT. La escritura atómica del reporte garantiza que no queda uno parcial.
 const EXIT_INTERRUPTED: i32 = 130;
 
@@ -73,6 +75,36 @@ struct EvalArgs {
     llm: LlmArgs,
 }
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum FailOnSeverity {
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+impl FailOnSeverity {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Critical => "critical",
+        }
+    }
+}
+
+impl From<FailOnSeverity> for Severity {
+    fn from(s: FailOnSeverity) -> Self {
+        match s {
+            FailOnSeverity::Low => Severity::Low,
+            FailOnSeverity::Medium => Severity::Medium,
+            FailOnSeverity::High => Severity::High,
+            FailOnSeverity::Critical => Severity::Critical,
+        }
+    }
+}
+
 #[derive(Args)]
 struct ScanArgs {
     /// URL del target (debe estar en targets.toml con owner = true)
@@ -95,6 +127,9 @@ struct ScanArgs {
     report: Option<PathBuf>,
     #[command(flatten)]
     llm: LlmArgs,
+    /// Código de salida 4 si hay hallazgos (o 5 si hay pruebas incompletas) con severidad >= umbral
+    #[arg(long, value_enum)]
+    fail_on: Option<FailOnSeverity>,
 }
 
 /// Selección de backend LLM compartida por `scan` y `eval`. Precedencia: flag > env > centinela.toml.
@@ -304,6 +339,40 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     }
     println!("{}", summary(&findings, &outcome.verdicts));
     println!("Reporte: {}", report_path.display());
+
+    if let Some(threshold) = args.fail_on {
+        let min_sev: Severity = threshold.into();
+        let has_findings = findings.iter().any(|f| {
+            f.severity >= min_sev
+                && f.status == Status::Ran
+                && f.evidence.starts_with("VULNERABLE")
+                && !outcome.verdicts.iter().any(|v| {
+                    v.finding_id == f.id && v.label == Label::LikelyFp && v.source == Source::Llm
+                })
+        });
+        if has_findings {
+            return Err(CliError::new(
+                EXIT_FINDINGS,
+                format!(
+                    "se encontraron hallazgos con severidad >= {}",
+                    threshold.as_str()
+                ),
+            ));
+        }
+        let has_incomplete = findings.iter().any(|f| {
+            f.severity >= min_sev && matches!(f.status, Status::TimedOut(_) | Status::Degraded(_))
+        });
+        if has_incomplete {
+            return Err(CliError::new(
+                EXIT_INCOMPLETE,
+                format!(
+                    "el escaneo quedó incompleto para pruebas con severidad >= {}",
+                    threshold.as_str()
+                ),
+            ));
+        }
+    }
+
     Ok(())
 }
 
