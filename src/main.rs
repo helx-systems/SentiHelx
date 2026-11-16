@@ -317,6 +317,9 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     let catalog: Catalog = config::load_catalog(&catalog_src)
         .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", catalog_path.display())))?;
 
+    config::validate_path_overrides(target, &catalog)
+        .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?;
+
     let addr = runner::resolve_target(target).map_err(|e| CliError::new(EXIT_CONFIG, e))?;
 
     print_plan(&targets_path, target, addr, &catalog);
@@ -493,14 +496,22 @@ fn print_plan(targets_path: &Path, target: &Target, addr: std::net::SocketAddr, 
     );
     println!("Pruebas:");
     for (i, t) in catalog.tests.iter().enumerate() {
-        let path = t
-            .path
-            .as_deref()
-            .or(t.path_template.as_deref())
-            .unwrap_or("-");
+        let shown = |t: &config::TestDef| {
+            t.path
+                .as_deref()
+                .or(t.path_template.as_deref())
+                .unwrap_or("-")
+                .to_string()
+        };
+        let path = shown(&runner::with_path_override(target, t));
         let note = if t.enabled { "" } else { " [deshabilitada]" };
+        let over = if target.paths.contains_key(&t.id) {
+            format!(" [override de ruta; catálogo: {}]", shown(t))
+        } else {
+            String::new()
+        };
         println!(
-            "  [{}/{}] {} ({} {}){note}",
+            "  [{}/{}] {} ({} {}){over}{note}",
             i + 1,
             catalog.tests.len(),
             t.id,

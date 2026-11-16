@@ -1944,3 +1944,130 @@ fn baseline_ids_with_control_characters_are_rejected_in_every_format() {
     }
     assert_eq!(t.hits.load(Ordering::SeqCst), 0, "se mandaron requests");
 }
+
+// ---- #20: [target.paths] ----
+
+/// Agrega `[target.paths]` al `targets.toml` del entorno.
+fn add_paths(env: &Env, lines: &str) {
+    let p = env.dir.path().join("targets.toml");
+    let mut s = std::fs::read_to_string(&p).unwrap();
+    s.push_str(&format!("[target.paths]\n{lines}\n"));
+    std::fs::write(p, s).unwrap();
+}
+
+/// Primera línea de cada petición que vio el servidor.
+fn request_lines(t: &Server) -> Vec<String> {
+    t.seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.lines().next().unwrap_or_default().to_string())
+        .collect()
+}
+
+#[test]
+fn paths_override_runs_new_routes_and_plan_lists_them() {
+    let t = target_server();
+    let env = Env::new(t.port, true);
+    add_paths(
+        &env,
+        "auth-bypass-admin = \"/panel\"\nidor-second-identity = \"/v1/orders/{id}\"",
+    );
+    let o = env.scan(&env.url(), &["--yes"], &[]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    let lines = request_lines(&t);
+    let has = |p: &str| lines.iter().any(|l| l.starts_with(&format!("GET {p} ")));
+    assert!(has("/panel"), "{lines:?}");
+    assert!(has("/v1/orders/r1"), "{lines:?}");
+    assert!(!has("/admin"), "{lines:?}");
+    assert!(
+        !lines.iter().any(|l| l.contains("/api/resource")),
+        "{lines:?}"
+    );
+    let plan = out(&o);
+    assert!(
+        plan.contains("auth-bypass-admin (GET /panel) [override de ruta; catálogo: /admin]"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains(
+            "idor-second-identity (GET /v1/orders/{id}) [override de ruta; catálogo: /api/resource/{id}]"
+        ),
+        "{plan}"
+    );
+    let md = std::fs::read_to_string(env.report()).unwrap();
+    assert!(md.contains("/panel"), "{md}");
+}
+
+#[test]
+fn without_paths_catalog_routes_and_plan_are_unchanged() {
+    let t = target_server();
+    let env = Env::new(t.port, true);
+    let o = env.scan(&env.url(), &["--yes"], &[]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    let lines = request_lines(&t);
+    assert!(
+        lines.iter().any(|l| l.starts_with("GET /admin ")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.starts_with("GET /api/resource/r1 ")),
+        "{lines:?}"
+    );
+    assert!(!out(&o).contains("override"), "{}", out(&o));
+}
+
+#[test]
+fn invalid_paths_exit_1_before_any_request_even_with_dry_run() {
+    let cases: [(&str, &str); 7] = [
+        ("auth-bypass-admin = \"panel\"", "debe empezar con '/'"),
+        (
+            "auth-bypass-admin = \"//evil.example/x\"",
+            "no puede contener '//'",
+        ),
+        ("idor-second-identity = \"/v1/orders\"", "{id}"),
+        (
+            "auth-bypass-admin = \"/panel/{id}\"",
+            "no admite placeholders",
+        ),
+        ("auth-bypass-admn = \"/panel\"", "auth-bypass-admn"),
+        ("exposed-files = \"/app\"", "no admite override"),
+        ("idor-second-identity = \"/v1/{id\"", "sin cierre"),
+    ];
+    for (lines, needle) in cases {
+        let t = target_server();
+        let env = Env::new(t.port, true);
+        add_paths(&env, lines);
+        for extra in [&["--yes"][..], &["--dry-run"][..]] {
+            let o = env.scan(&env.url(), extra, &[]);
+            assert_eq!(code(&o), 1, "{lines} {extra:?}: {}{}", out(&o), err(&o));
+            assert!(err(&o).contains(needle), "{lines}: {}", err(&o));
+            assert!(!err(&o).contains(SECRET_A) && !err(&o).contains(SECRET_B));
+            assert_eq!(
+                t.hits.load(Ordering::SeqCst),
+                0,
+                "{lines}: se mandaron requests"
+            );
+            assert!(!env.report().exists());
+        }
+    }
+}
+
+#[test]
+fn baseline_without_overrides_then_run_with_overrides_warns_whitelist_changed() {
+    let (t, _, _) = bl_server();
+    let env = Env::new(t.port, false);
+    bl_ok(&bl_scan(&env, "json", "base.json", &[]));
+    add_paths(&env, "auth-bypass-admin = \"/panel\"");
+    let base = env.dir.path().join("base.json");
+    let base = base.to_str().unwrap();
+    let o = bl_scan(&env, "json", "now.json", &["--baseline", base]);
+    bl_ok(&o);
+    assert!(
+        out(&o).contains("Aviso: la lista blanca cambió desde el baseline"),
+        "{}",
+        out(&o)
+    );
+    let v = read_json(&env.dir.path().join("now.json"));
+    assert_eq!(v["baseline"]["fingerprint_matches"], false);
+}
