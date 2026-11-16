@@ -205,7 +205,9 @@ fn sarif_level(s: Severity) -> &'static str {
 /// pruebas no ejecutadas se declara en `invocations`. La ubicación es la URL del target (sin
 /// credenciales ni query secretos): un escáner de URLs no tiene archivo fuente.
 pub fn render_sarif(findings: &[Finding], verdicts: &[Verdict], target_url: &str) -> String {
-    let uri = strip_ansi(&crate::redact::redact_urls(target_url));
+    // `[REDACTED]` no es un URI válido (los corchetes literales no van en userinfo, query ni fragmento).
+    let uri = strip_ansi(&crate::redact::redact_urls(target_url))
+        .replace(crate::redact::MASK, "REDACTED");
     let sorted = ordered(findings);
 
     let mut rules: Vec<serde_json::Value> = Vec::new();
@@ -739,6 +741,30 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(uri.starts_with("https://t.test/app?token="), "{uri}");
+    }
+
+    #[test]
+    fn render_sarif_uri_is_a_valid_uri_without_brackets_or_secrets() {
+        let mut f = finding(0, "T0#0", Status::Ran);
+        f.evidence = "VULNERABLE: x".into();
+        let v = sarif_of(
+            &[f],
+            &[],
+            "https://u:p@t.test/app?token=S&x=1#access_token=S2",
+        );
+        let uri = v["runs"][0]["results"][0]["locations"][0]["physicalLocation"]
+            ["artifactLocation"]["uri"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            uri,
+            "https://REDACTED@t.test/app?token=REDACTED&x=1#access_token=REDACTED"
+        );
+        assert!(
+            !uri.contains(['S', '[', ']']) && !uri.contains("u:p"),
+            "{uri}"
+        );
+        assert!(reqwest::Url::parse(uri).is_ok(), "{uri}");
     }
 
     #[test]
