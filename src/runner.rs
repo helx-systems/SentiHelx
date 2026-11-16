@@ -374,8 +374,8 @@ impl<'a> Ctx<'a> {
             header_lines(&headers)
         ));
         let resp = fetch(&self.client, method, &url, &headers)?;
-        let body = redact::strip_ansi(&redact::redact_body(&resp.body));
         let snippet: String = if show_body {
+            let body = redact::strip_ansi(&redact::redact_body(&resp.body));
             body.chars().take(SNIPPET_CHARS).collect()
         } else {
             format!("(body omitido, {} bytes)", resp.body.len())
