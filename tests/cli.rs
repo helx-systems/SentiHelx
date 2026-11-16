@@ -1323,6 +1323,27 @@ fn structured_outputs_never_contain_target_credentials() {
     assert!(t.seen.lock().unwrap().iter().any(|r| r.contains(SECRET_B)));
 }
 
+#[test]
+fn malformed_expires_at_exits_1_at_load_without_requests() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    std::fs::write(
+        env.dir.path().join("targets.toml"),
+        format!(
+            "[[target]]\nurl = \"{}\"\nowner = true\nallow_private = true\n\
+             [target.auth.identity_a]\ntype = \"bearer\"\nvalue = \"{SECRET_A}\"\nresource_id = \"r1\"\n\
+             [target.auth.identity_b]\ntype = \"bearer\"\nvalue = \"{SECRET_B}\"\nresource_id = \"r2\"\nexpires_at = \"manana\"\n",
+            env.url()
+        ),
+    )
+    .unwrap();
+    let o = env.scan(&env.url(), &["--yes"], &[]);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(err(&o).contains("expires_at"), "{}", err(&o));
+    assert!(!err(&o).contains(SECRET_B), "{}", err(&o));
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+}
+
 /// Huella que imprime el plan en `--dry-run` (sin mandar requests).
 fn plan_fingerprint(env: &Env) -> String {
     let o = env.scan(&env.url(), &["--dry-run"], &[]);

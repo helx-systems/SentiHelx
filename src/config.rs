@@ -126,6 +126,11 @@ pub enum ConfigError {
         value: String,
         detail: String,
     },
+    InvalidExpiresAt {
+        url: String,
+        identity: &'static str,
+        detail: String,
+    },
 }
 
 impl fmt::Display for ConfigError {
@@ -164,6 +169,15 @@ impl fmt::Display for ConfigError {
             Self::InvalidTime { value, detail } => {
                 write!(f, "fecha RFC 3339 inválida '{value}': {detail}")
             }
+            // No cita el valor: en un archivo de credenciales, un campo mal puesto podría ser un secreto.
+            Self::InvalidExpiresAt {
+                url,
+                identity,
+                detail,
+            } => write!(
+                f,
+                "target {url}: {identity}.expires_at no es una fecha RFC 3339 válida: {detail}"
+            ),
         }
     }
 }
@@ -226,7 +240,7 @@ fn check_template(test_id: &str, tpl: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// Parsea `targets.toml`. Falla si algún target no declara `owner = true`; un `type` fuera de cookie/bearer lo rechaza serde.
+/// Parsea `targets.toml`. Falla si algún `expires_at` no es RFC 3339 o si algún target no declara `owner = true`; un `type` fuera de cookie/bearer lo rechaza serde.
 pub fn load_targets(src: &str) -> Result<Targets, ConfigError> {
     let targets: Targets = toml::from_str(src).map_err(toml_err)?;
     for t in &targets.targets {
@@ -235,6 +249,22 @@ pub fn load_targets(src: &str) -> Result<Targets, ConfigError> {
         }
         if t.follow_redirects {
             return Err(ConfigError::FollowRedirectsNotAllowed { url: t.url.clone() });
+        }
+        if let Some(auth) = &t.auth {
+            for (identity, id) in [
+                ("identity_a", &auth.identity_a),
+                ("identity_b", &auth.identity_b),
+            ] {
+                if let Some(v) = &id.expires_at {
+                    OffsetDateTime::parse(v, &Rfc3339).map_err(|e| {
+                        ConfigError::InvalidExpiresAt {
+                            url: t.url.clone(),
+                            identity,
+                            detail: e.to_string(),
+                        }
+                    })?;
+                }
+            }
         }
     }
     Ok(targets)
@@ -881,5 +911,27 @@ owner = true
 allowed_methods = [\"HEAD\", \"get\"]
 ";
         assert_eq!(fp_of(defaults), base);
+    }
+
+    fn targets_with_expiry(a: &str, b: &str) -> String {
+        format!(
+            "[[target]]\nurl = \"https://x.test\"\nowner = true\n\
+             [target.auth.identity_a]\ntype = \"bearer\"\nvalue = \"SECRETO-A\"\nresource_id = \"1\"\n{a}\n\
+             [target.auth.identity_b]\ntype = \"bearer\"\nvalue = \"SECRETO-B\"\nresource_id = \"2\"\n{b}\n"
+        )
+    }
+
+    #[test]
+    fn config_expires_at_mal_formado_falla_al_cargar_en_cualquier_identidad() {
+        let ok = "expires_at = \"2030-01-01T00:00:00Z\"";
+        let bad = "expires_at = \"manana\"";
+        assert!(load_targets(&targets_with_expiry(ok, ok)).is_ok());
+        for (a, b, who) in [(bad, ok, "identity_a"), (ok, bad, "identity_b")] {
+            let e = load_targets(&targets_with_expiry(a, b)).expect_err(who);
+            let msg = e.to_string();
+            assert!(msg.contains("expires_at"), "{msg}");
+            assert!(msg.contains(who), "{msg}");
+            assert!(!msg.contains("SECRETO"), "{msg}");
+        }
     }
 }
