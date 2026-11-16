@@ -189,10 +189,8 @@ pub fn render_json(findings: &[Finding], verdicts: &[Verdict]) -> String {
 }
 
 fn to_pretty(v: &serde_json::Value) -> String {
-    // serde_json::Value siempre serializa (claves String); un fallo sería un bug de la librería.
-    let mut s = serde_json::to_string_pretty(v).expect("Value serializable");
-    s.push('\n');
-    s
+    // `Display` alterno de `Value` = pretty, sin camino de error.
+    format!("{v:#}\n")
 }
 
 fn sarif_level(s: Severity) -> &'static str {
