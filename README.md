@@ -41,7 +41,7 @@ Prueba el escáner completo localmente en 30 segundos sin configurar staging ni 
 
 ```
 centinela scan --target http://127.0.0.1:3000 [--dry-run] [--yes]
-               [--targets targets.toml] [--catalog catalog.toml] [--report reporte.md]
+               [--targets targets.toml] [--catalog catalog.toml] [--report reporte.md] [--format md|json|sarif]
                [--fail-on <low|medium|high|critical>] [--trust-llm-fp]
                [--llm <preset> | --llm-cmd "<comando>" | --llm-url <url> --llm-model <modelo>]
                [--config centinela.toml]
@@ -51,6 +51,10 @@ centinela scan --target http://127.0.0.1:3000 [--dry-run] [--yes]
   `allowed_methods` y, para IDOR, `[target.auth.identity_a|identity_b]`. Un target ausente o sin `owner` aborta (exit 1) sin mandar requests.
 - Sin terminal interactiva y sin `--yes` aborta con exit 2. Salidas: 0 ok (incluso con triaje degradado), 1 config/autorización, 2 rechazo, 3 bug de IDs (sin reporte), 4 hallazgos sobre umbral (`--fail-on`), 5 scan incompleto (`--fail-on`), 130 Ctrl+C.
 - `--fail-on <severidad>`: compuerta para CI. Sale con exit 4 si existen vulnerabilidades con severidad $\ge$ umbral (por defecto en CI, `likely_fp` del LLM no anula el exit 4 para evitar bypass por prompt injection indirecto desde el target hostil; usar `--trust-llm-fp` para permitir que el LLM descarte hallazgos); sale con exit 5 si alguna prueba quedó incompleta (`Status::TimedOut` o `Status::Degraded` por 429).
+- `--format <md|json|sarif>` (por defecto `md`): `md` escribe `reporte.md` para humanos; `json` y `sarif` son para CI y escriben `reporte.json` / `reporte.sarif` (o la ruta de `--report`). Mismos invariantes que el Markdown: orden del catálogo, aserción de IDs antes de escribir, escritura atómica y saneo de texto externo. Ninguno incluye petición ni respuesta crudas.
+  - `json`: `{"schema": "centinela.report/1", "findings": [{id, test_id, category, severity, status, status_reason, vulnerable, verdict, label, source, rationale, fix, reference}]}`.
+  - `sarif`: SARIF 2.1.0; una regla por prueba (`ruleId = test_id`), `results` solo con los hallazgos `VULNERABLE` (`level`: critical/high `error`, medium `warning`, low `note`) y las pruebas no ejecutadas, con timeout o degradadas como `invocations[0].toolExecutionNotifications`.
+  - Límite de GitHub Code Scanning: un escáner de URLs no tiene archivo fuente, así que la ubicación de cada resultado es la URL del target (sin credenciales ni query secretos). GitHub recomienda que `artifactLocation.uri` sea una ruta relativa a la raíz del repositorio y rechaza la subida si un URI absoluto no coincide con el esquema de la raíz de código ([SARIF support for code scanning](https://docs.github.com/en/code-security/code-scanning/integrating-with-code-scanning/sarif-support-for-code-scanning)). Es SARIF 2.1.0 válido, pero la subida a GitHub Code Scanning no está verificada y probablemente exige reemplazar la URL por una ruta del repositorio.
 - Sin LLM configurado el scan corre igual y todo queda `needs_review` (`llm_unavailable`) con aviso.
 
 ## Triaje LLM (cualquier modelo)
