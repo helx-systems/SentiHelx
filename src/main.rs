@@ -436,6 +436,10 @@ fn print_plan(targets_path: &Path, target: &Target, addr: std::net::SocketAddr, 
         targets_path.display(),
         addr.ip()
     );
+    println!(
+        "Huella de la lista blanca: {}",
+        config::target_fingerprint(target)
+    );
     println!("Pruebas:");
     for (i, t) in catalog.tests.iter().enumerate() {
         let path = t

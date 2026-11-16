@@ -5,6 +5,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
@@ -308,6 +309,32 @@ pub fn identity_expired(id: &Identity, now_rfc3339: &str) -> Result<bool, Config
         return Ok(false);
     };
     Ok(parse_rfc3339(expires)? <= parse_rfc3339(now_rfc3339)?)
+}
+
+/// Huella de la lista blanca: los primeros 12 hex del `sha256` de la serialización canónica del
+/// `[[target]]` ya parseado, no del texto del archivo (espacios, comentarios y orden de claves no cuentan).
+/// Serialización: arreglo JSON `["centinela.target/1", url, owner, allowed_methods, follow_redirects,
+/// allow_private]`, con `url` sin `/` final y `allowed_methods` en mayúsculas, ordenado y sin repetidos
+/// (`method_allowed` ya los trata como conjunto sin distinguir mayúsculas). `[target.auth]` no entra:
+/// ni tokens, ni identidades, ni `expires_at`.
+pub fn target_fingerprint(target: &Target) -> String {
+    let mut methods: Vec<String> = target
+        .allowed_methods
+        .iter()
+        .map(|m| m.to_ascii_uppercase())
+        .collect();
+    methods.sort();
+    methods.dedup();
+    let canonical = serde_json::json!([
+        "centinela.target/1",
+        target.url.trim_end_matches('/'),
+        target.owner,
+        methods,
+        target.follow_redirects,
+        target.allow_private
+    ]);
+    let digest = Sha256::digest(canonical.to_string().as_bytes());
+    digest.iter().take(6).map(|b| format!("{b:02x}")).collect()
 }
 
 fn parse_rfc3339(value: &str) -> Result<OffsetDateTime, ConfigError> {
@@ -756,5 +783,103 @@ follow_redirects = true
             load_targets(src),
             Err(ConfigError::FollowRedirectsNotAllowed { .. })
         ));
+    }
+
+    fn fp_of(src: &str) -> String {
+        target_fingerprint(&load_targets(src).unwrap().targets[0])
+    }
+
+    const FP_BASE: &str = r#"
+[[target]]
+url = "https://staging.example.test"
+owner = true
+allowed_methods = ["GET", "HEAD"]
+allow_private = false
+follow_redirects = false
+"#;
+
+    #[test]
+    fn config_huella_es_12_hex_y_estable() {
+        let a = fp_of(FP_BASE);
+        assert_eq!(a.len(), 12, "{a}");
+        assert!(
+            a.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "{a}"
+        );
+        assert_eq!(a, fp_of(FP_BASE));
+    }
+
+    #[test]
+    fn config_huella_cambia_con_cada_campo_cubierto() {
+        let base = fp_of(FP_BASE);
+        let variants = [
+            FP_BASE.replace("staging.example.test", "otro.example.test"),
+            FP_BASE.replace("[\"GET\", \"HEAD\"]", "[\"GET\", \"HEAD\", \"OPTIONS\"]"),
+            FP_BASE.replace("allow_private = false", "allow_private = true"),
+        ];
+        for v in &variants {
+            assert_ne!(fp_of(v), base, "{v}");
+        }
+        // follow_redirects = true no carga (load_targets lo rechaza): se cubre armando el Target.
+        let mut t = load_targets(FP_BASE).unwrap().targets.remove(0);
+        t.follow_redirects = true;
+        assert_ne!(target_fingerprint(&t), base);
+        t.follow_redirects = false;
+        t.owner = false;
+        assert_ne!(target_fingerprint(&t), base);
+    }
+
+    #[test]
+    fn config_huella_ignora_credenciales_y_auth() {
+        let base = fp_of(FP_BASE);
+        let auth = |a: &str, b: &str, exp: &str| {
+            format!(
+                "{FP_BASE}[target.auth.identity_a]
+type = \"bearer\"
+value = \"{a}\"
+resource_id = \"1\"
+{exp}                 [target.auth.identity_b]
+type = \"cookie\"
+value = \"{b}\"
+resource_id = \"2\"
+"
+            )
+        };
+        let with_auth = fp_of(&auth("tok-a", "s=b", ""));
+        assert_eq!(with_auth, base);
+        assert_eq!(
+            fp_of(&auth(
+                "otro-a",
+                "s=otro",
+                "expires_at = \"2030-01-01T00:00:00Z\"
+"
+            )),
+            base
+        );
+    }
+
+    #[test]
+    fn config_huella_ignora_formato_comentarios_y_orden_de_claves() {
+        let base = fp_of(FP_BASE);
+        let reformatted = r#"
+# lista blanca de staging
+[[target]]
+   follow_redirects   =   false
+allowed_methods = [ "GET" ,
+   "HEAD" ]   # solo lectura
+allow_private=false
+
+owner = true
+url = "https://staging.example.test"
+"#;
+        assert_eq!(fp_of(reformatted), base);
+        // El valor por defecto explícito equivale al omitido.
+        let defaults = "[[target]]
+url = \"https://staging.example.test\"
+owner = true
+allowed_methods = [\"HEAD\", \"get\"]
+";
+        assert_eq!(fp_of(defaults), base);
     }
 }

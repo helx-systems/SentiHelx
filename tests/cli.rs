@@ -1322,3 +1322,44 @@ fn structured_outputs_never_contain_target_credentials() {
     // El eco devolvió la credencial B al scan: el test ejercita el riesgo real.
     assert!(t.seen.lock().unwrap().iter().any(|r| r.contains(SECRET_B)));
 }
+
+/// Huella que imprime el plan en `--dry-run` (sin mandar requests).
+fn plan_fingerprint(env: &Env) -> String {
+    let o = env.scan(&env.url(), &["--dry-run"], &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    let stdout = out(&o);
+    let hex = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("Huella de la lista blanca: "))
+        .unwrap_or_else(|| panic!("el plan no imprime la huella:\n{stdout}"));
+    assert_eq!(hex.len(), 12, "{hex}");
+    assert!(
+        hex.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')),
+        "{hex}"
+    );
+    hex.to_string()
+}
+
+#[test]
+fn plan_prints_whitelist_fingerprint_stable_across_credentials_and_formatting() {
+    let base = plan_fingerprint(&Env::new(1, false));
+    assert_eq!(base, plan_fingerprint(&Env::new(1, false)));
+    // Credenciales: no entran a la huella.
+    assert_eq!(base, plan_fingerprint(&Env::new(1, true)));
+    // Comentarios, espacios y orden de claves: tampoco.
+    let env = Env::new(1, false);
+    let targets = env.dir.path().join("targets.toml");
+    std::fs::write(
+        &targets,
+        "# staging\n[[target]]\nallowed_methods = [ \"GET\",   \"OPTIONS\" ]\nowner=true\nallow_private = true   # local\nurl = \"http://127.0.0.1:1\"\n",
+    )
+    .unwrap();
+    assert_eq!(base, plan_fingerprint(&env));
+    // Un campo cubierto distinto sí la cambia.
+    std::fs::write(
+        &targets,
+        "[[target]]\nurl = \"http://127.0.0.1:1\"\nowner = true\nallow_private = true\nallowed_methods = [\"GET\"]\n",
+    )
+    .unwrap();
+    assert_ne!(base, plan_fingerprint(&env));
+}
