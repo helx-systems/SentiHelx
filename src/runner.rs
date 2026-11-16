@@ -1760,6 +1760,107 @@ mod tests {
         assert_eq!(r, "TimedOut(la lectura del body agotó su timeout)");
     }
 
+    /// Una prueba que no llegó a veredicto: ni `Ran`, ni evidencia `OK`/`VULNERABLE`, ni secretos.
+    fn assert_sin_veredicto_y_sin_secretos(f: &Finding) {
+        assert!(matches!(f.status, Status::NotRun(_)), "{:?}", f.status);
+        assert!(
+            !f.evidence.starts_with("OK") && !is_vulnerable(&f.evidence),
+            "{}",
+            f.evidence
+        );
+        assert!(!format!("{f:?}").contains("TOPSECRET"), "{f:?}");
+    }
+
+    #[test]
+    fn runner_3xx_sin_location_se_anota_y_no_es_hallazgo() {
+        let fx = spawn(|_| reply(302, &[], ""));
+        let f = run_one(
+            "auth_bypass_baseline",
+            "GET",
+            "path = \"/admin\"",
+            &fx,
+            None,
+        );
+        assert_eq!(f.status, Status::Ran);
+        assert!(
+            f.evidence
+                .contains("redirect 302 no seguido, Location: (sin Location)"),
+            "{}",
+            f.evidence
+        );
+        assert!(!is_vulnerable(&f.evidence), "{}", f.evidence);
+    }
+
+    #[test]
+    fn runner_conexion_rechazada_es_not_run_y_la_corrida_sigue() {
+        let addr = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        }; // el listener se suelta: nadie escucha en ese puerto
+        let t = target(format!("http://{addr}"), Some(auth(None)));
+        let cat = load_catalog(
+            "[[test]]\nid=\"a\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/\"\ncheck=\"csp_script_unsafe_inline\"\n\
+             [[test]]\nid=\"b\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath_template=\"/r/{id}\"\ncheck=\"idor_cross_identity\"\n",
+        )
+        .unwrap();
+        let out = run(&cat, &t, addr, NOW);
+        assert_eq!(out.len(), 2);
+        for f in &out {
+            assert_sin_veredicto_y_sin_secretos(f);
+            let Status::NotRun(r) = &f.status else {
+                unreachable!()
+            };
+            assert!(r.starts_with("error de red"), "{r}");
+        }
+    }
+
+    #[test]
+    fn runner_body_truncado_es_not_run_sin_veredicto() {
+        let addr = raw_server("0123456789", false);
+        let t = target(format!("http://{addr}"), Some(auth(None)));
+        let f = run(
+            &catalog("csp_script_unsafe_inline", "GET", "path = \"/\""),
+            &t,
+            addr,
+            NOW,
+        )
+        .remove(0);
+        assert_sin_veredicto_y_sin_secretos(&f);
+        let Status::NotRun(r) = &f.status else {
+            unreachable!()
+        };
+        assert!(r.starts_with("error leyendo el body"), "{r}");
+    }
+
+    #[test]
+    fn runner_https_contra_servidor_plano_falla_el_handshake_y_no_pasa() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        thread::spawn(move || {
+            if let Ok((mut s, _)) = l.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = std::io::Read::read(&mut s, &mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nPLAIN-OK",
+                );
+            }
+        });
+        let t = target(format!("https://{addr}"), Some(auth(None)));
+        let f = run(
+            &catalog("csp_script_unsafe_inline", "GET", "path = \"/\""),
+            &t,
+            addr,
+            NOW,
+        )
+        .remove(0);
+        assert_sin_veredicto_y_sin_secretos(&f);
+        let Status::NotRun(r) = &f.status else {
+            unreachable!()
+        };
+        assert!(r.starts_with("error de red"), "{r}");
+        assert!(!format!("{f:?}").contains("PLAIN-OK"), "{f:?}");
+    }
+
     #[test]
     fn runner_auth_bypass_catch_all_200_con_contenido_distinto_es_hallazgo() {
         let bypass = |protegida: (u16, &'static str), resto: (u16, &'static str)| {
