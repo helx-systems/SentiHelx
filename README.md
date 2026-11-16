@@ -139,6 +139,21 @@ centinela eval --llm claude [--expected expected.toml] [--out eval.md]
 | `headers-security-basic` | `headers` | Low | Falta de `X-Content-Type-Options: nosniff`, `Referrer-Policy` o `X-Frame-Options` |
 | `exposed-files` | `exposure` | High | Exposición pública de archivos sensibles (`/.git/HEAD`, `/.git/config`, `/.env`) |
 
+## Límites conocidos
+
+centinela no promete cobertura total. Esto es lo que hoy no hace:
+
+- **Redacción de secretos de mejor esfuerzo.** Enmascara claves sensibles de JSON, formularios y URLs, `Bearer`, `Basic`, JWT, claves `AKIA`/`ASIA`, bloques `PRIVATE KEY` y las credenciales declaradas en `targets.toml`. Un secreto con otro formato (token opaco sin prefijo, hex o base64 suelto, una cookie reflejada en HTML) pasa intacto. Revisa el reporte antes de compartirlo.
+- **Claves PEM sin cierre.** Si el `-----END ... PRIVATE KEY-----` queda a más de 16 KiB de la cabecera, se enmascaran la cabecera y las líneas base64 que la siguen (saltando líneas en blanco y las cabeceras `Proc-Type:` y `DEK-Info:`). Una cabecera `Proc-Type:` o `DEK-Info:` malformada que contenga `-----` corta el enmascarado. Tras una cabecera de clave privada, una línea suelta de solo letras y dígitos también se enmascara.
+- **Fragmentos de URL.** Solo se enmascaran los pares cuya clave es sensible (`token`, `code`, `session`...). Un fragmento como `#frag=valor` sale tal cual.
+- **Credenciales en otras codificaciones.** Las credenciales de `targets.toml` se buscan en claro y `%`-codificadas, no en base64 ni con escapes JSON.
+- **SARIF y GitHub Code Scanning.** El archivo es SARIF 2.1.0 válido, pero la subida a GitHub no está verificada (ver `--format` en Uso).
+- **`auth-bypass-admin` no distingue una pantalla de login.** Un 200 distinto del baseline se marca `VULNERABLE` con aviso de verificar a mano.
+- **`--llm-cmd` recibe evidencia no confiable del target.** Si el CLI tiene herramientas, invócalo en modo solo texto; los presets `--llm` ya lo hacen.
+- **`random_path` del catálogo no tiene efecto:** la comparación contra ruta aleatoria se hace siempre.
+- **Redirects:** nunca se siguen; se anota el `Location` y la prueba evalúa la respuesta 3xx.
+- **Un target por corrida** (#20) y sin comparación entre corridas (#31).
+
 ## Nombre y versionado
 
 - **Binario y producto**: `centinela` (CLI ejecutable `centinela scan`, `centinela eval`).
