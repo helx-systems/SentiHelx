@@ -348,7 +348,13 @@ impl<'a> Ctx<'a> {
         show_body: bool,
     ) -> Result<Resp, Stop> {
         let url = format!("{}{}", self.origin, path);
-        Url::parse(&url).map_err(|e| Stop::NotRun(format!("ruta inválida '{path}': {e}")))?;
+        let parsed =
+            Url::parse(&url).map_err(|e| Stop::NotRun(format!("ruta inválida '{path}': {e}")))?;
+        if parsed.origin().ascii_serialization() != self.origin {
+            return Err(Stop::NotRun(format!(
+                "la ruta '{path}' cambia el origen del target"
+            )));
+        }
         log.request.push_str(&format!(
             "{} {}\n{}\n\n",
             method.to_ascii_uppercase(),
@@ -1139,6 +1145,75 @@ mod tests {
         );
         assert_eq!(f.status, Status::NotRun("credencial vencida".into()));
         assert_eq!(fx.hits(), 0);
+    }
+
+    #[test]
+    fn runner_path_que_cambia_el_origen_es_not_run_sin_request() {
+        let fx = spawn(|_| reply(200, &[], "datos"));
+        // Con el puerto del fixture, `.evil.example/x` ni siquiera parsea (el host se pega a los dígitos del
+        // puerto); contra un origen sin puerto daría `app.example.evil.example`, que cubre la misma comprobación.
+        for (path, msg) in [
+            (
+                "@evil.example/x",
+                "la ruta '@evil.example/x' cambia el origen del target",
+            ),
+            (
+                ".evil.example/x",
+                "ruta inválida '.evil.example/x': invalid port number",
+            ),
+            (":8443/x", "ruta inválida ':8443/x': invalid port number"),
+        ] {
+            let f = run_one(
+                "security_headers",
+                "GET",
+                &format!("path = \"{path}\""),
+                &fx,
+                None,
+            );
+            assert_eq!(f.status, Status::NotRun(msg.into()));
+        }
+        assert_eq!(fx.hits(), 0);
+    }
+
+    #[test]
+    fn runner_path_que_cambia_host_o_puerto_de_un_origen_sin_puerto_es_not_run() {
+        let fx = spawn(|_| reply(200, &[], "datos"));
+        for path in [".evil.example/x", ":8443/x"] {
+            let t = target("http://app.example".into(), None);
+            let cat = catalog("security_headers", "GET", &format!("path = \"{path}\""));
+            let f = run(&cat, &t, fx.addr, NOW).remove(0);
+            assert_eq!(
+                f.status,
+                Status::NotRun(format!("la ruta '{path}' cambia el origen del target"))
+            );
+        }
+        assert_eq!(fx.hits(), 0);
+    }
+
+    #[test]
+    fn runner_idor_con_template_que_cambia_el_origen_no_envia_la_credencial() {
+        let fx = spawn(|_| reply(200, &[], "datos"));
+        let f = run_one(
+            "idor_cross_identity",
+            "GET",
+            "path_template = \"@otro.host/{id}\"",
+            &fx,
+            Some(auth(None)),
+        );
+        assert_eq!(
+            f.status,
+            Status::NotRun("la ruta '@otro.host/42' cambia el origen del target".into())
+        );
+        assert_eq!(fx.hits(), 0);
+        assert_eq!(f.request, "");
+    }
+
+    #[test]
+    fn runner_path_normal_sigue_funcionando() {
+        let fx = spawn(|_| reply(200, &[], "ok"));
+        let f = run_one("security_headers", "GET", "path = \"/x\"", &fx, None);
+        assert_eq!(f.status, Status::Ran);
+        assert_eq!(fx.hits(), 1);
     }
 
     #[test]
