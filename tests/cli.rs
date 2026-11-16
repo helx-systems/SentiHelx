@@ -1407,3 +1407,467 @@ fn plan_prints_whitelist_fingerprint_stable_across_credentials_and_formatting() 
     .unwrap();
     assert_ne!(base, plan_fingerprint(&env));
 }
+
+// ---- #31: --baseline ----
+
+#[test]
+fn json_report_carries_redacted_target_url_and_fingerprint() {
+    let t = target_server();
+    let env = Env::new(t.port, true);
+    let o = env.scan(&env.url(), &["--yes", "--format", "json"], &[]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    let v = read_json(&env.dir.path().join("reporte.json"));
+    assert_eq!(v["schema"], "centinela.report/1");
+    assert_eq!(v["target"]["url"], env.url());
+    assert_eq!(v["target"]["fingerprint"], plan_fingerprint(&env));
+    assert!(v.get("baseline").is_none(), "sin --baseline no hay sección");
+}
+
+#[test]
+fn json_report_target_url_is_redacted() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let url = format!("http://user:pw@127.0.0.1:{}/?token=SQSECRET", t.port);
+    std::fs::write(
+        env.dir.path().join("targets.toml"),
+        format!("[[target]]\nurl = \"{url}\"\nowner = true\nallow_private = true\nallowed_methods = [\"GET\", \"OPTIONS\"]\n"),
+    )
+    .unwrap();
+    let o = env.scan(&url, &["--yes", "--format", "json"], &[]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    let raw = std::fs::read_to_string(env.dir.path().join("reporte.json")).unwrap();
+    for secret in ["user:pw", "SQSECRET"] {
+        assert!(!raw.contains(secret), "{secret} en {raw}");
+    }
+    let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(v["target"]["url"].as_str().unwrap().contains("[REDACTED]"));
+}
+
+/// Banderas de `bl_server`: con CSP se arreglan las dos pruebas de CSP; con cabeceras, `headers-security-basic`.
+const CSP: usize = 1;
+const HDRS: usize = 2;
+
+/// Target cuyo comportamiento cambia entre corridas: `mode` es una máscara de `CSP` y `HDRS`
+/// (0 = vulnerable en `headers-csp-script-unsafe` y `headers-security-basic`). `slow` hace que
+/// el siguiente `GET /` tarde más que el timeout de 5 s del runner (una sola vez).
+fn bl_server() -> (Server, Arc<AtomicUsize>, Arc<std::sync::atomic::AtomicBool>) {
+    let mode = Arc::new(AtomicUsize::new(0));
+    let slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (m, s) = (mode.clone(), slow.clone());
+    let server = serve(move |req| {
+        let line = req.lines().next().unwrap_or_default();
+        if line.starts_with("GET / ") {
+            if s.swap(false, Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_secs(6));
+            }
+            let m = m.load(Ordering::SeqCst);
+            let mut h = String::new();
+            if m & CSP != 0 {
+                h.push_str("Content-Security-Policy: default-src 'self'\r\n");
+            }
+            if m & HDRS != 0 {
+                h.push_str(
+                    "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\n",
+                );
+            }
+            http("200 OK", &h, "hola")
+        } else if line.starts_with("OPTIONS ") {
+            http("204 No Content", "", "")
+        } else {
+            http("404 Not Found", "", "nada")
+        }
+    });
+    (server, mode, slow)
+}
+
+/// `scan --yes` con reporte en `<dir>/<report>` y el formato dado.
+fn bl_scan(env: &Env, format: &str, report: &str, extra: &[&str]) -> Output {
+    let path = env.dir.path().join(report);
+    let mut args = vec![
+        "--yes",
+        "--format",
+        format,
+        "--report",
+        path.to_str().unwrap(),
+    ];
+    args.extend_from_slice(extra);
+    env.scan(&env.url(), &args, &[])
+}
+
+fn bl_ok(o: &Output) {
+    assert_eq!(code(o), 0, "{}{}", out(o), err(o));
+}
+
+/// `(test_id, clase)` de la sección `baseline` de un JSON, en orden.
+fn bl_classes(v: &serde_json::Value) -> Vec<(String, String)> {
+    v["baseline"]["tests"]
+        .as_array()
+        .unwrap_or_else(|| panic!("sin baseline.tests: {v}"))
+        .iter()
+        .map(|t| {
+            (
+                t["test_id"].as_str().unwrap().to_string(),
+                t["class"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+fn pair(a: &str, b: &str) -> (String, String) {
+    (a.to_string(), b.to_string())
+}
+
+#[test]
+fn baseline_fixed_is_classified_in_all_three_formats() {
+    let (t, mode, _) = bl_server();
+    let env = Env::new(t.port, false);
+    bl_ok(&bl_scan(&env, "json", "base.json", &[]));
+    mode.store(CSP | HDRS, Ordering::SeqCst);
+    let base = env.dir.path().join("base.json");
+    let base = base.to_str().unwrap();
+
+    let o = bl_scan(&env, "json", "now.json", &["--baseline", base]);
+    bl_ok(&o);
+    assert!(out(&o).contains("Comparación con el baseline: 2 arreglado(s), 0 nuevo(s), 0 sigue(n), 2 sin comparar, 5 sin hallazgo"), "{}", out(&o));
+    let v = read_json(&env.dir.path().join("now.json"));
+    assert_eq!(
+        bl_classes(&v),
+        vec![
+            pair("headers-csp-script-unsafe", "fixed"),
+            pair("idor-second-identity", "not_comparable"),
+            pair("legacy-probe-disabled", "not_comparable"),
+            pair("headers-security-basic", "fixed"),
+        ]
+    );
+    assert_eq!(v["baseline"]["fingerprint_matches"], true);
+    assert_eq!(v["baseline"]["fingerprint"], v["target"]["fingerprint"]);
+    assert_eq!(
+        v["baseline"]["counts"],
+        serde_json::json!({"fixed": 2, "new": 0, "persisting": 0, "not_comparable": 2, "clean": 5})
+    );
+
+    bl_ok(&bl_scan(&env, "md", "now.md", &["--baseline", base]));
+    let md = std::fs::read_to_string(env.dir.path().join("now.md")).unwrap();
+    let cmp = &md[md.find("## Comparación con el baseline").expect(&md)..];
+    let fixed = &cmp[cmp.find("### Arreglado").expect(cmp)..];
+    let fixed = &fixed[..fixed.find("### Sin comparar").expect(cmp)];
+    assert!(
+        fixed.contains("- headers-csp-script-unsafe\n")
+            && fixed.contains("- headers-security-basic\n"),
+        "{cmp}"
+    );
+    assert!(
+        !cmp.contains("### Nuevo") && !cmp.contains("### Sigue"),
+        "{cmp}"
+    );
+    assert!(
+        cmp.contains("- Arreglado: 2\n") && cmp.contains("- Nuevo: 0\n"),
+        "{cmp}"
+    );
+
+    bl_ok(&bl_scan(&env, "sarif", "now.sarif", &["--baseline", base]));
+    let sarif = read_json(&env.dir.path().join("now.sarif"));
+    assert_eq!(sarif["runs"][0]["results"], serde_json::json!([]));
+    let raw = std::fs::read_to_string(env.dir.path().join("now.sarif")).unwrap();
+    assert!(
+        !raw.contains("baselineState") && !raw.contains("absent"),
+        "{raw}"
+    );
+}
+
+#[test]
+fn baseline_new_and_persisting_are_classified_in_all_three_formats() {
+    let (t, mode, _) = bl_server();
+    let env = Env::new(t.port, false);
+    mode.store(CSP, Ordering::SeqCst); // solo headers-security-basic vulnerable
+    bl_ok(&bl_scan(&env, "json", "base.json", &[]));
+    mode.store(0, Ordering::SeqCst); // ahora también headers-csp-script-unsafe
+    let base = env.dir.path().join("base.json");
+    let base = base.to_str().unwrap();
+
+    bl_ok(&bl_scan(&env, "json", "now.json", &["--baseline", base]));
+    let v = read_json(&env.dir.path().join("now.json"));
+    assert_eq!(
+        bl_classes(&v),
+        vec![
+            pair("headers-csp-script-unsafe", "new"),
+            pair("idor-second-identity", "not_comparable"),
+            pair("legacy-probe-disabled", "not_comparable"),
+            pair("headers-security-basic", "persisting"),
+        ]
+    );
+
+    bl_ok(&bl_scan(&env, "md", "now.md", &["--baseline", base]));
+    let md = std::fs::read_to_string(env.dir.path().join("now.md")).unwrap();
+    let cmp = &md[md.find("## Comparación con el baseline").expect(&md)..];
+    let new = &cmp[cmp.find("### Nuevo").expect(cmp)..];
+    let new = &new[..new.find("### Sigue").expect(cmp)];
+    assert!(new.contains("- headers-csp-script-unsafe\n"), "{cmp}");
+    let sigue = &cmp[cmp.find("### Sigue").unwrap()..];
+    let sigue = &sigue[..sigue.find("### Sin comparar").expect(cmp)];
+    assert!(sigue.contains("- headers-security-basic\n"), "{cmp}");
+    assert!(!cmp.contains("### Arreglado"), "{cmp}");
+
+    bl_ok(&bl_scan(&env, "sarif", "now.sarif", &["--baseline", base]));
+    let sarif = read_json(&env.dir.path().join("now.sarif"));
+    let results = sarif["runs"][0]["results"].as_array().unwrap();
+    let state = |rule: &str| {
+        results
+            .iter()
+            .find(|r| r["ruleId"] == rule)
+            .unwrap_or_else(|| panic!("sin resultado {rule}"))["baselineState"]
+            .clone()
+    };
+    assert_eq!(results.len(), 2);
+    assert_eq!(state("headers-csp-script-unsafe"), "new");
+    assert_eq!(state("headers-security-basic"), "unchanged");
+}
+
+#[test]
+fn baseline_timeout_on_a_previously_vulnerable_test_is_never_fixed() {
+    let (t, mode, slow) = bl_server();
+    let env = Env::new(t.port, false);
+    bl_ok(&bl_scan(&env, "json", "base.json", &[]));
+    mode.store(CSP | HDRS, Ordering::SeqCst);
+    slow.store(true, Ordering::SeqCst); // el primer GET / (headers-csp-script-unsafe) hace timeout
+    let base = env.dir.path().join("base.json");
+    let base = base.to_str().unwrap();
+
+    bl_ok(&bl_scan(&env, "json", "now.json", &["--baseline", base]));
+    let v = read_json(&env.dir.path().join("now.json"));
+    assert_eq!(v["findings"][0]["status"], "timed_out", "{v}");
+    let classes = bl_classes(&v);
+    assert!(
+        classes.contains(&pair("headers-csp-script-unsafe", "not_comparable")),
+        "{classes:?}"
+    );
+    assert!(
+        classes.contains(&pair("headers-security-basic", "fixed")),
+        "{classes:?}"
+    );
+    assert!(!classes.contains(&pair("headers-csp-script-unsafe", "fixed")));
+
+    slow.store(true, Ordering::SeqCst); // la bandera se consumió en la corrida anterior
+    slow.store(true, Ordering::SeqCst); // la bandera se consumió en la corrida anterior
+    bl_ok(&bl_scan(&env, "md", "now.md", &["--baseline", base]));
+    let md = std::fs::read_to_string(env.dir.path().join("now.md")).unwrap();
+    let fixed = &md[md.find("### Arreglado").expect(&md)..];
+    let fixed = &fixed[..fixed.find("### Sin comparar").expect(&md)];
+    assert!(!fixed.contains("headers-csp-script-unsafe"), "{fixed}");
+}
+
+#[test]
+fn without_baseline_md_and_sarif_carry_no_comparison() {
+    let (t, _mode, _) = bl_server();
+    let env = Env::new(t.port, false);
+    bl_ok(&bl_scan(&env, "md", "a.md", &[]));
+    bl_ok(&bl_scan(&env, "sarif", "a.sarif", &[]));
+    let md = std::fs::read_to_string(env.dir.path().join("a.md")).unwrap();
+    assert!(!md.contains("Comparación con el baseline"), "{md}");
+    let sarif = std::fs::read_to_string(env.dir.path().join("a.sarif")).unwrap();
+    assert!(sarif.contains("headers-security-basic"), "{sarif}");
+    assert!(!sarif.contains("baselineState"), "{sarif}");
+}
+
+fn bl_write(env: &Env, name: &str, content: &str) -> PathBuf {
+    let p = env.dir.path().join(name);
+    std::fs::write(&p, content).unwrap();
+    p
+}
+
+#[test]
+fn invalid_baselines_exit_1_before_any_request_even_with_dry_run() {
+    let (t, _mode, _) = bl_server();
+    let env = Env::new(t.port, false);
+    let fp = plan_fingerprint(&env);
+    let url = env.url();
+    let cases: Vec<(&str, PathBuf, &str)> = vec![
+        (
+            "inexistente",
+            env.dir.path().join("no-existe.json"),
+            "no se pudo leer",
+        ),
+        ("json inválido", bl_write(&env, "a.json", "{no"), "JSON"),
+        (
+            "esquema ausente",
+            bl_write(&env, "b.json", r#"{"findings":[]}"#),
+            "esquema",
+        ),
+        (
+            "esquema distinto",
+            bl_write(
+                &env,
+                "c.json",
+                r#"{"schema":"centinela.report/2","findings":[]}"#,
+            ),
+            "esquema",
+        ),
+        (
+            "sin url de target (reporte anterior)",
+            bl_write(
+                &env,
+                "d.json",
+                r#"{"schema":"centinela.report/1","findings":[]}"#,
+            ),
+            "regenéralo",
+        ),
+        (
+            "otro target",
+            bl_write(
+                &env,
+                "e.json",
+                &format!(
+                    r#"{{"schema":"centinela.report/1","target":{{"url":"http://127.0.0.1:1","fingerprint":"{fp}"}},"findings":[]}}"#
+                ),
+            ),
+            "otro target",
+        ),
+        (
+            "demasiado grande",
+            bl_write(&env, "f.json", &" ".repeat(4 * 1024 * 1024 + 1)),
+            "excede",
+        ),
+        (
+            "markdown",
+            bl_write(&env, "g.json", "# Reporte de centinela\n\nHallazgos: 1\n"),
+            "JSON",
+        ),
+    ];
+    let _ = url;
+    for (name, path, needle) in &cases {
+        for extra in [&["--yes"][..], &["--dry-run"][..]] {
+            let mut args = vec!["--baseline", path.to_str().unwrap()];
+            args.extend_from_slice(extra);
+            let o = env.scan(&env.url(), &args, &[]);
+            assert_eq!(code(&o), 1, "{name} {extra:?}: {}{}", out(&o), err(&o));
+            assert!(err(&o).contains(needle), "{name}: {}", err(&o));
+        }
+    }
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0, "se mandaron requests");
+}
+
+#[test]
+fn different_fingerprint_with_same_url_warns_and_still_compares() {
+    let (t, _mode, _) = bl_server();
+    let env = Env::new(t.port, false);
+    bl_ok(&bl_scan(&env, "json", "base.json", &[]));
+    let targets = env.dir.path().join("targets.toml");
+    std::fs::write(
+        &targets,
+        format!(
+            "[[target]]\nurl = \"{}\"\nowner = true\nallow_private = true\nallowed_methods = [\"GET\"]\n",
+            env.url()
+        ),
+    )
+    .unwrap();
+    let base = env.dir.path().join("base.json");
+    let base = base.to_str().unwrap();
+
+    let dry = env.scan(&env.url(), &["--dry-run", "--baseline", base], &[]);
+    bl_ok(&dry);
+    assert!(
+        out(&dry).contains("Aviso: la lista blanca cambió desde el baseline"),
+        "{}",
+        out(&dry)
+    );
+
+    let o = bl_scan(&env, "json", "now.json", &["--baseline", base]);
+    bl_ok(&o);
+    assert!(
+        out(&o).contains("Aviso: la lista blanca cambió desde el baseline"),
+        "{}",
+        out(&o)
+    );
+    let v = read_json(&env.dir.path().join("now.json"));
+    assert_eq!(v["baseline"]["fingerprint_matches"], false);
+    assert_ne!(v["baseline"]["fingerprint"], v["target"]["fingerprint"]);
+
+    bl_ok(&bl_scan(&env, "md", "now.md", &["--baseline", base]));
+    let md = std::fs::read_to_string(env.dir.path().join("now.md")).unwrap();
+    assert!(
+        md.contains("la lista blanca cambió desde el baseline"),
+        "{md}"
+    );
+}
+
+#[test]
+fn hostile_baseline_text_never_reaches_any_output() {
+    let (t, _mode, _) = bl_server();
+    let env = Env::new(t.port, false);
+    let fp = plan_fingerprint(&env);
+    let hostile = serde_json::json!({
+        "schema": "centinela.report/1",
+        "campo_futuro": {"x": 1},
+        "target": {"url": env.url(), "fingerprint": fp, "extra": "EVIL-TARGET-EXTRA"},
+        "findings": [
+            {"test_id": "\u{1b}[2Jevil Bearer HOSTILE-BEARER-TOKEN-123456789", "status": "ran",
+             "vulnerable": true, "verdict": "EVIL-VERDICT", "label": "EVIL-LABEL"},
+            {"test_id": "headers-security-basic", "status": "ran", "vulnerable": true,
+             "verdict": "VULNERABLE: Authorization: Bearer EVIDENCE-TOKEN-123456789abc",
+             "rationale": "EVIL-RATIONALE", "fix": "EVIL-FIX", "label": "EVIL-LABEL",
+             "category": "EVIL-CATEGORY", "reference": "https://evil.test/EVIL-REF"}
+        ]
+    });
+    let path = bl_write(&env, "hostile.json", &hostile.to_string());
+    let path = path.to_str().unwrap();
+    for format in ["md", "json", "sarif"] {
+        let report = format!("out.{format}");
+        let o = bl_scan(&env, format, &report, &["--baseline", path]);
+        bl_ok(&o);
+        let raw = std::fs::read_to_string(env.dir.path().join(&report)).unwrap();
+        let all = format!("{}{}{raw}", out(&o), err(&o));
+        for needle in [
+            "\u{1b}",
+            "HOSTILE-BEARER-TOKEN",
+            "EVIDENCE-TOKEN",
+            "EVIL-",
+            "evil.test",
+        ] {
+            assert!(!all.contains(needle), "{format}: {needle:?} en\n{all}");
+        }
+        // el id hostil (no existe en el catálogo) se lista saneado; SARIF solo trae vulnerables
+        if format != "sarif" {
+            assert!(raw.contains("evil"), "{format}: {raw}");
+        }
+    }
+}
+
+#[test]
+fn baseline_and_output_in_the_same_path_work_and_stay_atomic() {
+    let (t, mode, _) = bl_server();
+    let env = Env::new(t.port, false);
+    bl_ok(&bl_scan(&env, "json", "r.json", &[]));
+    mode.store(CSP | HDRS, Ordering::SeqCst);
+    let p = env.dir.path().join("r.json");
+    let p = p.to_str().unwrap();
+    bl_ok(&bl_scan(&env, "json", "r.json", &["--baseline", p]));
+    let v = read_json(&env.dir.path().join("r.json"));
+    assert!(bl_classes(&v).contains(&pair("headers-security-basic", "fixed")));
+    assert!(!env.dir.path().join("r.json.tmp").exists());
+}
+
+#[test]
+fn a_report_written_with_baseline_is_a_valid_baseline_for_a_third_run() {
+    let (t, mode, _) = bl_server();
+    let env = Env::new(t.port, false);
+    bl_ok(&bl_scan(&env, "json", "a.json", &[]));
+    mode.store(CSP | HDRS, Ordering::SeqCst);
+    let a = env.dir.path().join("a.json");
+    bl_ok(&bl_scan(
+        &env,
+        "json",
+        "b.json",
+        &["--baseline", a.to_str().unwrap()],
+    ));
+    let b = env.dir.path().join("b.json");
+    bl_ok(&bl_scan(
+        &env,
+        "json",
+        "c.json",
+        &["--baseline", b.to_str().unwrap()],
+    ));
+    let v = read_json(&env.dir.path().join("c.json"));
+    assert_eq!(v["baseline"]["counts"]["fixed"], 0, "{v}");
+    assert_eq!(v["baseline"]["counts"]["new"], 0);
+    assert_eq!(v["baseline"]["counts"]["clean"], 7);
+}
