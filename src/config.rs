@@ -65,10 +65,17 @@ pub struct Auth {
     pub identity_b: Identity,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IdentityType {
+    Cookie,
+    Bearer,
+}
+
 #[derive(Clone, Deserialize)]
 pub struct Identity {
     #[serde(rename = "type")]
-    pub type_: String,
+    pub type_: IdentityType,
     pub value: String,
     pub resource_id: String,
     pub expires_at: Option<String>,
@@ -110,10 +117,6 @@ pub enum ConfigError {
     MissingOwner {
         url: String,
     },
-    InvalidIdentityType {
-        url: String,
-        found: String,
-    },
     FollowRedirectsNotAllowed {
         url: String,
     },
@@ -152,10 +155,6 @@ impl fmt::Display for ConfigError {
             Self::FollowRedirectsNotAllowed { url } => write!(
                 f,
                 "target {url}: follow_redirects = true no está permitido en V0.1 (los redirects nunca se siguen)"
-            ),
-            Self::InvalidIdentityType { url, found } => write!(
-                f,
-                "target '{url}': identidad con type '{found}' (solo 'cookie' o 'bearer')"
             ),
             Self::PrivateAddress(ip) => write!(
                 f,
@@ -226,7 +225,7 @@ fn check_template(test_id: &str, tpl: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// Parsea `targets.toml`. Falla si algún target no declara `owner = true` o si un `type` no es cookie/bearer.
+/// Parsea `targets.toml`. Falla si algún target no declara `owner = true`; un `type` fuera de cookie/bearer lo rechaza serde.
 pub fn load_targets(src: &str) -> Result<Targets, ConfigError> {
     let targets: Targets = toml::from_str(src).map_err(toml_err)?;
     for t in &targets.targets {
@@ -235,16 +234,6 @@ pub fn load_targets(src: &str) -> Result<Targets, ConfigError> {
         }
         if t.follow_redirects {
             return Err(ConfigError::FollowRedirectsNotAllowed { url: t.url.clone() });
-        }
-        if let Some(auth) = &t.auth {
-            for id in [&auth.identity_a, &auth.identity_b] {
-                if id.type_ != "cookie" && id.type_ != "bearer" {
-                    return Err(ConfigError::InvalidIdentityType {
-                        url: t.url.clone(),
-                        found: id.type_.clone(),
-                    });
-                }
-            }
         }
     }
     Ok(targets)
@@ -355,7 +344,7 @@ allowed_methods = ["GET", "HEAD", "OPTIONS"]
 
     fn identity(expires_at: Option<&str>) -> Identity {
         Identity {
-            type_: "cookie".into(),
+            type_: IdentityType::Cookie,
             value: "session=abc".into(),
             resource_id: "42".into(),
             expires_at: expires_at.map(str::to_string),
@@ -496,13 +485,15 @@ url = "https://x.test"
 owner = true
 
 [target.auth]
-identity_a = { type = "basic", value = "u:p", resource_id = "1" }
+identity_a = { type = "basic", value = "SECRETO-a-9f8e", resource_id = "1" }
 identity_b = { type = "cookie", value = "session=b", resource_id = "2" }
 "#;
-        assert!(matches!(
-            load_targets(src),
-            Err(ConfigError::InvalidIdentityType { .. })
-        ));
+        let msg = load_targets(src).unwrap_err().to_string();
+        assert_eq!(
+            msg,
+            "TOML inválido: unknown variant `basic`, expected `cookie` or `bearer` (bytes Some(85..92))"
+        );
+        assert!(!msg.contains("SECRETO"));
     }
 
     #[test]
@@ -729,12 +720,12 @@ identity_b = { type = "bearer", value = "tok", resource_id = "2" }
 "#;
         let t = load_targets(src).unwrap();
         let auth = t.targets[0].auth.as_ref().unwrap();
-        assert_eq!(auth.identity_a.type_, "cookie");
-        assert_eq!(auth.identity_b.type_, "bearer");
+        assert_eq!(auth.identity_a.type_, IdentityType::Cookie);
+        assert_eq!(auth.identity_b.type_, IdentityType::Bearer);
     }
 
     #[test]
-    fn config_identidad_b_basic_falla_con_found() {
+    fn config_identidad_b_basic_falla_nombrando_valor_y_opciones() {
         let src = r#"
 [[target]]
 url = "https://x.test"
@@ -744,13 +735,13 @@ owner = true
 identity_a = { type = "cookie", value = "session=a", resource_id = "1" }
 identity_b = { type = "basic", value = "u:p", resource_id = "2" }
 "#;
+        let err = load_targets(src).unwrap_err();
+        assert!(matches!(err, ConfigError::Toml(_)));
         assert_eq!(
-            load_targets(src).unwrap_err(),
-            ConfigError::InvalidIdentityType {
-                url: "https://x.test".into(),
-                found: "basic".into()
-            }
+            err.to_string(),
+            "TOML inválido: unknown variant `basic`, expected `cookie` or `bearer` (bytes Some(158..165))"
         );
+        assert!(!err.to_string().contains("u:p"));
     }
 
     #[test]

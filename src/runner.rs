@@ -13,7 +13,7 @@ use rand::Rng;
 use reqwest::blocking::Client;
 use reqwest::{redirect, Method, Url};
 
-use crate::config::{self, Catalog, Identity, Target, TestDef};
+use crate::config::{self, Catalog, Identity, IdentityType, Target, TestDef};
 use crate::redact::{self, MASK};
 use crate::types::{Finding, Status};
 
@@ -538,7 +538,7 @@ impl<'a> Ctx<'a> {
             .as_deref()
             .ok_or_else(|| Stop::NotRun("la prueba no define path_template".into()))?;
         let path = tpl.replace("{id}", &auth.identity_a.resource_id);
-        let r = self.exec(log, &t.method, &path, vec![credential(&auth.identity_b)?])?;
+        let r = self.exec(log, &t.method, &path, vec![credential(&auth.identity_b)])?;
         Ok(if r.is_2xx() && !r.body.trim().is_empty() {
             format!(
                 "VULNERABLE: la identidad B leyó el recurso de la identidad A ({})",
@@ -738,13 +738,10 @@ fn path_of(t: &TestDef) -> Result<&str, Stop> {
         .ok_or_else(|| Stop::NotRun("la prueba no define path".into()))
 }
 
-fn credential(id: &Identity) -> Result<(String, String), Stop> {
-    match id.type_.as_str() {
-        "cookie" => Ok(("Cookie".into(), id.value.clone())),
-        "bearer" => Ok(("Authorization".into(), format!("Bearer {}", id.value))),
-        other => Err(Stop::NotRun(format!(
-            "tipo de credencial '{other}' no soportado"
-        ))),
+fn credential(id: &Identity) -> (String, String) {
+    match id.type_ {
+        IdentityType::Cookie => ("Cookie".into(), id.value.clone()),
+        IdentityType::Bearer => ("Authorization".into(), format!("Bearer {}", id.value)),
     }
 }
 
@@ -866,9 +863,9 @@ mod tests {
         }
     }
 
-    fn identity(type_: &str, value: &str, id: &str, expires: Option<&str>) -> Identity {
+    fn identity(type_: IdentityType, value: &str, id: &str, expires: Option<&str>) -> Identity {
         Identity {
-            type_: type_.into(),
+            type_,
             value: value.into(),
             resource_id: id.into(),
             expires_at: expires.map(str::to_string),
@@ -878,8 +875,13 @@ mod tests {
 
     fn auth(expires_b: Option<&str>) -> Auth {
         Auth {
-            identity_a: identity("cookie", "session=TOPSECRET-a-1234", "42", None),
-            identity_b: identity("cookie", "session=TOPSECRET-b-9f8e", "77", expires_b),
+            identity_a: identity(IdentityType::Cookie, "session=TOPSECRET-a-1234", "42", None),
+            identity_b: identity(
+                IdentityType::Cookie,
+                "session=TOPSECRET-b-9f8e",
+                "77",
+                expires_b,
+            ),
         }
     }
 
@@ -1575,9 +1577,9 @@ mod tests {
         );
     }
 
-    fn auth_of(a: &str, b: (&str, &str)) -> Target {
+    fn auth_of(a: &str, b: (IdentityType, &str)) -> Target {
         let auth = Auth {
-            identity_a: identity("cookie", a, "1", None),
+            identity_a: identity(IdentityType::Cookie, a, "1", None),
             identity_b: identity(b.0, b.1, "2", None),
         };
         target("http://127.0.0.1:1".into(), Some(auth))
@@ -1591,7 +1593,7 @@ mod tests {
     fn runner_scrub_cookie_enmascara_valor_completo_pares_y_valores_largos() {
         let t = auth_of(
             "session=abc123XYZ; a=1; b=2",
-            ("bearer", "tok_abcdefgh12345678"),
+            (IdentityType::Bearer, "tok_abcdefgh12345678"),
         );
         assert_eq!(
             scrubbed(&t, "Set-Cookie: session=abc123XYZ; a=1; b=2"),
@@ -1617,20 +1619,23 @@ mod tests {
     fn runner_scrub_valor_corto_suelto_no_se_enmascara() {
         let t = auth_of(
             "session=abc123XYZ; a=1; b=2",
-            ("bearer", "tok_abcdefgh12345678"),
+            (IdentityType::Bearer, "tok_abcdefgh12345678"),
         );
         assert_eq!(
             scrubbed(&t, "el valor 1 y el 2 sueltos"),
             "el valor 1 y el 2 sueltos"
         );
         // Frontera: 8 caracteres se enmascaran, 7 no.
-        let t = auth_of("k=1234567; j=12345678", ("bearer", "zzzzzzzz"));
+        let t = auth_of("k=1234567; j=12345678", (IdentityType::Bearer, "zzzzzzzz"));
         assert_eq!(scrubbed(&t, "1234567 12345678"), "1234567 [REDACTED]");
     }
 
     #[test]
     fn runner_scrub_bearer_suelto_y_secretos_anidados_largo_primero() {
-        let t = auth_of("session=abc123XYZ", ("bearer", "tok_abcdefgh12345678"));
+        let t = auth_of(
+            "session=abc123XYZ",
+            (IdentityType::Bearer, "tok_abcdefgh12345678"),
+        );
         assert_eq!(
             scrubbed(&t, "token tok_abcdefgh12345678 fin"),
             "token [REDACTED] fin"
@@ -1638,7 +1643,7 @@ mod tests {
         // Un secreto contiene al otro: el largo se reemplaza primero y no queda resto.
         let t = auth_of(
             "tok_abcdefgh12345678",
-            ("bearer", "tok_abcdefgh12345678XYZ"),
+            (IdentityType::Bearer, "tok_abcdefgh12345678XYZ"),
         );
         assert_eq!(
             scrubbed(&t, "x tok_abcdefgh12345678XYZ y tok_abcdefgh12345678 z"),
@@ -1648,7 +1653,10 @@ mod tests {
 
     #[test]
     fn runner_secrets_va_de_mayor_a_menor_largo_sin_duplicados() {
-        let t = auth_of("session=abc123XYZ", ("bearer", "session=abc123XYZ"));
+        let t = auth_of(
+            "session=abc123XYZ",
+            (IdentityType::Bearer, "session=abc123XYZ"),
+        );
         assert_eq!(
             secrets(&t),
             vec![
