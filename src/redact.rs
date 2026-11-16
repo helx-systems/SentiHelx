@@ -308,7 +308,9 @@ fn secret_len(b: &[u8]) -> Option<usize> {
         let find = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).position(|w| w == needle);
         let head = find(&b[11..b.len().min(11 + 40)], TAIL)?;
         let body = 11 + head + TAIL.len();
-        if let Some(end) = find(&b[body..], b"-----END ") {
+        // ponytail: el cierre se busca en 16 KiB (una RSA-8192 en PEM pesa ~6,5 KiB); sin tope, N cabeceras
+        // seguidas costaban O(N^2). Más allá cae a la rama sin cierre, que sigue enmascarando el material.
+        if let Some(end) = find(&b[body..b.len().min(body + 16 * 1024)], b"-----END ") {
             // Cierre correcto: `-----END <TIPO> PRIVATE KEY-----`, con el tipo acotado como en la cabecera.
             let after = body + end + 9;
             let kind = run(&b[after..b.len().min(after + 40)], |c| {
@@ -926,9 +928,7 @@ despues de la clave",
     fn mask_secrets_jwt_candidate_scan_is_linear() {
         for unit in ["-eyJ", "_eyJ"] {
             let text = unit.repeat(65536);
-            let t = std::time::Instant::now();
-            assert_eq!(redact_body(&text), text);
-            assert!(t.elapsed().as_secs_f64() < 1.0, "{:?}", t.elapsed());
+            assert_eq!(within(move || redact_body(&text)), unit.repeat(65536));
         }
     }
 
@@ -1229,6 +1229,69 @@ despues de la clave",
                 "{value}"
             );
         }
+    }
+
+    #[test]
+    fn pem_cabeceras_repetidas_sin_cierre_no_son_cuadraticas() {
+        // 256 KiB de cabeceras: sin tope en la búsqueda del cierre, cada una recorre todo el resto.
+        let unit = "-----BEGIN PRIVATE KEY-----
+";
+        let n = 256 * 1024 / unit.len();
+        let text = unit.repeat(n);
+        let out = within(move || redact_body(&text));
+        assert_eq!(
+            out,
+            format!(
+                "{MASK}
+"
+            )
+            .repeat(n)
+        );
+    }
+
+    #[test]
+    fn pem_con_cierre_dentro_del_tope_se_enmascara_completa() {
+        let line = "A".repeat(64);
+        let body = format!(
+            "{line}
+"
+        )
+        .repeat(100); // ~6,5 KiB, como una RSA-8192
+        let text = format!(
+            "-----BEGIN PRIVATE KEY-----
+{body}-----END PRIVATE KEY-----
+resto"
+        );
+        assert_eq!(
+            redact_body(&text),
+            format!(
+                "{MASK}
+resto"
+            )
+        );
+    }
+
+    #[test]
+    fn pem_con_cierre_mas_alla_del_tope_enmascara_el_material() {
+        let line = "A".repeat(64);
+        let body = format!(
+            "{line}
+"
+        )
+        .repeat(300); // ~19 KiB, más que el tope de 16 KiB
+        let text = format!(
+            "-----BEGIN PRIVATE KEY-----
+{body}-----END PRIVATE KEY-----
+resto"
+        );
+        assert_eq!(
+            redact_body(&text),
+            format!(
+                "{MASK}
+-----END PRIVATE KEY-----
+resto"
+            )
+        );
     }
 
     #[test]
