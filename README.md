@@ -48,7 +48,7 @@ centinela scan --target http://127.0.0.1:3000 [--dry-run] [--yes]
 ```
 
 - `targets.toml` (fuera de git) es la lista blanca: cada `[[target]]` declara `url`, `owner = true`,
-  `allowed_methods` y, para IDOR, `[target.auth.identity_a|identity_b]`. Un target ausente o sin `owner` aborta (exit 1) sin mandar requests.
+  `allowed_methods` y, para IDOR, `[target.auth.identity_a|identity_b]`. Un target ausente o sin `owner` aborta (exit 1) sin mandar requests; una clave desconocida (un typo como `alow_private`), un `expires_at` mal formado o una tabla raíz mal escrita también abortan al cargar.
 - Sin terminal interactiva y sin `--yes` aborta con exit 2. Salidas: 0 ok (incluso con triaje degradado), 1 config/autorización, 2 rechazo, 3 bug de IDs (sin reporte), 4 hallazgos sobre umbral (`--fail-on`), 5 scan incompleto (`--fail-on`), 130 Ctrl+C.
 - `--fail-on <severidad>`: compuerta para CI. Sale con exit 4 si existen vulnerabilidades con severidad $\ge$ umbral (por defecto en CI, `likely_fp` del LLM no anula el exit 4 para evitar bypass por prompt injection indirecto desde el target hostil; usar `--trust-llm-fp` para permitir que el LLM descarte hallazgos); sale con exit 5 si alguna prueba quedó incompleta (`Status::TimedOut` o `Status::Degraded` por 429).
 - `--format <md|json|sarif>` (por defecto `md`): `md` escribe `reporte.md` para humanos; `json` y `sarif` son para CI y escriben `reporte.json` / `reporte.sarif` (o la ruta de `--report`). Mismos invariantes que el Markdown: orden del catálogo, aserción de IDs antes de escribir, escritura atómica y saneo de texto externo. Ninguno incluye petición ni respuesta crudas.

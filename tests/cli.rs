@@ -1344,6 +1344,29 @@ fn malformed_expires_at_exits_1_at_load_without_requests() {
     assert_eq!(t.hits.load(Ordering::SeqCst), 0);
 }
 
+#[test]
+fn unknown_key_in_targets_exits_1_at_load_without_requests_or_leaking_it() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    std::fs::write(
+        env.dir.path().join("targets.toml"),
+        format!(
+            "[[target]]\nurl = \"{}\"\nowner = true\nallow_private = true\n\
+             [target.auth.identity_a]\ntype = \"bearer\"\nvalue = \"{SECRET_A}\"\nresource_id = \"r1\"\nvaleu = \"TOPSECRET\"\n\
+             [target.auth.identity_b]\ntype = \"bearer\"\nvalue = \"{SECRET_B}\"\nresource_id = \"r2\"\n",
+            env.url()
+        ),
+    )
+    .unwrap();
+    let o = env.scan(&env.url(), &["--yes"], &[]);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    for secret in ["TOPSECRET", SECRET_A, SECRET_B] {
+        assert!(!err(&o).contains(secret), "{}", err(&o));
+        assert!(!out(&o).contains(secret), "{}", out(&o));
+    }
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+}
+
 /// Huella que imprime el plan en `--dry-run` (sin mandar requests).
 fn plan_fingerprint(env: &Env) -> String {
     let o = env.scan(&env.url(), &["--dry-run"], &[]);

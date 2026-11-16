@@ -40,12 +40,14 @@ fn enabled_default() -> bool {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Targets {
     #[serde(rename = "target")]
     pub targets: Vec<Target>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Target {
     pub url: String,
     #[serde(default)]
@@ -61,6 +63,7 @@ pub struct Target {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Auth {
     pub identity_a: Identity,
     pub identity_b: Identity,
@@ -74,6 +77,7 @@ pub enum IdentityType {
 }
 
 #[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Identity {
     #[serde(rename = "type")]
     pub type_: IdentityType,
@@ -933,5 +937,46 @@ allowed_methods = [\"HEAD\", \"get\"]
             assert!(msg.contains(who), "{msg}");
             assert!(!msg.contains("SECRETO"), "{msg}");
         }
+    }
+
+    const AUTH_OK: &str = "[target.auth.identity_a]\ntype = \"bearer\"\nvalue = \"SECRETO-A\"\nresource_id = \"1\"\n\
+                           [target.auth.identity_b]\ntype = \"bearer\"\nvalue = \"SECRETO-B\"\nresource_id = \"2\"\n";
+
+    #[test]
+    fn config_clave_desconocida_en_target_falla_al_cargar() {
+        for typo in ["alow_private = false", "allowed_method = [\"GET\"]"] {
+            let src = format!("[[target]]\nurl = \"https://x.test\"\nowner = true\n{typo}\n");
+            let e = load_targets(&src).expect_err(typo);
+            assert!(matches!(e, ConfigError::Toml(_)), "{e}");
+        }
+    }
+
+    #[test]
+    fn config_clave_desconocida_en_auth_falla_al_cargar() {
+        let base = "[[target]]\nurl = \"https://x.test\"\nowner = true\n";
+        assert!(load_targets(&format!("{base}{AUTH_OK}")).is_ok());
+        let e = load_targets(&format!("{base}[target.auth]\nidentity_c = 1\n{AUTH_OK}"))
+            .expect_err("identity_c");
+        assert!(matches!(e, ConfigError::Toml(_)), "{e}");
+    }
+
+    #[test]
+    fn config_clave_desconocida_en_identidad_falla_sin_filtrar_el_valor() {
+        let src = "[[target]]\nurl = \"https://x.test\"\nowner = true\n\
+             [target.auth.identity_a]\ntype = \"bearer\"\nvalue = \"SECRETO-A\"\nresource_id = \"1\"\nvaleu = \"TOPSECRET\"\n\
+             [target.auth.identity_b]\ntype = \"bearer\"\nvalue = \"SECRETO-B\"\nresource_id = \"2\"\n";
+        let e = load_targets(src).expect_err("valeu");
+        assert!(matches!(e, ConfigError::Toml(_)), "{e}");
+        let msg = e.to_string();
+        assert!(
+            !msg.contains("TOPSECRET") && !msg.contains("SECRETO"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn config_tabla_raiz_desconocida_falla_al_cargar() {
+        let src = "[[target]]\nurl = \"https://x.test\"\nowner = true\n[[targets]]\nurl = \"https://y.test\"\n";
+        assert!(matches!(load_targets(src), Err(ConfigError::Toml(_))));
     }
 }
