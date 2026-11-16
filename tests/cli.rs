@@ -1144,3 +1144,181 @@ fn fail_on_incomplete_scan_exits_5() {
     let o_crit = env.scan(&env.url(), &["--yes", "--fail-on", "critical"], &[]);
     assert_eq!(code(&o_crit), 0, "{}{}", out(&o_crit), err(&o_crit));
 }
+
+// ---- #12: --format md|json|sarif ----
+
+fn read_json(path: &Path) -> serde_json::Value {
+    let raw = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    serde_json::from_str(&raw).unwrap_or_else(|e| panic!("JSON inválido ({e}): {raw}"))
+}
+
+const CATALOG_IDS: [&str; 9] = [
+    "headers-csp-script-unsafe",
+    "headers-csp-style-unsafe",
+    "cors-reflected-credentials",
+    "auth-bypass-admin",
+    "idor-second-identity",
+    "legacy-probe-disabled",
+    "cookies-flags",
+    "headers-security-basic",
+    "exposed-files",
+];
+
+#[test]
+fn format_json_writes_reporte_json_by_default_and_no_markdown() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let cmd = env.cmd_printing(GOOD_VERDICTS);
+    let o = env.scan(
+        &env.url(),
+        &["--yes", "--llm-cmd", &cmd, "--format", "json"],
+        &[],
+    );
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    assert!(!env.report().exists());
+    assert!(out(&o).contains("Reporte: reporte.json"), "{}", out(&o));
+    let v = read_json(&env.dir.path().join("reporte.json"));
+    assert_eq!(v["schema"], "centinela.report/1");
+    let findings = v["findings"].as_array().unwrap();
+    let ids: Vec<&str> = findings
+        .iter()
+        .map(|f| f["test_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, CATALOG_IDS);
+    assert_eq!(findings[0]["id"], "headers-csp-script-unsafe#1");
+    assert_eq!(findings[0]["label"], "confirmed");
+    assert_eq!(findings[0]["source"], "llm");
+    assert_eq!(findings[0]["status"], "ran");
+    assert_eq!(findings[0]["vulnerable"], false);
+    assert_eq!(findings[4]["status"], "not_run");
+    assert_eq!(findings[4]["source"], "llm_unavailable");
+    assert!(findings[0].get("request").is_none() && findings[0].get("response").is_none());
+}
+
+#[test]
+fn format_sarif_writes_reporte_sarif_with_only_vulnerable_results() {
+    let t = target_server_without_csp();
+    let env = Env::new(t.port, false);
+    let o = env.scan(&env.url(), &["--yes", "--format", "sarif"], &[]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    assert!(!env.report().exists());
+    let v = read_json(&env.dir.path().join("reporte.sarif"));
+    assert_eq!(v["version"], "2.1.0");
+    let run = &v["runs"][0];
+    assert_eq!(run["tool"]["driver"]["name"], "centinela");
+    let rules: Vec<&str> = run["tool"]["driver"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(rules, CATALOG_IDS);
+    let results = run["results"].as_array().unwrap();
+    assert!(!results.is_empty());
+    for r in results {
+        assert!(r["message"]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("VULNERABLE"));
+        assert_eq!(
+            r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+            env.url()
+        );
+    }
+    let notified: Vec<&str> = run["invocations"][0]["toolExecutionNotifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["descriptor"]["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(notified, ["idor-second-identity", "legacy-probe-disabled"]);
+}
+
+#[test]
+fn explicit_report_path_is_respected_with_format() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let o = env.scan(
+        &env.url(),
+        &["--yes", "--format", "json", "--report", "x.json"],
+        &[],
+    );
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    assert_eq!(
+        read_json(&env.dir.path().join("x.json"))["schema"],
+        "centinela.report/1"
+    );
+    assert!(!env.dir.path().join("reporte.json").exists());
+    assert!(!env.report().exists());
+}
+
+#[test]
+fn invalid_format_is_a_usage_error_without_requests() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let o = env.scan(&env.url(), &["--yes", "--format", "xml"], &[]);
+    assert_eq!(code(&o), 2, "{}", err(&o));
+    assert!(err(&o).contains("invalid value 'xml'"), "{}", err(&o));
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn forced_id_mismatch_with_json_writes_no_file() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let cmd = env.cmd_printing(GOOD_VERDICTS);
+    let o = env.scan(
+        &env.url(),
+        &["--yes", "--llm-cmd", &cmd, "--format", "json"],
+        &[("CENTINELA_TEST_FORCE_ID_MISMATCH", "1")],
+    );
+    assert_eq!(code(&o), 3, "{}{}", out(&o), err(&o));
+    assert!(!env.dir.path().join("reporte.json").exists());
+    assert!(!env.dir.path().join("reporte.json.tmp").exists());
+}
+
+#[test]
+fn explicit_format_md_equals_default() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let o = env.scan(&env.url(), &["--yes"], &[]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    // Las rutas canario (`/centinela-<16 alfanuméricos>`) son aleatorias por corrida.
+    let canon = |s: String| {
+        s.split("/centinela-")
+            .enumerate()
+            .map(|(i, p)| if i == 0 { p } else { &p[16..] })
+            .collect::<Vec<_>>()
+            .join("/centinela-X")
+    };
+    let default = canon(std::fs::read_to_string(env.report()).unwrap());
+    let o = env.scan(&env.url(), &["--yes", "--format", "md"], &[]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    assert_eq!(
+        canon(std::fs::read_to_string(env.report()).unwrap()),
+        default
+    );
+}
+
+#[test]
+fn structured_outputs_never_contain_target_credentials() {
+    let t = echo_target_server();
+    let env = Env::new(t.port, true);
+    let cmd = env.cmd_printing(GOOD_VERDICTS);
+    for (fmt, file) in [("json", "reporte.json"), ("sarif", "reporte.sarif")] {
+        let o = env.scan(
+            &env.url(),
+            &["--yes", "--llm-cmd", &cmd, "--format", fmt],
+            &[],
+        );
+        assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+        let raw = std::fs::read_to_string(env.dir.path().join(file)).unwrap();
+        assert!(raw.contains("headers-csp-script-unsafe"), "{fmt} vacío");
+        for secret in [SECRET_A, SECRET_B] {
+            assert!(!raw.contains(secret), "{file} filtra {secret}");
+        }
+    }
+    // El eco devolvió la credencial B al scan: el test ejercita el riesgo real.
+    assert!(t.seen.lock().unwrap().iter().any(|r| r.contains(SECRET_B)));
+}

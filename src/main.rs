@@ -21,7 +21,7 @@ use time::OffsetDateTime;
 use crate::config::{Catalog, Target};
 use crate::llm::Backend;
 use crate::redact::strip_ansi;
-use crate::report::{render_report, severity_text, AtomicFileWriter};
+use crate::report::{render_json, render_report, render_sarif, severity_text, AtomicFileWriter};
 use crate::triage::LlmFailure;
 use crate::types::{Finding, Label, Severity, Source, Status, Verdict};
 
@@ -94,6 +94,23 @@ impl From<FailOnSeverity> for Severity {
     }
 }
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum Format {
+    Md,
+    Json,
+    Sarif,
+}
+
+impl Format {
+    fn default_report(self) -> &'static str {
+        match self {
+            Format::Md => "reporte.md",
+            Format::Json => "reporte.json",
+            Format::Sarif => "reporte.sarif",
+        }
+    }
+}
+
 #[derive(Args)]
 struct ScanArgs {
     /// URL del target (debe estar en targets.toml con owner = true)
@@ -111,9 +128,12 @@ struct ScanArgs {
     /// Por defecto `catalog.toml` (o env CENTINELA_CATALOG, o [paths])
     #[arg(long)]
     catalog: Option<PathBuf>,
-    /// Por defecto `reporte.md` (o env CENTINELA_REPORT, o [paths])
+    /// Por defecto `reporte.md`, `reporte.json` o `reporte.sarif` según --format (o env CENTINELA_REPORT, o [paths])
     #[arg(long)]
     report: Option<PathBuf>,
+    /// Formato del reporte: md (humanos), json o sarif 2.1.0 (CI)
+    #[arg(long, value_enum, default_value = "md")]
+    format: Format,
     #[command(flatten)]
     llm: LlmArgs,
     /// Código de salida 4 si hay hallazgos (o 5 si hay pruebas incompletas) con severidad >= umbral
@@ -237,7 +257,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         &args.report,
         "CENTINELA_REPORT",
         from_file.and_then(|p| p.report.as_ref()),
-        "reporte.md",
+        args.format.default_report(),
     );
     let targets_src = std::fs::read_to_string(&targets_path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -317,7 +337,11 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     triage::publish(
         &findings,
         &outcome.verdicts,
-        || render_report(&findings, &outcome.verdicts),
+        || match args.format {
+            Format::Md => render_report(&findings, &outcome.verdicts),
+            Format::Json => render_json(&findings, &outcome.verdicts),
+            Format::Sarif => render_sarif(&findings, &outcome.verdicts, &target.url),
+        },
         &|content| writer.write_report(content),
     )
     .map_err(|e| CliError::new(e.exit_code() as u8, e))?;

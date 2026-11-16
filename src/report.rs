@@ -127,6 +127,172 @@ pub fn render_report(findings: &[Finding], verdicts: &[Verdict]) -> String {
     out
 }
 
+/// Estado y motivo en texto de máquina (snake_case); el Markdown conserva `status_text`.
+fn status_code(s: &Status) -> (&'static str, Option<&str>) {
+    match s {
+        Status::Ran => ("ran", None),
+        Status::NotRun(r) => ("not_run", Some(r)),
+        Status::TimedOut(r) => ("timed_out", Some(r)),
+        Status::Degraded(r) => ("degraded", Some(r)),
+    }
+}
+
+fn source_code(s: &Source) -> &'static str {
+    match s {
+        Source::Llm => "llm",
+        Source::Degraded(DegradedReason::Missing) => "degraded_missing",
+        Source::Degraded(DegradedReason::Invalid) => "degraded_invalid",
+        Source::LlmUnavailable => "llm_unavailable",
+    }
+}
+
+fn ordered(findings: &[Finding]) -> Vec<&Finding> {
+    let mut v: Vec<&Finding> = findings.iter().collect();
+    v.sort_by_key(|f| f.order);
+    v
+}
+
+/// Vulnerable = la prueba corrió y su veredicto de runner empieza por VULNERABLE.
+fn is_vulnerable_ran(f: &Finding) -> bool {
+    f.status == Status::Ran && crate::runner::is_vulnerable(&f.evidence)
+}
+
+fn opt_clean(s: &Option<String>) -> Option<String> {
+    s.as_deref().map(strip_ansi)
+}
+
+/// JSON para CI (`--format json`). Sin petición ni respuesta crudas; el escapado lo hace serde_json.
+pub fn render_json(findings: &[Finding], verdicts: &[Verdict]) -> String {
+    let items: Vec<serde_json::Value> = ordered(findings)
+        .into_iter()
+        .map(|f| {
+            let (status, reason) = status_code(&f.status);
+            let v = verdicts.iter().find(|v| v.finding_id == f.id);
+            serde_json::json!({
+                "id": strip_ansi(&f.id),
+                "test_id": strip_ansi(&f.test_id),
+                "category": strip_ansi(&f.category),
+                "severity": severity_text(f.severity),
+                "status": status,
+                "status_reason": reason.map(strip_ansi),
+                "vulnerable": is_vulnerable_ran(f),
+                "verdict": strip_ansi(&f.evidence),
+                "label": v.map(|v| label_text(v.label)),
+                "source": v.map(|v| source_code(&v.source)),
+                "rationale": v.map(|v| strip_ansi(&v.rationale)),
+                "fix": opt_clean(&f.fix),
+                "reference": opt_clean(&f.reference),
+            })
+        })
+        .collect();
+    to_pretty(&serde_json::json!({"schema": "centinela.report/1", "findings": items}))
+}
+
+fn to_pretty(v: &serde_json::Value) -> String {
+    // serde_json::Value siempre serializa (claves String); un fallo sería un bug de la librería.
+    let mut s = serde_json::to_string_pretty(v).expect("Value serializable");
+    s.push('\n');
+    s
+}
+
+fn sarif_level(s: Severity) -> &'static str {
+    match s {
+        Severity::Critical | Severity::High => "error",
+        Severity::Medium => "warning",
+        Severity::Low => "note",
+    }
+}
+
+/// SARIF 2.1.0 mínimo (`--format sarif`): solo los vulnerables van a `results`; el resto de
+/// pruebas no ejecutadas se declara en `invocations`. La ubicación es la URL del target (sin
+/// credenciales ni query secretos): un escáner de URLs no tiene archivo fuente.
+pub fn render_sarif(findings: &[Finding], verdicts: &[Verdict], target_url: &str) -> String {
+    let uri = strip_ansi(&crate::redact::redact_urls(target_url));
+    let sorted = ordered(findings);
+
+    let mut rules: Vec<serde_json::Value> = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
+    for f in &sorted {
+        if seen.contains(&f.test_id.as_str()) {
+            continue;
+        }
+        seen.push(&f.test_id);
+        let name = format!("{} ({})", strip_ansi(&f.test_id), strip_ansi(&f.category));
+        let mut help: Vec<String> = Vec::new();
+        if let Some(fix) = opt_clean(&f.fix) {
+            help.push(format!("Remediación: {fix}"));
+        }
+        let reference = opt_clean(&f.reference);
+        if let Some(r) = &reference {
+            help.push(format!("Referencia: {r}"));
+        }
+        let mut rule = serde_json::json!({
+            "id": strip_ansi(&f.test_id),
+            "shortDescription": {"text": name},
+            "fullDescription": {"text": name},
+            "help": {"text": if help.is_empty() { name.clone() } else { help.join("\n") }},
+        });
+        if let Some(r) = reference.filter(|r| r.starts_with("http://") || r.starts_with("https://"))
+        {
+            rule["helpUri"] = serde_json::Value::String(r);
+        }
+        rules.push(rule);
+    }
+
+    let results: Vec<serde_json::Value> = sorted
+        .iter()
+        .filter(|f| is_vulnerable_ran(f))
+        .map(|f| {
+            let v = verdicts.iter().find(|v| v.finding_id == f.id);
+            serde_json::json!({
+                "ruleId": strip_ansi(&f.test_id),
+                "level": sarif_level(f.severity),
+                "message": {"text": strip_ansi(&f.evidence)},
+                "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}],
+                "partialFingerprints": {"centinela/findingId": strip_ansi(&f.id)},
+                "properties": {
+                    "severity": severity_text(f.severity),
+                    "label": v.map(|v| label_text(v.label)),
+                    "source": v.map(|v| source_code(&v.source)),
+                    "rationale": v.map(|v| strip_ansi(&v.rationale)),
+                    "id": strip_ansi(&f.id),
+                },
+            })
+        })
+        .collect();
+
+    let notifications: Vec<serde_json::Value> = sorted
+        .iter()
+        .filter_map(|f| {
+            let (status, reason) = status_code(&f.status);
+            let reason = strip_ansi(reason?);
+            let id = strip_ansi(&f.test_id);
+            Some(serde_json::json!({
+                "level": "warning",
+                "descriptor": {"id": id},
+                "message": {"text": format!("{id}: {status}: {reason}")},
+            }))
+        })
+        .collect();
+
+    to_pretty(&serde_json::json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {"driver": {
+                "name": "centinela",
+                "version": env!("CARGO_PKG_VERSION"),
+                "rules": rules,
+            }},
+            "invocations": [{
+                "executionSuccessful": true,
+                "toolExecutionNotifications": notifications,
+            }],
+            "results": results,
+        }],
+    }))
+}
+
 pub struct AtomicFileWriter {
     pub path: PathBuf,
 }
@@ -350,5 +516,246 @@ mod tests {
         assert!(!out.contains("[click]"));
         assert!(out.contains("!\\[leak\\]"));
         assert!(out.contains("\\[click\\]"));
+    }
+
+    // ---- salida estructurada (#12) ----
+
+    fn json_of(findings: &[Finding], verdicts: &[Verdict]) -> serde_json::Value {
+        let raw = render_json(findings, verdicts);
+        assert!(raw.ends_with('\n'), "falta salto final");
+        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("JSON inválido ({e}):\n{raw}"))
+    }
+
+    fn sarif_of(findings: &[Finding], verdicts: &[Verdict], url: &str) -> serde_json::Value {
+        let raw = render_sarif(findings, verdicts, url);
+        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("SARIF inválido ({e}):\n{raw}"))
+    }
+
+    fn mixed() -> (Vec<Finding>, Vec<Verdict>) {
+        let mut vuln = finding(2, "T2#0", Status::Ran);
+        vuln.severity = Severity::Critical;
+        vuln.evidence = "VULNERABLE: falta cabecera".into();
+        vuln.fix = Some("Configurar X".into());
+        vuln.reference = Some("https://developer.mozilla.org/ref".into());
+        let mut ok = finding(0, "T0#0", Status::Ran);
+        ok.severity = Severity::Low;
+        ok.evidence = "OK: presente".into();
+        ok.fix = Some("no aplica".into());
+        let mut nr = finding(1, "T1#0", Status::NotRun("sin identidad".into()));
+        nr.severity = Severity::Medium;
+        let to = finding(3, "T3#0", Status::TimedOut("lento".into()));
+        let dg = finding(4, "T4#0", Status::Degraded("429".into()));
+        let verdicts = vec![
+            verdict("T0#0", Label::LikelyFp, "ruido", Source::Llm),
+            verdict("T1#0", Label::NeedsReview, "", Source::LlmUnavailable),
+            verdict("T2#0", Label::Confirmed, "real", Source::Llm),
+            verdict(
+                "T3#0",
+                Label::NeedsReview,
+                "x",
+                Source::Degraded(DegradedReason::Missing),
+            ),
+            verdict(
+                "T4#0",
+                Label::NeedsReview,
+                "y",
+                Source::Degraded(DegradedReason::Invalid),
+            ),
+        ];
+        (vec![vuln, dg, ok, to, nr], verdicts)
+    }
+
+    #[test]
+    fn render_json_emits_exact_fields_in_catalog_order() {
+        let (findings, verdicts) = mixed();
+        let v = json_of(&findings, &verdicts);
+        assert_eq!(v["schema"], "centinela.report/1");
+        let arr = v["findings"].as_array().unwrap();
+        assert_eq!(arr.len(), 5);
+        let ids: Vec<&str> = arr.iter().map(|f| f["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["T0#0", "T1#0", "T2#0", "T3#0", "T4#0"]);
+        let expected = serde_json::json!([
+            {"id":"T0#0","test_id":"T0","category":"cat","severity":"low","status":"ran",
+             "status_reason":null,"vulnerable":false,"verdict":"OK: presente",
+             "label":"likely_fp","source":"llm","rationale":"ruido","fix":"no aplica","reference":null},
+            {"id":"T1#0","test_id":"T1","category":"cat","severity":"medium","status":"not_run",
+             "status_reason":"sin identidad","vulnerable":false,"verdict":"evidencia",
+             "label":"needs_review","source":"llm_unavailable","rationale":"","fix":null,"reference":null},
+            {"id":"T2#0","test_id":"T2","category":"cat","severity":"critical","status":"ran",
+             "status_reason":null,"vulnerable":true,"verdict":"VULNERABLE: falta cabecera",
+             "label":"confirmed","source":"llm","rationale":"real","fix":"Configurar X",
+             "reference":"https://developer.mozilla.org/ref"},
+            {"id":"T3#0","test_id":"T3","category":"cat","severity":"high","status":"timed_out",
+             "status_reason":"lento","vulnerable":false,"verdict":"evidencia",
+             "label":"needs_review","source":"degraded_missing","rationale":"x","fix":null,"reference":null},
+            {"id":"T4#0","test_id":"T4","category":"cat","severity":"high","status":"degraded",
+             "status_reason":"429","vulnerable":false,"verdict":"evidencia",
+             "label":"needs_review","source":"degraded_invalid","rationale":"y","fix":null,"reference":null}
+        ]);
+        assert_eq!(v["findings"], expected);
+    }
+
+    #[test]
+    fn render_json_omits_raw_request_and_response() {
+        let (findings, verdicts) = mixed();
+        let raw = render_json(&findings, &verdicts);
+        assert!(!raw.contains("GET /x") && !raw.contains("200 OK"));
+    }
+
+    #[test]
+    fn render_json_vulnerable_requires_status_ran() {
+        let mut f = finding(0, "T0#0", Status::TimedOut("t".into()));
+        f.evidence = "VULNERABLE: x".into();
+        let v = json_of(&[f], &[]);
+        assert_eq!(v["findings"][0]["vulnerable"], false);
+        assert_eq!(v["findings"][0]["label"], serde_json::Value::Null);
+        assert_eq!(v["findings"][0]["source"], serde_json::Value::Null);
+        assert_eq!(v["findings"][0]["rationale"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn render_json_strips_ansi_from_rationale_and_status_reason() {
+        let f = finding(
+            0,
+            "T0#0",
+            Status::NotRun("\u{1b}[31mmotivo\u{1b}[0m\u{7}".into()),
+        );
+        let vd = verdict(
+            "T0#0",
+            Label::Confirmed,
+            "\u{1b}[2J\u{1b}[31mfalso\u{1b}[0m\u{0}",
+            Source::Llm,
+        );
+        let v = json_of(&[f], &[vd]);
+        assert_eq!(v["findings"][0]["rationale"], "falso");
+        assert_eq!(v["findings"][0]["status_reason"], "motivo");
+    }
+
+    #[test]
+    fn render_json_roundtrips_quotes_newlines_and_script_tags() {
+        let text = "dijo \"hola\"\nlinea2 </script><b>x</b> \\ | ```";
+        let f = finding(0, "T0#0", Status::Ran);
+        let vd = verdict("T0#0", Label::NeedsReview, text, Source::Llm);
+        let v = json_of(&[f], &[vd]);
+        assert_eq!(v["findings"][0]["rationale"], strip_ansi(text));
+    }
+
+    #[test]
+    fn render_sarif_has_version_driver_and_one_rule_per_test() {
+        let (findings, verdicts) = mixed();
+        let v = sarif_of(&findings, &verdicts, "https://t.test");
+        assert_eq!(v["version"], "2.1.0");
+        assert_eq!(
+            v["$schema"],
+            "https://json.schemastore.org/sarif-2.1.0.json"
+        );
+        let driver = &v["runs"][0]["tool"]["driver"];
+        assert_eq!(driver["name"], "centinela");
+        assert_eq!(driver["version"], env!("CARGO_PKG_VERSION"));
+        let rules = driver["rules"].as_array().unwrap();
+        let ids: Vec<&str> = rules.iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["T0", "T1", "T2", "T3", "T4"]);
+        let r2 = &rules[2];
+        assert_eq!(r2["shortDescription"]["text"], "T2 (cat)");
+        assert_eq!(r2["fullDescription"]["text"], "T2 (cat)");
+        assert_eq!(
+            r2["help"]["text"],
+            "Remediación: Configurar X\nReferencia: https://developer.mozilla.org/ref"
+        );
+        assert_eq!(r2["helpUri"], "https://developer.mozilla.org/ref");
+        assert_eq!(rules[0]["help"]["text"], "Remediación: no aplica");
+        assert!(rules[0].get("helpUri").is_none());
+        assert_eq!(rules[1]["help"]["text"], "T1 (cat)");
+    }
+
+    #[test]
+    fn render_sarif_results_only_vulnerable_with_exact_shape() {
+        let (findings, verdicts) = mixed();
+        let v = sarif_of(&findings, &verdicts, "https://t.test/app");
+        let results = v["runs"][0]["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1);
+        let expected = serde_json::json!({
+            "ruleId": "T2",
+            "level": "error",
+            "message": {"text": "VULNERABLE: falta cabecera"},
+            "locations": [{"physicalLocation": {"artifactLocation": {"uri": "https://t.test/app"}}}],
+            "partialFingerprints": {"centinela/findingId": "T2#0"},
+            "properties": {"severity":"critical","label":"confirmed","source":"llm","rationale":"real","id":"T2#0"}
+        });
+        assert_eq!(results[0], expected);
+    }
+
+    #[test]
+    fn render_sarif_level_maps_each_severity() {
+        for (sev, level) in [
+            (Severity::Critical, "error"),
+            (Severity::High, "error"),
+            (Severity::Medium, "warning"),
+            (Severity::Low, "note"),
+        ] {
+            let mut f = finding(0, "T0#0", Status::Ran);
+            f.severity = sev;
+            f.evidence = "VULNERABLE: x".into();
+            let v = sarif_of(&[f], &[], "https://t.test");
+            assert_eq!(v["runs"][0]["results"][0]["level"], level, "{sev:?}");
+        }
+    }
+
+    #[test]
+    fn render_sarif_reports_not_executed_tests_as_notifications() {
+        let (findings, verdicts) = mixed();
+        let v = sarif_of(&findings, &verdicts, "https://t.test");
+        let inv = &v["runs"][0]["invocations"][0];
+        assert_eq!(inv["executionSuccessful"], true);
+        let notes: Vec<(String, String)> = inv["toolExecutionNotifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| {
+                assert_eq!(n["level"], "warning");
+                (
+                    n["descriptor"]["id"].as_str().unwrap().to_string(),
+                    n["message"]["text"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                ("T1".to_string(), "T1: not_run: sin identidad".to_string()),
+                ("T3".to_string(), "T3: timed_out: lento".to_string()),
+                ("T4".to_string(), "T4: degraded: 429".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn render_sarif_uri_never_leaks_query_secrets() {
+        let mut f = finding(0, "T0#0", Status::Ran);
+        f.evidence = "VULNERABLE: x".into();
+        let raw = render_sarif(&[f], &[], "https://t.test/app?token=SSECRET&x=1");
+        assert!(!raw.contains("SSECRET"), "{raw}");
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let uri = v["runs"][0]["results"][0]["locations"][0]["physicalLocation"]
+            ["artifactLocation"]["uri"]
+            .as_str()
+            .unwrap();
+        assert!(uri.starts_with("https://t.test/app?token="), "{uri}");
+    }
+
+    #[test]
+    fn render_sarif_strips_ansi_in_message_and_rationale() {
+        let mut f = finding(0, "T0#0", Status::Ran);
+        f.evidence = "VULNERABLE: \u{1b}[31mx\u{1b}[0m".into();
+        let vd = verdict(
+            "T0#0",
+            Label::Confirmed,
+            "\u{1b}[31my\u{1b}[0m",
+            Source::Llm,
+        );
+        let v = sarif_of(&[f], &[vd], "https://t.test");
+        let r = &v["runs"][0]["results"][0];
+        assert_eq!(r["message"]["text"], "VULNERABLE: x");
+        assert_eq!(r["properties"]["rationale"], "y");
     }
 }
