@@ -1,9 +1,10 @@
 //! Carga y validación de `catalog.toml` y `targets.toml` (specs/05_BACKEND_SCHEMA.md §1-§2; GATES G1.1 y G1.2).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 
+use reqwest::Url;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use time::format_description::well_known::Rfc3339;
@@ -60,6 +61,9 @@ pub struct Target {
     #[serde(default)]
     pub allow_private: bool,
     pub auth: Option<Auth>,
+    /// Rutas por `test_id` que sustituyen a las del catálogo en este target (#20). Ordenado: el plan y la huella son deterministas.
+    #[serde(default)]
+    pub paths: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -135,6 +139,23 @@ pub enum ConfigError {
         identity: &'static str,
         detail: String,
     },
+    /// `[target.paths]` nombra un `test_id` que el catálogo no tiene.
+    UnknownPathOverrideTest {
+        url: String,
+        test_id: String,
+    },
+    /// `[target.paths]` para una prueba cuyo check no toma su ruta de `path`/`path_template`.
+    PathOverrideUnsupported {
+        url: String,
+        test_id: String,
+        check: String,
+    },
+    InvalidPathOverride {
+        url: String,
+        test_id: String,
+        path: String,
+        detail: String,
+    },
 }
 
 impl fmt::Display for ConfigError {
@@ -181,6 +202,18 @@ impl fmt::Display for ConfigError {
             } => write!(
                 f,
                 "target {url}: {identity}.expires_at no es una fecha RFC 3339 válida: {detail}"
+            ),
+            Self::UnknownPathOverrideTest { url, test_id } => write!(
+                f,
+                "target {url}: [target.paths] nombra la prueba '{test_id}', que no existe en el catálogo"
+            ),
+            Self::PathOverrideUnsupported { url, test_id, check } => write!(
+                f,
+                "target {url}: la prueba '{test_id}' (check '{check}') no admite override de ruta: sondea varias rutas a partir de la base"
+            ),
+            Self::InvalidPathOverride { url, test_id, path, detail } => write!(
+                f,
+                "target {url}: override de '{test_id}' con ruta '{path}' inválido: {detail}"
             ),
         }
     }
@@ -274,6 +307,69 @@ pub fn load_targets(src: &str) -> Result<Targets, ConfigError> {
     Ok(targets)
 }
 
+/// Mensaje de error si `origin + path` no es una URL válida o cambia el origen del target; `None` si la
+/// ruta es del mismo origen. Es la comprobación del runner (`exec_with`) y la de `[target.paths]`.
+pub(crate) fn path_origin_error(origin: &str, path: &str) -> Option<String> {
+    let parsed = match Url::parse(&format!("{origin}{path}")) {
+        Ok(u) => u,
+        Err(e) => return Some(format!("ruta inválida '{path}': {e}")),
+    };
+    (parsed.origin().ascii_serialization() != origin)
+        .then(|| format!("la ruta '{path}' cambia el origen del target"))
+}
+
+/// Valida `[target.paths]` contra el catálogo ya cargado (#20), antes de resolver DNS o mandar nada.
+/// Cada override: el `test_id` existe; su check admite override (`runner::NO_PATH_OVERRIDE` no); la ruta
+/// empieza con `/`, no contiene `//` y es del mismo origen (`path_origin_error`); y cumple las reglas del
+/// catálogo para esa prueba: con `path_template`, `check_template` (`{id}` presente y llaves cerradas);
+/// con `path` fijo, sin placeholders. Las pruebas deshabilitadas también se validan, aunque el override no
+/// tenga efecto.
+pub fn validate_path_overrides(target: &Target, catalog: &Catalog) -> Result<(), ConfigError> {
+    let url = &target.url;
+    for (test_id, path) in &target.paths {
+        let Some(t) = catalog.tests.iter().find(|t| &t.id == test_id) else {
+            return Err(ConfigError::UnknownPathOverrideTest {
+                url: url.clone(),
+                test_id: test_id.clone(),
+            });
+        };
+        if crate::runner::NO_PATH_OVERRIDE.contains(&t.check.as_str()) {
+            return Err(ConfigError::PathOverrideUnsupported {
+                url: url.clone(),
+                test_id: test_id.clone(),
+                check: t.check.clone(),
+            });
+        }
+        let invalid = |detail: String| ConfigError::InvalidPathOverride {
+            url: url.clone(),
+            test_id: test_id.clone(),
+            path: path.clone(),
+            detail,
+        };
+        if !path.starts_with('/') {
+            return Err(invalid("debe empezar con '/'".into()));
+        }
+        if path.contains("//") {
+            return Err(invalid("no puede contener '//'".into()));
+        }
+        let origin = Url::parse(url)
+            .map_err(|e| invalid(format!("URL de target inválida: {e}")))?
+            .origin()
+            .ascii_serialization();
+        if let Some(msg) = path_origin_error(&origin, path) {
+            return Err(invalid(msg));
+        }
+        if t.path_template.is_some() {
+            check_template(test_id, path)?;
+        } else if path.contains('{') || path.contains('}') {
+            return Err(invalid(
+                "la prueba usa una ruta fija: no admite placeholders".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Chequeo puro de la IP ya resuelta. La resolución DNS la hace el runner.
 pub fn check_target_ip(ip: IpAddr, allow_private: bool) -> Result<(), ConfigError> {
     if allow_private || !is_restricted(ip) {
@@ -350,7 +446,10 @@ pub fn identity_expired(id: &Identity, now_rfc3339: &str) -> Result<bool, Config
 /// Serialización: arreglo JSON `["centinela.target/1", url, owner, allowed_methods, follow_redirects,
 /// allow_private]`, con `url` sin `/` final y `allowed_methods` en mayúsculas, ordenado y sin repetidos
 /// (`method_allowed` ya los trata como conjunto sin distinguir mayúsculas). `[target.auth]` no entra:
-/// ni tokens, ni identidades, ni `expires_at`.
+/// ni tokens, ni identidades, ni `expires_at`. Las rutas de `[target.paths]` sí son parte de lo autorizado:
+/// si el mapa no está vacío se agrega al final del arreglo como pares `[test_id, ruta]` ordenados por
+/// `test_id`; con el mapa vacío la serialización es byte a byte la de antes de #20, así que los targets
+/// sin overrides conservan su huella (hay reportes baseline ya emitidos).
 pub fn target_fingerprint(target: &Target) -> String {
     let mut methods: Vec<String> = target
         .allowed_methods
@@ -359,7 +458,7 @@ pub fn target_fingerprint(target: &Target) -> String {
         .collect();
     methods.sort();
     methods.dedup();
-    let canonical = serde_json::json!([
+    let mut canonical = serde_json::json!([
         "centinela.target/1",
         target.url.trim_end_matches('/'),
         target.owner,
@@ -367,6 +466,12 @@ pub fn target_fingerprint(target: &Target) -> String {
         target.follow_redirects,
         target.allow_private
     ]);
+    if !target.paths.is_empty() {
+        let paths: Vec<_> = target.paths.iter().collect(); // BTreeMap: ya ordenado por test_id
+        if let Some(a) = canonical.as_array_mut() {
+            a.push(serde_json::json!(paths));
+        }
+    }
     let digest = Sha256::digest(canonical.to_string().as_bytes());
     digest.iter().take(6).map(|b| format!("{b:02x}")).collect()
 }
@@ -400,6 +505,7 @@ allowed_methods = ["GET", "HEAD", "OPTIONS"]
             follow_redirects: false,
             allow_private: false,
             auth: None,
+            paths: Default::default(),
         }
     }
 
@@ -831,6 +937,166 @@ allowed_methods = ["GET", "HEAD"]
 allow_private = false
 follow_redirects = false
 "#;
+
+    /// Valor calculado con la `target_fingerprint` de `develop` (ee48276), antes de #20: un target
+    /// sin `[target.paths]` no puede cambiar de huella (hay reportes baseline ya emitidos).
+    #[test]
+    fn config_huella_sin_paths_es_la_de_develop() {
+        assert_eq!(fp_of(FP_BASE), "8059b0b7541d");
+    }
+
+    fn paths_target(extra: &str) -> Target {
+        load_targets(&format!("{TARGETS_OK}[target.paths]
+{extra}
+"))
+            .unwrap()
+            .targets
+            .remove(0)
+    }
+
+    fn overrides(extra: &str) -> Result<(), ConfigError> {
+        let cat = load_catalog(CATALOG).unwrap();
+        validate_path_overrides(&paths_target(extra), &cat)
+    }
+
+    #[test]
+    fn config_paths_ruta_fija_y_plantilla_validas() {
+        let t = paths_target("auth-bypass-admin = \"/panel\"
+idor-second-identity = \"/v1/orders/{id}\"");
+        assert_eq!(t.paths.len(), 2);
+        assert_eq!(t.paths["auth-bypass-admin"], "/panel");
+        assert_eq!(overrides("auth-bypass-admin = \"/panel\"
+idor-second-identity = \"/v1/orders/{id}\""), Ok(()));
+    }
+
+    #[test]
+    fn config_sin_paths_no_hay_overrides_y_valida() {
+        let t = load_targets(TARGETS_OK).unwrap().targets.remove(0);
+        assert!(t.paths.is_empty());
+        let cat = load_catalog(CATALOG).unwrap();
+        assert_eq!(validate_path_overrides(&t, &cat), Ok(()));
+    }
+
+    #[test]
+    fn config_paths_rechaza_rutas_que_no_son_del_mismo_origen() {
+        for bad in [
+            "panel",
+            "@evil.example/x",
+            "//evil.example/x",
+            "https://evil.example/x",
+            "/a//b",
+            "",
+        ] {
+            let r = overrides(&format!("auth-bypass-admin = \"{bad}\""));
+            assert!(
+                matches!(r, Err(ConfigError::InvalidPathOverride { .. })),
+                "{bad:?}: {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_paths_plantilla_exige_id_y_cierre() {
+        assert!(matches!(
+            overrides("idor-second-identity = \"/v1/orders\""),
+            Err(ConfigError::MissingIdPlaceholder { .. })
+        ));
+        assert!(matches!(
+            overrides("idor-second-identity = \"/v1/orders/{id\""),
+            Err(ConfigError::PlaceholderUnclosed { .. })
+        ));
+    }
+
+    #[test]
+    fn config_paths_ruta_fija_no_admite_placeholders() {
+        let r = overrides("auth-bypass-admin = \"/panel/{id}\"");
+        assert!(matches!(r, Err(ConfigError::InvalidPathOverride { .. })), "{r:?}");
+    }
+
+    #[test]
+    fn config_paths_id_inexistente_nombra_id_y_target() {
+        let e = overrides("auth-bypass-admn = \"/panel\"").unwrap_err();
+        assert!(matches!(e, ConfigError::UnknownPathOverrideTest { .. }), "{e:?}");
+        let msg = e.to_string();
+        assert!(msg.contains("auth-bypass-admn"), "{msg}");
+        assert!(msg.contains("https://staging.example.test"), "{msg}");
+    }
+
+    #[test]
+    fn config_paths_prueba_que_no_admite_override_se_rechaza() {
+        let e = overrides("exposed-files = \"/app\"").unwrap_err();
+        assert!(matches!(e, ConfigError::PathOverrideUnsupported { .. }), "{e:?}");
+        assert!(e.to_string().contains("no admite override"), "{e}");
+    }
+
+    #[test]
+    fn config_paths_override_de_prueba_deshabilitada_se_acepta() {
+        assert_eq!(overrides("legacy-probe-disabled = \"/otra\""), Ok(()));
+    }
+
+    #[test]
+    fn config_paths_clave_desconocida_y_valor_no_string_siguen_fallando() {
+        let typo = format!("{TARGETS_OK}alow_private = true
+");
+        assert!(matches!(load_targets(&typo), Err(ConfigError::Toml(_))));
+        let num = format!("{TARGETS_OK}[target.paths]
+auth-bypass-admin = 7
+");
+        assert!(matches!(load_targets(&num), Err(ConfigError::Toml(_))));
+    }
+
+    #[test]
+    fn config_paths_errores_no_citan_credenciales() {
+        let src = format!(
+            "{TARGETS_OK}[target.paths]
+auth-bypass-admin = \"panel\"
+             [target.auth.identity_a]
+type = \"bearer\"
+value = \"SECRETO-A-123\"
+resource_id = \"1\"
+             [target.auth.identity_b]
+type = \"bearer\"
+value = \"SECRETO-B-456\"
+resource_id = \"2\"
+"
+        );
+        let t = load_targets(&src).unwrap().targets.remove(0);
+        let e = validate_path_overrides(&t, &load_catalog(CATALOG).unwrap()).unwrap_err();
+        let msg = e.to_string();
+        assert!(!msg.contains("SECRETO"), "{msg}");
+        assert!(msg.contains("auth-bypass-admin"), "{msg}");
+    }
+
+    fn fp_paths(extra: &str) -> String {
+        target_fingerprint(&paths_target(extra))
+    }
+
+    #[test]
+    fn config_huella_cambia_al_agregar_cambiar_o_quitar_un_override() {
+        let base = fp_of(TARGETS_OK);
+        let uno = fp_paths("auth-bypass-admin = \"/panel\"");
+        assert_ne!(uno, base);
+        assert_ne!(fp_paths("auth-bypass-admin = \"/panel2\""), uno);
+        let dos = fp_paths("auth-bypass-admin = \"/panel\"
+cookies-flags = \"/c\"");
+        assert_ne!(dos, uno);
+        let mut t = paths_target("auth-bypass-admin = \"/panel\"
+cookies-flags = \"/c\"");
+        t.paths.remove("cookies-flags");
+        assert_eq!(target_fingerprint(&t), uno);
+        t.paths.clear();
+        assert_eq!(target_fingerprint(&t), base);
+    }
+
+    #[test]
+    fn config_huella_no_depende_del_orden_de_claves_de_paths() {
+        assert_eq!(
+            fp_paths("auth-bypass-admin = \"/panel\"
+cookies-flags = \"/c\""),
+            fp_paths("cookies-flags = \"/c\"
+auth-bypass-admin = \"/panel\"")
+        );
+    }
 
     #[test]
     fn config_huella_es_12_hex_y_estable() {

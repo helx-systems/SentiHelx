@@ -33,6 +33,10 @@ pub const CHECKS: [&str; 8] = [
     "exposed_files",
 ];
 
+/// Checks que no toman su ruta de un único `path`/`path_template` (`exposed_files` usa `path` como base de
+/// tres sondas más un baseline): `[target.paths]` no puede sustituirlos, sin inventar semántica de prefijo.
+pub const NO_PATH_OVERRIDE: [&str; 1] = ["exposed_files"];
+
 /// La evidencia de una prueba que corrió empieza por `VULNERABLE` o `OK`; este es el único criterio.
 pub fn is_vulnerable(evidence: &str) -> bool {
     evidence.starts_with("VULNERABLE")
@@ -379,12 +383,8 @@ impl<'a> Ctx<'a> {
         show_body: bool,
     ) -> Result<Resp, Stop> {
         let url = format!("{}{}", self.origin, path);
-        let parsed =
-            Url::parse(&url).map_err(|e| Stop::NotRun(format!("ruta inválida '{path}': {e}")))?;
-        if parsed.origin().ascii_serialization() != self.origin {
-            return Err(Stop::NotRun(format!(
-                "la ruta '{path}' cambia el origen del target"
-            )));
+        if let Some(msg) = config::path_origin_error(&self.origin, path) {
+            return Err(Stop::NotRun(msg));
         }
         log.request.push_str(&format!(
             "{} {}\n{}\n\n",
@@ -909,6 +909,7 @@ mod tests {
             follow_redirects: false,
             allow_private: true,
             auth,
+            paths: Default::default(),
         }
     }
 
