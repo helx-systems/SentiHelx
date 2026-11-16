@@ -21,6 +21,18 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BODY: u64 = 1024 * 1024;
 const SNIPPET_CHARS: usize = 2000;
 const EVIL_ORIGIN: &str = "https://evil.example";
+/// Checks que `dispatch` sabe correr; `config::load_catalog` rechaza cualquier otro en pruebas habilitadas.
+pub const CHECKS: [&str; 8] = [
+    "csp_script_unsafe_inline",
+    "csp_style_unsafe_inline",
+    "cors_matrix",
+    "auth_bypass_baseline",
+    "idor_cross_identity",
+    "cookie_flags",
+    "security_headers",
+    "exposed_files",
+];
+
 const MASK: &str = "[REDACTED]";
 
 #[derive(Debug)]
@@ -1973,9 +1985,15 @@ mod tests {
     }
 
     #[test]
-    fn runner_check_desconocido_es_not_run() {
+    fn runner_checks_y_dispatch_no_divergen() {
         let fx = spawn(|_| reply(200, &[], "x"));
-        let f = run_one("inventado", "GET", "path = \"/\"", &fx, None);
-        assert_eq!(f.status, Status::NotRun("check desconocido".into()));
+        for check in CHECKS {
+            let f = run_one(check, "GET", "path = \"/\"", &fx, None);
+            assert_ne!(
+                f.status,
+                Status::NotRun("check desconocido".into()),
+                "{check}"
+            );
+        }
     }
 }

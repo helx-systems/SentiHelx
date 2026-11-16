@@ -104,6 +104,10 @@ pub enum ConfigError {
     DisabledWithoutReason {
         test_id: String,
     },
+    UnknownCheck {
+        test_id: String,
+        check: String,
+    },
     MissingOwner {
         url: String,
     },
@@ -137,6 +141,11 @@ impl fmt::Display for ConfigError {
             Self::DisabledWithoutReason { test_id } => {
                 write!(f, "prueba '{test_id}' está deshabilitada (enabled = false) sin 'reason'")
             }
+            Self::UnknownCheck { test_id, check } => write!(
+                f,
+                "prueba '{test_id}': check '{check}' desconocido (válidos: {})",
+                crate::runner::CHECKS.join(", ")
+            ),
             Self::MissingOwner { url } => write!(
                 f,
                 "target '{url}' no tiene owner = true; se aborta antes de cualquier request"
@@ -178,6 +187,13 @@ pub fn load_catalog(src: &str) -> Result<Catalog, ConfigError> {
         }
         if let Some(tpl) = &t.path_template {
             check_template(&t.id, tpl)?;
+        }
+        // Las deshabilitadas pueden citar un check descartado (catalog.toml: csp_legacy_probe).
+        if t.enabled && !crate::runner::CHECKS.contains(&t.check.as_str()) {
+            return Err(ConfigError::UnknownCheck {
+                test_id: t.id.clone(),
+                check: t.check.clone(),
+            });
         }
         if !t.enabled && !matches!(t.reason.as_deref(), Some(r) if !r.trim().is_empty()) {
             return Err(ConfigError::DisabledWithoutReason {
@@ -408,7 +424,7 @@ category = "headers"
 severity = "low"
 method = "GET"
 path = "/"
-check = "a"
+check = "cookie_flags"
 
 [[test]]
 id = "same"
@@ -416,7 +432,7 @@ category = "headers"
 severity = "low"
 method = "GET"
 path = "/"
-check = "b"
+check = "security_headers"
 "#;
         assert!(matches!(
             load_catalog(dup),
@@ -437,6 +453,40 @@ allowed_methods = ["GET"]
             Err(ConfigError::MissingOwner { .. })
         ));
         assert!(load_targets(TARGETS_OK).is_ok());
+    }
+
+    #[test]
+    fn config_check_desconocido_falla_al_cargar() {
+        let src = "[[test]]
+id = \"t\"
+category = \"c\"
+severity = \"high\"
+method = \"GET\"
+path = \"/\"
+check = \"csp_scritp\"
+";
+        assert_eq!(
+            load_catalog(src).unwrap_err(),
+            ConfigError::UnknownCheck {
+                test_id: "t".into(),
+                check: "csp_scritp".into()
+            }
+        );
+    }
+
+    #[test]
+    fn config_check_desconocido_en_prueba_deshabilitada_se_tolera() {
+        let src = "[[test]]
+id = \"t\"
+category = \"c\"
+severity = \"high\"
+method = \"GET\"
+path = \"/\"
+check = \"csp_legacy_probe\"
+enabled = false
+reason = \"descartada\"
+";
+        assert_eq!(load_catalog(src).unwrap().tests.len(), 1);
     }
 
     #[test]

@@ -220,6 +220,32 @@ fn missing_targets_file_exits_1_with_hint() {
 }
 
 #[test]
+fn unknown_check_in_catalog_exits_1_without_requests() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    std::fs::write(
+        env.dir.path().join("catalog.toml"),
+        "[[test]]
+id = \"t\"
+category = \"c\"
+severity = \"high\"
+method = \"GET\"
+path = \"/\"
+check = \"csp_scritp\"
+",
+    )
+    .unwrap();
+    let o = env.scan(&env.url(), &["--yes"], &[]);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(
+        err(&o).contains("check 'csp_scritp' desconocido"),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn no_tty_and_no_yes_exits_2_without_requests() {
     let t = target_server();
     let env = Env::new(t.port, false);
