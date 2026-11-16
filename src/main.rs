@@ -380,6 +380,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
                 &outcome.verdicts,
                 &target.url,
                 &fingerprint,
+                &now,
                 comparison.as_ref(),
             ),
             Format::Sarif => render_sarif_with(

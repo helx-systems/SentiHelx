@@ -4,6 +4,7 @@
 //! `test_id`, `status` y `vulnerable`. Nada de texto libre del baseline (evidencia, etiquetas,
 //! justificaciones) llega al reporte nuevo. La comparación es por id de prueba.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
@@ -16,6 +17,9 @@ use time::OffsetDateTime;
 use crate::redact::{redact_body, redact_urls, strip_ansi};
 use crate::report::{is_vulnerable_ran, REPORT_SCHEMA};
 use crate::types::{Finding, Status};
+
+/// Más allá de esto un `test_id` no es un id de catálogo.
+const MAX_ID_BYTES: usize = 200;
 
 /// Un reporte real pesa unos KiB; este tope solo frena un archivo hostil o equivocado.
 pub const MAX_BASELINE_BYTES: u64 = 4 * 1024 * 1024;
@@ -71,7 +75,8 @@ impl fmt::Display for BaselineError {
             }
             Self::TooLarge { path } => write!(
                 f,
-                "el baseline {path} excede {MAX_BASELINE_BYTES} bytes: no es un reporte de centinela"
+                "el baseline {path} excede el tope de {} MiB",
+                MAX_BASELINE_BYTES / (1024 * 1024)
             ),
             Self::Json(e) => write!(f, "el baseline no es JSON válido: {e}"),
             Self::NotObject => write!(f, "el baseline debe ser un objeto JSON"),
@@ -170,6 +175,7 @@ pub fn parse(src: &str) -> Result<Baseline, BaselineError> {
         .and_then(Value::as_array)
         .ok_or_else(|| field("findings falta o no es una lista"))?;
     let mut tests: Vec<(String, Outcome)> = Vec::with_capacity(items.len());
+    let mut seen: HashSet<String> = HashSet::with_capacity(items.len());
     for (i, item) in items.iter().enumerate() {
         let get = |k: &str| item.get(k);
         let (Some(id), Some(status), Some(vulnerable)) = (
@@ -181,8 +187,15 @@ pub fn parse(src: &str) -> Result<Baseline, BaselineError> {
                 "findings[{i}] sin test_id, status o vulnerable válidos"
             )));
         };
+        // Un id con saltos de línea o controles podría fabricar estructura en el reporte; el
+        // mensaje no lo repite.
+        if id.len() > MAX_ID_BYTES || id.chars().any(char::is_control) {
+            return Err(field(format!(
+                "findings[{i}]: test_id con más de {MAX_ID_BYTES} bytes o con caracteres de control"
+            )));
+        }
         let id = redact_body(&strip_ansi(id));
-        if tests.iter().any(|(t, _)| *t == id) {
+        if !seen.insert(id.clone()) {
             return Err(BaselineError::DuplicateId(id));
         }
         let outcome = match (status, vulnerable) {
@@ -211,6 +224,8 @@ pub struct Comparison {
     pub entries: Vec<(String, Class)>,
     /// Pruebas que corrieron limpias y que no se listan.
     pub clean: usize,
+    /// Pruebas sin veredicto hoy y que tampoco lo tenían en el baseline (no se listan).
+    pub no_verdict: usize,
 }
 
 impl Comparison {
@@ -221,12 +236,13 @@ impl Comparison {
     /// Línea de consola: solo conteos.
     pub fn summary(&self) -> String {
         format!(
-            "Comparación con el baseline: {} arreglado(s), {} nuevo(s), {} sigue(n), {} sin comparar, {} sin hallazgo",
+            "Comparación con el baseline: {} arreglado(s), {} nuevo(s), {} sigue(n), {} sin comparar, {} sin hallazgo, {} sin veredicto en ambas corridas",
             self.count(Class::Fixed),
             self.count(Class::New),
             self.count(Class::Persisting),
             self.count(Class::NotComparable),
-            self.clean
+            self.clean,
+            self.no_verdict
         )
     }
 
@@ -259,7 +275,11 @@ impl Baseline {
             .into_iter()
             .map(|f| (f.test_id.clone(), outcome_of(f)))
             .collect();
-        let Classification { entries, clean } = classify(&self.tests, &now);
+        let Classification {
+            entries,
+            clean,
+            no_verdict,
+        } = classify(&self.tests, &now);
         Comparison {
             generated_at: self.generated_at.clone(),
             baseline_fingerprint: self.fingerprint.clone(),
@@ -267,6 +287,7 @@ impl Baseline {
             fingerprint_matches: self.fingerprint == current_fingerprint,
             entries,
             clean,
+            no_verdict,
         }
     }
 }
@@ -285,6 +306,7 @@ fn outcome_of(f: &Finding) -> Outcome {
 pub struct Classification {
     pub entries: Vec<(String, Class)>,
     pub clean: usize,
+    pub no_verdict: usize,
 }
 
 /// Clase de una prueba según su resultado en el baseline (`None` = no estaba o no hay dato) y hoy
@@ -297,7 +319,9 @@ fn class_of(base: Option<Outcome>, now: Option<Outcome>) -> Option<Class> {
         // "Arreglado" exige evidencia: antes vulnerable y hoy corrió limpia.
         (Some(Clean), Some(Vulnerable)) => Some(Class::Fixed),
         (Some(Clean), _) => None,
-        (Some(NoVerdict), _) => Some(Class::NotComparable),
+        // Sin veredicto hoy: solo es una pérdida si el baseline sí lo tenía.
+        (Some(NoVerdict), Some(Vulnerable | Clean)) => Some(Class::NotComparable),
+        (Some(NoVerdict), _) => None,
         (None, Some(Vulnerable)) => Some(Class::NotComparable),
         (None, _) => None,
     }
@@ -308,11 +332,12 @@ pub fn classify(base: &[(String, Outcome)], cur: &[(String, Outcome)]) -> Classi
     let find =
         |list: &[(String, Outcome)], id: &str| list.iter().find(|(i, _)| i == id).map(|(_, o)| *o);
     let mut entries = Vec::new();
-    let mut clean = 0;
+    let (mut clean, mut no_verdict) = (0, 0);
     for (id, now) in cur {
         match class_of(find(base, id), Some(*now)) {
             Some(class) => entries.push((id.clone(), class)),
             None if *now == Outcome::Clean => clean += 1,
+            None if *now == Outcome::NoVerdict => no_verdict += 1,
             None => {}
         }
     }
@@ -321,7 +346,11 @@ pub fn classify(base: &[(String, Outcome)], cur: &[(String, Outcome)]) -> Classi
             entries.push((id.clone(), class));
         }
     }
-    Classification { entries, clean }
+    Classification {
+        entries,
+        clean,
+        no_verdict,
+    }
 }
 
 #[cfg(test)]
@@ -329,11 +358,11 @@ mod tests {
     use super::*;
     use Outcome::*;
 
-    fn one(base: Option<Outcome>, cur: Option<Outcome>) -> (Option<Class>, usize) {
+    fn one(base: Option<Outcome>, cur: Option<Outcome>) -> (Option<Class>, usize, usize) {
         let b: Vec<_> = base.map(|o| ("t".to_string(), o)).into_iter().collect();
         let c: Vec<_> = cur.map(|o| ("t".to_string(), o)).into_iter().collect();
         let r = classify(&b, &c);
-        (r.entries.first().map(|e| e.1), r.clean)
+        (r.entries.first().map(|e| e.1), r.clean, r.no_verdict)
     }
 
     /// Tabla exhaustiva: estado actual x situación del baseline (ausente, no vulnerable, sin
@@ -342,22 +371,39 @@ mod tests {
     fn classification_table_is_exhaustive() {
         use Class::*;
         let bases = [None, Some(Clean), Some(NoVerdict), Some(Vulnerable)];
-        // (actual, [clase por cada base], [clean por cada base])
+        // (actual, [clase por cada base], [clean por cada base], [sin veredicto en ambas])
         let table = [
             (
                 Some(Vulnerable),
                 [Some(New), Some(New), Some(New), Some(Persisting)],
                 [0; 4],
+                [0; 4],
             ),
-            (Some(Clean), [None, None, None, Some(Fixed)], [1, 1, 1, 0]),
-            (Some(NoVerdict), [Some(NotComparable); 4], [0; 4]),
-            (None, [None, None, None, Some(NotComparable)], [0; 4]),
+            (
+                Some(Clean),
+                [None, None, None, Some(Fixed)],
+                [1, 1, 1, 0],
+                [0; 4],
+            ),
+            // sin veredicto hoy: se lista solo si el baseline sí tenía veredicto (se perdió dato)
+            (
+                Some(NoVerdict),
+                [None, Some(NotComparable), None, Some(NotComparable)],
+                [0; 4],
+                [1, 0, 1, 0],
+            ),
+            (
+                None,
+                [None, None, None, Some(NotComparable)],
+                [0; 4],
+                [0; 4],
+            ),
         ];
-        for (cur, classes, cleans) in table {
+        for (cur, classes, cleans, no_verdicts) in table {
             for (i, base) in bases.iter().enumerate() {
                 assert_eq!(
                     one(*base, cur),
-                    (classes[i], cleans[i]),
+                    (classes[i], cleans[i], no_verdicts[i]),
                     "actual {cur:?} contra baseline {base:?}"
                 );
             }
@@ -452,10 +498,7 @@ mod tests {
     fn parse_sanitizes_ids_from_the_baseline() {
         let src = report(
             "",
-            &format!(
-                "[{}]",
-                f("\\u001b[2Jevil Bearer abcdefghijklmnop12345", "ran", true)
-            ),
+            &format!("[{}]", f("evil Bearer abcdefghijklmnop12345", "ran", true)),
         );
         let b = parse(&src).unwrap();
         let id = &b.tests[0].0;
@@ -506,10 +549,65 @@ mod tests {
             .contains("nada.json"));
         let big = dir.path().join("big.json");
         std::fs::write(&big, vec![b' '; MAX_BASELINE_BYTES as usize + 1]).unwrap();
-        assert!(load(&big).unwrap_err().to_string().contains("excede"));
+        let msg = load(&big).unwrap_err().to_string();
+        assert!(msg.contains("excede el tope de 4 MiB"), "{msg}");
+        assert!(!msg.contains("no es un reporte"), "{msg}");
         let ok = dir.path().join("ok.json");
         std::fs::write(&ok, report("", "[]")).unwrap();
         assert!(load(&ok).is_ok());
+    }
+
+    #[test]
+    fn parse_rejects_control_characters_and_oversized_ids_without_echoing_them() {
+        let long = "a".repeat(201);
+        for id in [
+            "x\\n## Sección falsa\\n- [enlace](http://evil)",
+            "a\\tb",
+            "\\u001b[2Jevil",
+            "x\\r",
+            long.as_str(),
+        ] {
+            let src = report("", &format!("[{}]", f(id, "ran", true)));
+            let msg = parse(&src).unwrap_err().to_string();
+            assert!(msg.contains("test_id"), "{msg}");
+            assert!(
+                !msg.contains("falsa") && !msg.contains("evil") && !msg.contains("aaaa"),
+                "{msg}"
+            );
+        }
+        let ok = report("", &format!("[{}]", f(&"a".repeat(200), "ran", true)));
+        assert!(parse(&ok).is_ok());
+    }
+
+    #[test]
+    fn parse_handles_fifty_thousand_ids_in_reasonable_time() {
+        let items: Vec<String> = (0..50_000)
+            .map(|i| f(&format!("t{i}"), "ran", false))
+            .collect();
+        let src = report("", &format!("[{}]", items.join(",")));
+        let t = std::time::Instant::now();
+        let b = parse(&src).unwrap();
+        let elapsed = t.elapsed();
+        eprintln!("parse de 50000 ids: {elapsed:?}");
+        assert_eq!(b.tests.len(), 50_000);
+        assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
+        // la comparación contra un catálogo chico tampoco se degrada
+        let cur: Vec<(String, Outcome)> =
+            (0..9).map(|i| (format!("t{i}"), Outcome::Clean)).collect();
+        let t = std::time::Instant::now();
+        let r = classify(&b.tests, &cur);
+        eprintln!("classify con 50000 ids: {:?}", t.elapsed());
+        assert_eq!(r.clean, 9);
+        assert!(t.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn compare_counts_only_tests_without_verdict_in_both_runs() {
+        let b = parse(&report("", &format!("[{}]", f("a", "not_run", false)))).unwrap();
+        let c = b.compare(&[], "0123456789ab");
+        // `a` ya no está en el catálogo y no tenía veredicto: ni se lista ni se cuenta
+        assert!(c.entries.is_empty());
+        assert_eq!(c.no_verdict, 0);
     }
 
     #[test]
@@ -529,6 +627,7 @@ mod tests {
             ("gone".to_string(), Vulnerable),
             ("b".to_string(), Vulnerable),
             ("a".to_string(), Clean),
+            ("c".to_string(), Clean),
         ];
         let cur = vec![
             ("a".to_string(), Vulnerable),

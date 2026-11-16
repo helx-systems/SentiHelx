@@ -1528,14 +1528,12 @@ fn baseline_fixed_is_classified_in_all_three_formats() {
 
     let o = bl_scan(&env, "json", "now.json", &["--baseline", base]);
     bl_ok(&o);
-    assert!(out(&o).contains("Comparación con el baseline: 2 arreglado(s), 0 nuevo(s), 0 sigue(n), 2 sin comparar, 5 sin hallazgo"), "{}", out(&o));
+    assert!(out(&o).contains("Comparación con el baseline: 2 arreglado(s), 0 nuevo(s), 0 sigue(n), 0 sin comparar, 5 sin hallazgo, 2 sin veredicto en ambas corridas"), "{}", out(&o));
     let v = read_json(&env.dir.path().join("now.json"));
     assert_eq!(
         bl_classes(&v),
         vec![
             pair("headers-csp-script-unsafe", "fixed"),
-            pair("idor-second-identity", "not_comparable"),
-            pair("legacy-probe-disabled", "not_comparable"),
             pair("headers-security-basic", "fixed"),
         ]
     );
@@ -1543,14 +1541,18 @@ fn baseline_fixed_is_classified_in_all_three_formats() {
     assert_eq!(v["baseline"]["fingerprint"], v["target"]["fingerprint"]);
     assert_eq!(
         v["baseline"]["counts"],
-        serde_json::json!({"fixed": 2, "new": 0, "persisting": 0, "not_comparable": 2, "clean": 5})
+        serde_json::json!({"fixed": 2, "new": 0, "persisting": 0, "not_comparable": 0, "no_verdict": 2, "clean": 5})
     );
 
     bl_ok(&bl_scan(&env, "md", "now.md", &["--baseline", base]));
     let md = std::fs::read_to_string(env.dir.path().join("now.md")).unwrap();
     let cmp = &md[md.find("## Comparación con el baseline").expect(&md)..];
     let fixed = &cmp[cmp.find("### Arreglado").expect(cmp)..];
-    let fixed = &fixed[..fixed.find("### Sin comparar").expect(cmp)];
+    assert!(!cmp.contains("### Sin comparar"), "{cmp}");
+    assert!(
+        cmp.contains("- Sin veredicto en ambas corridas (no listadas): 2\n"),
+        "{cmp}"
+    );
     assert!(
         fixed.contains("- headers-csp-script-unsafe\n")
             && fixed.contains("- headers-security-basic\n"),
@@ -1591,8 +1593,6 @@ fn baseline_new_and_persisting_are_classified_in_all_three_formats() {
         bl_classes(&v),
         vec![
             pair("headers-csp-script-unsafe", "new"),
-            pair("idor-second-identity", "not_comparable"),
-            pair("legacy-probe-disabled", "not_comparable"),
             pair("headers-security-basic", "persisting"),
         ]
     );
@@ -1604,7 +1604,7 @@ fn baseline_new_and_persisting_are_classified_in_all_three_formats() {
     let new = &new[..new.find("### Sigue").expect(cmp)];
     assert!(new.contains("- headers-csp-script-unsafe\n"), "{cmp}");
     let sigue = &cmp[cmp.find("### Sigue").unwrap()..];
-    let sigue = &sigue[..sigue.find("### Sin comparar").expect(cmp)];
+    assert!(!cmp.contains("### Sin comparar"), "{cmp}");
     assert!(sigue.contains("- headers-security-basic\n"), "{cmp}");
     assert!(!cmp.contains("### Arreglado"), "{cmp}");
 
@@ -1800,7 +1800,7 @@ fn hostile_baseline_text_never_reaches_any_output() {
         "campo_futuro": {"x": 1},
         "target": {"url": env.url(), "fingerprint": fp, "extra": "EVIL-TARGET-EXTRA"},
         "findings": [
-            {"test_id": "\u{1b}[2Jevil Bearer HOSTILE-BEARER-TOKEN-123456789", "status": "ran",
+            {"test_id": "evil Bearer HOSTILE-BEARER-TOKEN-123456789", "status": "ran",
              "vulnerable": true, "verdict": "EVIL-VERDICT", "label": "EVIL-LABEL"},
             {"test_id": "headers-security-basic", "status": "ran", "vulnerable": true,
              "verdict": "VULNERABLE: Authorization: Bearer EVIDENCE-TOKEN-123456789abc",
@@ -1870,4 +1870,77 @@ fn a_report_written_with_baseline_is_a_valid_baseline_for_a_third_run() {
     assert_eq!(v["baseline"]["counts"]["fixed"], 0, "{v}");
     assert_eq!(v["baseline"]["counts"]["new"], 0);
     assert_eq!(v["baseline"]["counts"]["clean"], 7);
+    assert_eq!(v["baseline"]["counts"]["no_verdict"], 2);
+}
+
+#[test]
+fn json_report_writes_generated_at_and_the_next_run_shows_it_everywhere() {
+    let (t, mode, _) = bl_server();
+    let env = Env::new(t.port, false);
+    bl_ok(&bl_scan(&env, "json", "a.json", &[]));
+    let first = read_json(&env.dir.path().join("a.json"));
+    let date = first["generated_at"]
+        .as_str()
+        .expect("falta generated_at")
+        .to_string();
+    assert!(
+        time::OffsetDateTime::parse(&date, &time::format_description::well_known::Rfc3339).is_ok(),
+        "{date}"
+    );
+    mode.store(CSP | HDRS, Ordering::SeqCst);
+    let a = env.dir.path().join("a.json");
+    let a = a.to_str().unwrap();
+
+    let o = bl_scan(&env, "json", "b.json", &["--baseline", a]);
+    bl_ok(&o);
+    assert!(
+        out(&o).contains(&format!("(generado {date})")),
+        "{}",
+        out(&o)
+    );
+    let second = read_json(&env.dir.path().join("b.json"));
+    assert_eq!(second["baseline"]["generated_at"], date.as_str());
+
+    bl_ok(&bl_scan(&env, "md", "b.md", &["--baseline", a]));
+    let md = std::fs::read_to_string(env.dir.path().join("b.md")).unwrap();
+    assert!(
+        md.contains(&format!("- Fecha del baseline: {date}\n")),
+        "{md}"
+    );
+}
+
+#[test]
+fn baseline_ids_with_control_characters_are_rejected_in_every_format() {
+    let (t, _mode, _) = bl_server();
+    let env = Env::new(t.port, false);
+    let fp = plan_fingerprint(&env);
+    for (name, id) in [
+        ("newline", "x\n## Sección falsa\n- [enlace](http://evil)"),
+        ("ansi", "\u{1b}[2Jevil"),
+        ("largo", &"a".repeat(201)),
+    ] {
+        let hostile = serde_json::json!({
+            "schema": "centinela.report/1",
+            "target": {"url": env.url(), "fingerprint": fp},
+            "findings": [{"test_id": id, "status": "ran", "vulnerable": true}]
+        });
+        let path = bl_write(&env, &format!("{name}.json"), &hostile.to_string());
+        for format in ["md", "json", "sarif"] {
+            let report = format!("{name}.out.{format}");
+            let o = bl_scan(
+                &env,
+                format,
+                &report,
+                &["--baseline", path.to_str().unwrap()],
+            );
+            assert_eq!(code(&o), 1, "{name} {format}: {}{}", out(&o), err(&o));
+            let all = format!("{}{}", out(&o), err(&o));
+            assert!(all.contains("test_id"), "{all}");
+            for needle in ["falsa", "evil", "\u{1b}", "aaaa"] {
+                assert!(!all.contains(needle), "{name}: {needle:?} en {all}");
+            }
+            assert!(!env.dir.path().join(&report).exists());
+        }
+    }
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0, "se mandaron requests");
 }

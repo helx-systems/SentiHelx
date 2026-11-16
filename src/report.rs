@@ -190,6 +190,10 @@ pub fn render_comparison(c: &Comparison) -> String {
         "- Sin hallazgo en esta corrida (no listadas): {}\n",
         c.clean
     ));
+    out.push_str(&format!(
+        "- Sin veredicto en ambas corridas (no listadas): {}\n",
+        c.no_verdict
+    ));
     for (class, name) in lists {
         let ids: Vec<&str> = c
             .entries
@@ -219,6 +223,7 @@ fn comparison_json(c: &Comparison) -> serde_json::Value {
             "persisting": c.count(Class::Persisting),
             "not_comparable": c.count(Class::NotComparable),
             "clean": c.clean,
+            "no_verdict": c.no_verdict,
         },
         "tests": c.entries.iter().map(|(id, class)| {
             serde_json::json!({"test_id": strip_ansi(id), "class": class.code()})
@@ -251,10 +256,12 @@ pub fn render_json_with(
     verdicts: &[Verdict],
     target_url: &str,
     fingerprint: &str,
+    generated_at: &str,
     comparison: Option<&Comparison>,
 ) -> String {
     let mut doc = serde_json::json!({
         "schema": REPORT_SCHEMA,
+        "generated_at": generated_at,
         "target": {"url": display_url(target_url), "fingerprint": fingerprint},
         "findings": json_findings(findings, verdicts),
     });
@@ -901,5 +908,56 @@ mod tests {
         let r = &v["runs"][0]["results"][0];
         assert_eq!(r["message"]["text"], "VULNERABLE: x");
         assert_eq!(r["properties"]["rationale"], "y");
+    }
+
+    fn comparison_with(id: &str) -> Comparison {
+        Comparison {
+            generated_at: Some("2026-11-15T10:00:00Z".into()),
+            baseline_fingerprint: "0123456789ab".into(),
+            current_fingerprint: "0123456789ab".into(),
+            fingerprint_matches: true,
+            entries: vec![(id.to_string(), Class::NotComparable)],
+            clean: 1,
+            no_verdict: 2,
+        }
+    }
+
+    /// Caracterización: aunque un id con saltos de línea llegara al renderer, `clean` escapa los
+    /// encabezados y los corchetes; el rechazo al cargar (parse) evita además la línea extra.
+    #[test]
+    fn render_comparison_escapes_markdown_structure_in_ids() {
+        let out = render_comparison(&comparison_with(
+            "x\n## Sección falsa\n- [enlace](http://evil)",
+        ));
+        assert!(!out.lines().any(|l| l.starts_with("## Sección")), "{out}");
+        assert!(!out.contains("[enlace]"), "{out}");
+        assert!(out.contains("\\[enlace\\]"), "corchetes sin escapar: {out}");
+    }
+
+    #[test]
+    fn render_comparison_shows_date_and_no_verdict_count() {
+        let out = render_comparison(&comparison_with("a"));
+        assert!(
+            out.contains("- Fecha del baseline: 2026-11-15T10:00:00Z\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("- Sin veredicto en ambas corridas (no listadas): 2\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn render_json_with_writes_generated_at_at_the_root() {
+        let raw = render_json_with(
+            &[],
+            &[],
+            "http://h.test",
+            "0123456789ab",
+            "2026-11-16T01:02:03Z",
+            None,
+        );
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["generated_at"], "2026-11-16T01:02:03Z");
     }
 }
