@@ -151,6 +151,7 @@ centinela no promete cobertura total. Esto es lo que hoy no hace:
 - **`auth-bypass-admin` no distingue una pantalla de login.** Un 200 distinto del baseline se marca `VULNERABLE` con aviso de verificar a mano.
 - **`--llm-cmd` recibe evidencia no confiable del target.** Si el CLI tiene herramientas, invócalo en modo solo texto; los presets `--llm` ya lo hacen.
 - **`random_path` del catálogo no tiene efecto:** la comparación contra ruta aleatoria se hace siempre.
+- **TLS inválido sin test real.** El rechazo de un certificado autofirmado o inválido no tiene test: solo se prueba que un fallo de handshake queda como error de la prueba y que `src/` no contiene el flag que desactiva la verificación.
 - **Redirects:** nunca se siguen; se anota el `Location` y la prueba evalúa la respuesta 3xx.
 - **Un target por corrida** (#20) y sin comparación entre corridas (#31).
 
