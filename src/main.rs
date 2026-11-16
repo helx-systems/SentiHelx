@@ -9,7 +9,7 @@ mod triage;
 mod types;
 
 use std::fmt;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -308,8 +308,10 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         .format(&Rfc3339)
         .map_err(|e| CliError::new(EXIT_CONFIG, format!("no se pudo formatear la hora: {e}")))?;
     println!("Ejecutando {} prueba(s)...", catalog.tests.len());
-    let findings = runner::run(&catalog, target, addr, &now);
-    print_progress(&findings);
+    let total = catalog.tests.len();
+    let findings = runner::run(&catalog, target, addr, &now, &mut |f| {
+        print_progress(f, total);
+    });
 
     if matches!(backend, Some(Backend::Preset(_))) {
         println!(
@@ -503,23 +505,22 @@ fn confirm(yes: bool) -> Result<(), CliError> {
     }
 }
 
-fn print_progress(findings: &[Finding]) {
-    let total = findings.len();
-    for (i, f) in findings.iter().enumerate() {
-        let outcome = match &f.status {
-            Status::Ran => progress_label(&f.evidence).to_owned(),
-            Status::NotRun(r) => format!("NotRun ({r})"),
-            Status::TimedOut(r) => format!("TimedOut ({r})"),
-            Status::Degraded(r) => format!("Degraded ({r})"),
-        };
-        println!(
-            "[{}/{}] {}... {}",
-            i + 1,
-            total,
-            strip_ansi(&f.test_id),
-            strip_ansi(&outcome)
-        );
-    }
+/// Una línea por prueba, impresa al terminar; el flush evita que el buffer de stdout la retrase.
+fn print_progress(f: &Finding, total: usize) {
+    let outcome = match &f.status {
+        Status::Ran => progress_label(&f.evidence).to_owned(),
+        Status::NotRun(r) => format!("NotRun ({r})"),
+        Status::TimedOut(r) => format!("TimedOut ({r})"),
+        Status::Degraded(r) => format!("Degraded ({r})"),
+    };
+    println!(
+        "[{}/{}] {}... {}",
+        f.order + 1,
+        total,
+        strip_ansi(&f.test_id),
+        strip_ansi(&outcome)
+    );
+    let _ = std::io::stdout().flush();
 }
 
 /// Triaje en una llamada. Devuelve el merge y, si el LLM no se pudo usar, la causa.

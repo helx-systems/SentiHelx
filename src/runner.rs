@@ -95,14 +95,27 @@ pub fn resolve_target(target: &Target) -> Result<SocketAddr, RunnerError> {
     Ok(addr)
 }
 
-/// Un hallazgo por prueba del catálogo, en orden. `addr` viene de `resolve_target`: no se re-resuelve.
+/// Un hallazgo por prueba del catálogo, en orden. `on_finding` se invoca una vez por prueba, en orden, justo
+/// al terminarla (incluidas las que quedan sin correr o con timeout): es el progreso en vivo.
+///
+/// Cambio de IP a mitad de corrida: no hay test con un resolver falso porque la garantía es estructural.
+/// `addr` viene de `resolve_target` y `run` no recibe ni un nombre ni un resolver, así que no puede re-resolver.
+/// Si esta firma pasa a recibir algo que resuelva, hay que reabrir esa decisión (#16).
 pub fn run(
     catalog: &Catalog,
     target: &Target,
     addr: SocketAddr,
     now_rfc3339: &str,
+    on_finding: &mut dyn FnMut(&Finding),
 ) -> Vec<Finding> {
-    run_with_timeout(catalog, target, addr, now_rfc3339, REQUEST_TIMEOUT)
+    run_with_timeout(
+        catalog,
+        target,
+        addr,
+        now_rfc3339,
+        REQUEST_TIMEOUT,
+        on_finding,
+    )
 }
 
 fn run_with_timeout(
@@ -111,6 +124,7 @@ fn run_with_timeout(
     addr: SocketAddr,
     now: &str,
     timeout: Duration,
+    on_finding: &mut dyn FnMut(&Finding),
 ) -> Vec<Finding> {
     let ctx = Ctx::new(target, addr, timeout);
     let secrets = secrets(target);
@@ -130,7 +144,9 @@ fn run_with_timeout(
                     Err(msg) => Err(Stop::NotRun(msg.clone())),
                 }
             };
-            finish(t, order, result, log, &secrets)
+            let finding = finish(t, order, result, log, &secrets);
+            on_finding(&finding);
+            finding
         })
         .collect()
 }
@@ -913,7 +929,14 @@ mod tests {
         auth: Option<Auth>,
     ) -> Finding {
         let t = target(format!("http://{}", fx.addr), auth);
-        run(&catalog(check, method, path_line), &t, fx.addr, NOW).remove(0)
+        run(
+            &catalog(check, method, path_line),
+            &t,
+            fx.addr,
+            NOW,
+            &mut |_| {},
+        )
+        .remove(0)
     }
 
     fn csp_with(check: &str, value: Option<&'static str>) -> Finding {
@@ -1199,7 +1222,7 @@ mod tests {
         for path in [".evil.example/x", ":8443/x"] {
             let t = target("http://app.example".into(), None);
             let cat = catalog("security_headers", "GET", &format!("path = \"{path}\""));
-            let f = run(&cat, &t, fx.addr, NOW).remove(0);
+            let f = run(&cat, &t, fx.addr, NOW, &mut |_| {}).remove(0);
             assert_eq!(
                 f.status,
                 Status::NotRun(format!("la ruta '{path}' cambia el origen del target"))
@@ -1256,7 +1279,14 @@ mod tests {
              [[test]]\nid=\"b\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/x\"\ncheck=\"csp_script_unsafe_inline\"\n",
         )
         .unwrap();
-        let out = run_with_timeout(&cat, &t, hang.addr, NOW, Duration::from_millis(300));
+        let out = run_with_timeout(
+            &cat,
+            &t,
+            hang.addr,
+            NOW,
+            Duration::from_millis(300),
+            &mut |_| {},
+        );
         assert!(
             matches!(out[0].status, Status::TimedOut(_)),
             "{:?}",
@@ -1358,6 +1388,7 @@ mod tests {
             &t,
             real.addr,
             NOW,
+            &mut |_| {},
         )
         .remove(0);
         assert_eq!(proxy.hits(), 0);
@@ -1380,6 +1411,7 @@ mod tests {
             &t,
             fx.addr,
             NOW,
+            &mut |_| {},
         )
         .remove(0);
         assert_eq!(f.status, Status::Ran, "{f:?}");
@@ -1569,7 +1601,14 @@ mod tests {
         });
         let t = target(format!("http://{}", hang.addr), None);
         let cat = catalog("exposed_files", "GET", "path = \"/\"");
-        let out = run_with_timeout(&cat, &t, hang.addr, NOW, Duration::from_millis(300));
+        let out = run_with_timeout(
+            &cat,
+            &t,
+            hang.addr,
+            NOW,
+            Duration::from_millis(300),
+            &mut |_| {},
+        );
         assert!(
             matches!(out[0].status, Status::TimedOut(_)),
             "{:?}",
@@ -1772,6 +1811,61 @@ mod tests {
     }
 
     #[test]
+    fn runner_callback_una_vez_por_prueba_en_orden_incluso_sin_correr_o_con_timeout() {
+        let hang = spawn(|r| {
+            if r.path == "/" {
+                None
+            } else {
+                reply(404, &[], "x")
+            }
+        });
+        let t = target(format!("http://{}", hang.addr), None);
+        let cat = load_catalog(
+            "[[test]]\nid=\"a\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/\"\ncheck=\"csp_script_unsafe_inline\"\n\
+             [[test]]\nid=\"b\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/x\"\ncheck=\"csp_script_unsafe_inline\"\n\
+             [[test]]\nid=\"c\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/\"\ncheck=\"cookie_flags\"\nenabled=false\nreason=\"apagada\"\n\
+             [[test]]\nid=\"d\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath_template=\"/r/{id}\"\ncheck=\"idor_cross_identity\"\n",
+        )
+        .unwrap();
+        let mut seen: Vec<(String, usize)> = Vec::new();
+        let out = run_with_timeout(
+            &cat,
+            &t,
+            hang.addr,
+            NOW,
+            Duration::from_millis(300),
+            &mut |f| seen.push((f.test_id.clone(), f.order)),
+        );
+        let expected: Vec<(String, usize)> = ["a", "b", "c", "d"]
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.to_string(), i))
+            .collect();
+        assert_eq!(seen, expected);
+        assert!(matches!(out[0].status, Status::TimedOut(_)));
+        assert_eq!(out[1].status, Status::Ran);
+        assert!(matches!(out[2].status, Status::NotRun(_)));
+        assert!(matches!(out[3].status, Status::NotRun(_)));
+    }
+
+    #[test]
+    fn runner_callback_se_invoca_al_terminar_cada_prueba_no_al_final() {
+        let fx = spawn(|_| reply(200, &[], "ok"));
+        let t = target(format!("http://{}", fx.addr), None);
+        let src: String = ["a", "b", "c"]
+            .iter()
+            .map(|id| format!("[[test]]\nid=\"{id}\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/\"\ncheck=\"csp_script_unsafe_inline\"\n"))
+            .collect();
+        let cat = load_catalog(&src).unwrap();
+        let mut hits_at_callback = Vec::new();
+        run(&cat, &t, fx.addr, NOW, &mut |_| {
+            hits_at_callback.push(fx.hits())
+        });
+        // Cada prueba hace 1 request: al terminar la k-ésima el servidor lleva exactamente k.
+        assert_eq!(hits_at_callback, vec![1, 2, 3]);
+    }
+
+    #[test]
     fn runner_3xx_sin_location_se_anota_y_no_es_hallazgo() {
         let fx = spawn(|_| reply(302, &[], ""));
         let f = run_one(
@@ -1803,7 +1897,7 @@ mod tests {
              [[test]]\nid=\"b\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath_template=\"/r/{id}\"\ncheck=\"idor_cross_identity\"\n",
         )
         .unwrap();
-        let out = run(&cat, &t, addr, NOW);
+        let out = run(&cat, &t, addr, NOW, &mut |_| {});
         assert_eq!(out.len(), 2);
         for f in &out {
             assert_sin_veredicto_y_sin_secretos(f);
@@ -1823,6 +1917,7 @@ mod tests {
             &t,
             addr,
             NOW,
+            &mut |_| {},
         )
         .remove(0);
         assert_sin_veredicto_y_sin_secretos(&f);
@@ -1851,6 +1946,7 @@ mod tests {
             &t,
             addr,
             NOW,
+            &mut |_| {},
         )
         .remove(0);
         assert_sin_veredicto_y_sin_secretos(&f);
@@ -2084,7 +2180,7 @@ mod tests {
         let fx = spawn(|_| reply(404, &[], "x"));
         let cat = load_catalog(include_str!("../catalog.toml")).unwrap();
         let t = target(format!("http://{}", fx.addr), None);
-        let out = run(&cat, &t, fx.addr, NOW);
+        let out = run(&cat, &t, fx.addr, NOW, &mut |_| {});
         assert_eq!(out.len(), 9);
         for (i, f) in out.iter().enumerate() {
             assert_eq!(f.order, i);
