@@ -33,6 +33,11 @@ pub const CHECKS: [&str; 8] = [
     "exposed_files",
 ];
 
+/// La evidencia de una prueba que corrió empieza por `VULNERABLE` o `OK`; este es el único criterio.
+pub fn is_vulnerable(evidence: &str) -> bool {
+    evidence.starts_with("VULNERABLE")
+}
+
 const MASK: &str = "[REDACTED]";
 
 #[derive(Debug)]
@@ -1982,6 +1987,57 @@ mod tests {
             out[4].status,
             Status::NotRun("falta segunda identidad".into())
         );
+    }
+
+    #[test]
+    fn runner_is_vulnerable_exige_el_prefijo() {
+        assert!(is_vulnerable("VULNERABLE: x"));
+        assert!(!is_vulnerable("OK: x"));
+        assert!(!is_vulnerable("x VULNERABLE: y"));
+    }
+
+    #[test]
+    fn runner_toda_evidencia_de_prueba_ran_empieza_por_vulnerable_u_ok() {
+        let servers = [
+            spawn(|_| {
+                reply(
+                    200,
+                    &[],
+                    "ref: refs/heads/main
+KEY=v",
+                )
+            }),
+            spawn(|_| reply(403, &[], "no")),
+            spawn(|_| {
+                reply(
+                    200,
+                    &[
+                        ("Content-Security-Policy", "script-src 'self'"),
+                        ("Set-Cookie", "sid=1; HttpOnly; Secure; SameSite=Lax"),
+                    ],
+                    "ok",
+                )
+            }),
+        ];
+        for fx in &servers {
+            for check in CHECKS {
+                let f = run_one(
+                    check,
+                    "GET",
+                    "path = \"/\"
+path_template = \"/r/{id}\"",
+                    fx,
+                    Some(auth(None)),
+                );
+                if f.status == Status::Ran {
+                    assert!(
+                        f.evidence.starts_with("VULNERABLE: ") || f.evidence.starts_with("OK: "),
+                        "{check}: {}",
+                        f.evidence
+                    );
+                }
+            }
+        }
     }
 
     #[test]

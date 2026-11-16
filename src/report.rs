@@ -114,7 +114,7 @@ pub fn render_report(findings: &[Finding], verdicts: &[Verdict]) -> String {
         out.push_str(&format!("- Petición: {}\n", clean(&f.request)));
         out.push_str(&format!("- Respuesta: {}\n", clean(&f.response)));
         out.push_str(&format!("- Evidencia: {}\n", clean(&f.evidence)));
-        if f.evidence.starts_with("VULNERABLE") {
+        if crate::runner::is_vulnerable(&f.evidence) {
             if let Some(fix) = &f.fix {
                 out.push_str(&format!("- Remediación sugerida: {}\n", clean(fix)));
             }

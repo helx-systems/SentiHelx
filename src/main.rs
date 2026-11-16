@@ -348,7 +348,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         let has_findings = findings.iter().any(|f| {
             f.severity >= min_sev
                 && f.status == Status::Ran
-                && f.evidence.starts_with("VULNERABLE")
+                && runner::is_vulnerable(&f.evidence)
                 && !(args.trust_llm_fp
                     && outcome.verdicts.iter().any(|v| {
                         v.finding_id == f.id
@@ -449,7 +449,7 @@ fn must_refuse(stdin_tty: bool, stderr_tty: bool) -> bool {
 
 /// Etiqueta de progreso de una prueba `Ran` según el prefijo de su evidencia.
 fn progress_label(evidence: &str) -> &'static str {
-    if evidence.starts_with("VULNERABLE") {
+    if runner::is_vulnerable(evidence) {
         "VULNERABLE"
     } else if evidence.starts_with("OK") {
         "OK"
