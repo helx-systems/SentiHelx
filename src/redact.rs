@@ -253,15 +253,24 @@ fn basic_len(b: &[u8]) -> Option<usize> {
     ok.then_some(6 + total)
 }
 
+/// Solo las dos claves de RFC 1421, no un `Clave: valor` genérico (evita tragarse cabeceras HTTP o prosa).
+fn is_rfc1421_header(t: &[u8]) -> bool {
+    [b"proc-type:".as_slice(), b"dek-info:"]
+        .iter()
+        .any(|k| t.len() >= k.len() && t[..k.len()].eq_ignore_ascii_case(k))
+}
+
 /// Largo del tramo que sigue a la cabecera PEM: el resto vacío de su línea y las líneas de base64 sin
 /// espacios (sin incluir el salto final). Las líneas en blanco se saltan sin sumarse, así que las finales
 /// no entran en la máscara; una línea `-----...` o con texto no base64 corta, para no tragarse el body.
+/// Las cabeceras RFC 1421 del PEM legado (`Proc-Type:`, `DEK-Info:`) se saltan igual que las líneas en
+/// blanco; si no sigue material, quedan visibles (no son secretas).
 fn pem_material_len(b: &[u8]) -> usize {
     let (mut end, mut pos) = (0, 0);
     for (n, line) in b.split(|&c| c == b'\n').enumerate() {
         let t = line.trim_ascii();
-        if t.is_empty() && n > 0 {
-            // En blanco tras la cabecera (PEM legado, relleno): se salta sin avanzar `end`.
+        if n > 0 && (t.is_empty() || is_rfc1421_header(t)) {
+            // En blanco o cabecera RFC 1421 tras la cabecera PEM: se salta sin avanzar `end`.
             pos += line.len() + 1;
             continue;
         }
@@ -315,8 +324,7 @@ fn secret_len(b: &[u8]) -> Option<usize> {
         let body = 11 + head + TAIL.len();
         // ponytail: el cierre se busca en 16 KiB (una RSA-8192 en PEM pesa ~6,5 KiB); sin tope, N cabeceras
         // seguidas costaban O(N^2). Más allá cae a la rama sin cierre, que sigue enmascarando el material.
-        // Límite conocido: un PEM legado con `Proc-Type:`/`DEK-Info:` y sin END dentro de la ventana corta en
-        // esas cabeceras (texto no base64) y deja el material en claro.
+        // Las cabeceras `Proc-Type:`/`DEK-Info:` del PEM legado se saltan en `pem_material_len`.
         if let Some(end) = find(&b[body..b.len().min(body + 16 * 1024)], b"-----END ") {
             // Cierre correcto: `-----END <TIPO> PRIVATE KEY-----`, con el tipo acotado como en la cabecera.
             let after = body + end + 9;
@@ -1298,6 +1306,52 @@ resto"
         assert_eq!(
             redact_body(&text),
             format!("{MASK}\n{pad}-----END PRIVATE KEY-----\nresto")
+        );
+    }
+
+    const PEM_LEGADO: &str = "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,0123456789ABCDEF0123456789ABCDEF\n\n";
+
+    fn material_pem() -> String {
+        format!("{}\n{}\n{}", "A".repeat(64), "B".repeat(64), "C".repeat(64))
+    }
+
+    #[test]
+    fn pem_legado_con_cabeceras_rfc1421_sin_cierre_no_filtra_el_material() {
+        let text = format!("{PEM_LEGADO}{}\n\ntexto normal", material_pem());
+        assert_eq!(redact_body(&text), format!("{MASK}\n\ntexto normal"));
+    }
+
+    #[test]
+    fn pem_legado_con_cabeceras_rfc1421_y_cierre_fuera_del_tope_no_filtra_el_material() {
+        let pad = "   \n".repeat(5000); // ~20 KiB: el END queda fuera de la ventana
+        let text = format!(
+            "{PEM_LEGADO}{}\n{pad}-----END RSA PRIVATE KEY-----\nresto",
+            material_pem()
+        );
+        assert_eq!(
+            redact_body(&text),
+            format!("{MASK}\n{pad}-----END RSA PRIVATE KEY-----\nresto")
+        );
+    }
+
+    #[test]
+    fn pem_proc_type_seguido_de_prosa_no_enmascara_la_prosa() {
+        assert_eq!(
+            redact_body(
+                "-----BEGIN PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nEsto es prosa normal.\n"
+            ),
+            format!("{MASK}\nProc-Type: 4,ENCRYPTED\nEsto es prosa normal.\n")
+        );
+    }
+
+    #[test]
+    fn pem_otra_cabecera_con_forma_clave_valor_sigue_cortando() {
+        let m = "A".repeat(64);
+        assert_eq!(
+            redact_body(&format!(
+                "-----BEGIN PRIVATE KEY-----\nContent-Type: text/html\n{m}\n"
+            )),
+            format!("{MASK}\nContent-Type: text/html\n{m}\n")
         );
     }
 
