@@ -307,6 +307,9 @@ pub fn load_targets(src: &str) -> Result<Targets, ConfigError> {
     Ok(targets)
 }
 
+/// Valor neutro (alfanumérico, inmune al parser) que sustituye a `{id}` al comprobar la forma canónica.
+const ID_PROBE: &str = "IDPROBE0";
+
 /// Mensaje de error si `origin + path` no es una URL válida o cambia el origen del target; `None` si la
 /// ruta es del mismo origen. Es la comprobación del runner (`exec_with`) y la de `[target.paths]`.
 pub(crate) fn path_origin_error(origin: &str, path: &str) -> Option<String> {
@@ -365,6 +368,22 @@ pub fn validate_path_overrides(target: &Target, catalog: &Catalog) -> Result<(),
             return Err(invalid(
                 "la prueba usa una ruta fija: no admite placeholders".into(),
             ));
+        }
+        // Forma canónica: lo que el plan muestra debe ser lo que se envía. `Url` normaliza (`..`, `\`,
+        // percent-encoding, controles) y descarta el fragmento; ruta y query deben salir idénticas. `{id}` no
+        // sobrevive al parser: se sustituye por un valor neutro alfanumérico en ambos lados.
+        let probe = path.replace("{id}", ID_PROBE);
+        let parsed = Url::parse(&format!("{origin}{probe}"))
+            .map_err(|e| invalid(format!("ruta inválida: {e}")))?;
+        let canonical = match parsed.query() {
+            Some(q) => format!("{}?{q}", parsed.path()),
+            None => parsed.path().to_string(),
+        };
+        if canonical != probe {
+            return Err(invalid(format!(
+                "la ruta no está en forma canónica; se enviaría como '{}'; escríbela así",
+                canonical.replace(ID_PROBE, "{id}")
+            )));
         }
     }
     Ok(())
@@ -1014,6 +1033,56 @@ idor-second-identity = \"/v1/orders/{id}\""
             overrides("idor-second-identity = \"/v1/orders/{id\""),
             Err(ConfigError::PlaceholderUnclosed { .. })
         ));
+    }
+
+    fn override_of(test_id: &str, path: &str) -> Result<(), ConfigError> {
+        let mut t = load_targets(TARGETS_OK).unwrap().targets.remove(0);
+        t.paths.insert(test_id.into(), path.into());
+        validate_path_overrides(&t, &load_catalog(CATALOG).unwrap())
+    }
+
+    #[test]
+    fn config_paths_exige_forma_canonica_y_sugiere_la_que_se_enviaria() {
+        for (id, bad, sent) in [
+            ("auth-bypass-admin", "/a/../b", "/b"),
+            ("auth-bypass-admin", "/a/./b", "/a/b"),
+            ("auth-bypass-admin", "/a\\b", "/a/b"),
+            ("auth-bypass-admin", "/panel#frag", "/panel"),
+            ("auth-bypass-admin", "/pánel", "/p%C3%A1nel"),
+            ("auth-bypass-admin", "/a b", "/a%20b"),
+            ("auth-bypass-admin", "/a\u{8}b", "/a%08b"),
+            ("idor-second-identity", "/v1/../x/{id}", "/x/{id}"),
+            ("idor-second-identity", "/pánel/{id}", "/p%C3%A1nel/{id}"),
+        ] {
+            let e = override_of(id, bad).unwrap_err();
+            assert!(
+                matches!(e, ConfigError::InvalidPathOverride { .. }),
+                "{bad:?}: {e:?}"
+            );
+            let msg = e.to_string();
+            assert!(msg.contains("forma canónica"), "{bad:?}: {msg}");
+            assert!(
+                msg.contains(&format!("se enviaría como '{sent}'; escríbela así")),
+                "{bad:?}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_paths_acepta_rutas_ya_canonicas() {
+        for ok in [
+            "/panel",
+            "/p%C3%A1nel",
+            "/a%20b",
+            "/u@x",
+            "/panel?x=1",
+            "/a/b-c_d.e~f",
+        ] {
+            assert_eq!(override_of("auth-bypass-admin", ok), Ok(()), "{ok}");
+        }
+        for ok in ["/v1/orders/{id}", "/o/{id}/items", "/p%C3%A1nel/{id}"] {
+            assert_eq!(override_of("idor-second-identity", ok), Ok(()), "{ok}");
+        }
     }
 
     #[test]

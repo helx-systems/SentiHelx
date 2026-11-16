@@ -2071,3 +2071,63 @@ fn baseline_without_overrides_then_run_with_overrides_warns_whitelist_changed() 
     let v = read_json(&env.dir.path().join("now.json"));
     assert_eq!(v["baseline"]["fingerprint_matches"], false);
 }
+
+#[test]
+fn non_canonical_paths_exit_1_before_any_request_even_with_dry_run() {
+    // Líneas TOML tal como van en targets.toml (escapes de TOML incluidos).
+    let cases: [(&str, &str); 4] = [
+        ("auth-bypass-admin = \"/a/../b\"", "se enviaría como '/b'"),
+        ("auth-bypass-admin = \"/a\\\\b\"", "se enviaría como '/a/b'"),
+        (
+            "auth-bypass-admin = \"/panel#frag\"",
+            "se enviaría como '/panel'",
+        ),
+        ("auth-bypass-admin = \"/a\\bb\"", "forma canónica"),
+    ];
+    for (lines, needle) in cases {
+        let t = target_server();
+        let env = Env::new(t.port, false);
+        add_paths(&env, lines);
+        for extra in [&["--yes"][..], &["--dry-run"][..]] {
+            let o = env.scan(&env.url(), extra, &[]);
+            assert_eq!(code(&o), 1, "{lines} {extra:?}: {}{}", out(&o), err(&o));
+            assert!(err(&o).contains("forma canónica"), "{lines}: {}", err(&o));
+            assert!(err(&o).contains(needle), "{lines}: {}", err(&o));
+            assert_eq!(
+                t.hits.load(Ordering::SeqCst),
+                0,
+                "{lines}: se mandaron requests"
+            );
+            assert!(!env.report().exists());
+        }
+    }
+}
+
+#[test]
+fn accepted_override_is_printed_in_the_plan_exactly_as_the_server_receives_it() {
+    for path in [
+        "/panel",
+        "/p%C3%A1nel",
+        "/a%20b",
+        "/u@x",
+        "/panel?x=1",
+        "/a/b-c_d.e~f",
+        "/v1/items/42",
+    ] {
+        let t = target_server();
+        let env = Env::new(t.port, false);
+        add_paths(&env, &format!("auth-bypass-admin = \"{path}\""));
+        let o = env.scan(&env.url(), &["--yes"], &[]);
+        assert_eq!(code(&o), 0, "{path}: {}{}", out(&o), err(&o));
+        assert!(
+            out(&o).contains(&format!("auth-bypass-admin (GET {path}) [override")),
+            "{path}: {}",
+            out(&o)
+        );
+        let lines = request_lines(&t);
+        assert!(
+            lines.iter().any(|l| l == &format!("GET {path} HTTP/1.1")),
+            "{path}: {lines:?}"
+        );
+    }
+}
