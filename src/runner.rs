@@ -3,6 +3,7 @@
 //! Secuencial y bloqueante. DNS resuelto una vez (`resolve_target`) y fijado en el cliente;
 //! sin redirects, sin proxy de entorno, body con tope de 1 MB, TLS siempre verificado.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::io::Read;
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -144,7 +145,7 @@ fn run_with_timeout(
                 Err(Stop::NotRun("método no permitido".into()))
             } else {
                 match &ctx {
-                    Ok(c) => c.dispatch(t, now, &mut log),
+                    Ok(c) => c.dispatch(&with_path_override(target, t), now, &mut log),
                     Err(msg) => Err(Stop::NotRun(msg.clone())),
                 }
             };
@@ -153,6 +154,21 @@ fn run_with_timeout(
             finding
         })
         .collect()
+}
+
+/// `t` con la ruta de `[target.paths]` en lugar de la del catálogo (`path_template` si la prueba usa plantilla,
+/// `path` si no); `Cow::Borrowed` si el target no la sustituye. Nada más de la prueba cambia (#20).
+pub fn with_path_override<'a>(target: &Target, t: &'a TestDef) -> Cow<'a, TestDef> {
+    let Some(path) = target.paths.get(&t.id) else {
+        return Cow::Borrowed(t);
+    };
+    let mut o = t.clone();
+    if o.path_template.is_some() {
+        o.path_template = Some(path.clone());
+    } else {
+        o.path = Some(path.clone());
+    }
+    Cow::Owned(o)
 }
 
 /// Formas en que una credencial puede reaparecer en el target: el valor completo, cada par `n=v` de un
@@ -1157,6 +1173,108 @@ mod tests {
         );
         assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
         assert!(f.request.contains("/api/resource/42"));
+    }
+
+    /// Servidor que registra las rutas recibidas; responde 200 "panel" a `open` y 404 al resto.
+    fn recording(open: &'static [&'static str]) -> (Fixture, Arc<std::sync::Mutex<Vec<String>>>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s = seen.clone();
+        let fx = spawn(move |r| {
+            s.lock().unwrap().push(r.path.clone());
+            if open.contains(&r.path.as_str()) {
+                reply(200, &[], "panel")
+            } else {
+                reply(404, &[], "nada")
+            }
+        });
+        (fx, seen)
+    }
+
+    fn run_paths(
+        check: &str,
+        path_line: &str,
+        fx: &Fixture,
+        auth: Option<Auth>,
+        paths: &[(&str, &str)],
+    ) -> Finding {
+        let mut t = target(format!("http://{}", fx.addr), auth);
+        for (k, v) in paths {
+            t.paths.insert(k.to_string(), v.to_string());
+        }
+        run(
+            &catalog(check, "GET", path_line),
+            &t,
+            fx.addr,
+            NOW,
+            &mut |_| {},
+        )
+        .remove(0)
+    }
+
+    #[test]
+    fn runner_override_auth_bypass_pide_la_ruta_nueva_y_no_la_del_catalogo() {
+        let (fx, seen) = recording(&["/panel"]);
+        let f = run_paths(
+            "auth_bypass_baseline",
+            "path = \"/admin\"",
+            &fx,
+            None,
+            &[("t", "/panel")],
+        );
+        assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
+        assert!(f.request.contains("GET http://") && f.request.contains("/panel"), "{}", f.request);
+        assert!(!f.request.contains("/admin"), "{}", f.request);
+        let seen = seen.lock().unwrap();
+        assert!(seen.contains(&"/panel".to_string()), "{seen:?}");
+        assert!(!seen.contains(&"/admin".to_string()), "{seen:?}");
+        // el baseline sigue siendo la ruta aleatoria
+        assert!(seen.iter().any(|p| p.starts_with("/centinela-")), "{seen:?}");
+    }
+
+    #[test]
+    fn runner_sin_override_auth_bypass_pide_la_ruta_del_catalogo() {
+        let (fx, seen) = recording(&["/admin"]);
+        let f = run_paths("auth_bypass_baseline", "path = \"/admin\"", &fx, None, &[]);
+        assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
+        let seen = seen.lock().unwrap();
+        assert!(seen.contains(&"/admin".to_string()), "{seen:?}");
+        assert!(!seen.contains(&"/panel".to_string()), "{seen:?}");
+    }
+
+    #[test]
+    fn runner_override_idor_usa_la_plantilla_nueva_con_el_id_de_a() {
+        let (fx, seen) = recording(&["/v1/orders/42"]);
+        let f = run_paths(
+            "idor_cross_identity",
+            IDOR_LINE,
+            &fx,
+            Some(auth(None)),
+            &[("t", "/v1/orders/{id}")],
+        );
+        assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
+        assert!(f.request.contains("/v1/orders/42"), "{}", f.request);
+        let seen = seen.lock().unwrap();
+        assert_eq!(*seen, vec!["/v1/orders/42".to_string()]);
+    }
+
+    #[test]
+    fn runner_sin_override_idor_usa_la_plantilla_del_catalogo() {
+        let (fx, seen) = recording(&["/api/resource/42"]);
+        run_paths("idor_cross_identity", IDOR_LINE, &fx, Some(auth(None)), &[]);
+        assert_eq!(*seen.lock().unwrap(), vec!["/api/resource/42".to_string()]);
+    }
+
+    #[test]
+    fn runner_override_de_otra_prueba_no_afecta_a_esta() {
+        let (fx, seen) = recording(&[]);
+        run_paths(
+            "auth_bypass_baseline",
+            "path = \"/admin\"",
+            &fx,
+            None,
+            &[("otra", "/panel")],
+        );
+        assert!(seen.lock().unwrap().contains(&"/admin".to_string()));
     }
 
     #[test]
