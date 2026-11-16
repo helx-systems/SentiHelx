@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::iter::Peekable;
 use std::str::Chars;
 
-const MASK: &str = "[REDACTED]";
+pub(crate) const MASK: &str = "[REDACTED]";
 const PATTERNS: [&str; 14] = [
     "token",
     "session",

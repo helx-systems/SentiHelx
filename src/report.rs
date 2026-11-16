@@ -37,7 +37,7 @@ pub fn escape_markdown(s: &str) -> String {
     out
 }
 
-fn severity_text(s: Severity) -> &'static str {
+pub(crate) fn severity_text(s: Severity) -> &'static str {
     match s {
         Severity::Low => "low",
         Severity::Medium => "medium",
@@ -127,19 +127,14 @@ pub fn render_report(findings: &[Finding], verdicts: &[Verdict]) -> String {
     out
 }
 
-/// Abstracción para inyectar el escritor en el flujo (y simularlo en tests de G3.3).
-pub trait ReportWriter {
-    fn write_report(&self, content: &str) -> io::Result<()>;
-}
-
 pub struct AtomicFileWriter {
     pub path: PathBuf,
 }
 
-impl ReportWriter for AtomicFileWriter {
+impl AtomicFileWriter {
     /// Escribe a `<path>.tmp` (mismo directorio), fuerza a disco y renombra.
     /// En Windows, `fs::rename` usa MOVEFILE_REPLACE_EXISTING, así que reemplaza el destino.
-    fn write_report(&self, content: &str) -> io::Result<()> {
+    pub fn write_report(&self, content: &str) -> io::Result<()> {
         let mut tmp_name = self.path.as_os_str().to_owned();
         tmp_name.push(".tmp");
         let tmp = PathBuf::from(tmp_name);

@@ -52,7 +52,6 @@ pub struct Target {
     #[serde(default)]
     pub allowed_methods: Vec<String>,
     #[serde(default)]
-    #[allow(dead_code)]
     // ponytail: el runner nunca sigue redirects (TRD §3); el campo solo se valida al parsear
     pub follow_redirects: bool,
     #[serde(default)]

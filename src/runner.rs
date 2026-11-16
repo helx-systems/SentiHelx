@@ -14,7 +14,7 @@ use reqwest::blocking::Client;
 use reqwest::{redirect, Method, Url};
 
 use crate::config::{self, Catalog, Identity, Target, TestDef};
-use crate::redact;
+use crate::redact::{self, MASK};
 use crate::types::{Finding, Status};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -37,8 +37,6 @@ pub const CHECKS: [&str; 8] = [
 pub fn is_vulnerable(evidence: &str) -> bool {
     evidence.starts_with("VULNERABLE")
 }
-
-const MASK: &str = "[REDACTED]";
 
 #[derive(Debug)]
 pub enum RunnerError {
@@ -509,11 +507,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn auth_bypass(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
-        let random: String = rand::thread_rng()
-            .sample_iter(&Alphanumeric)
-            .take(16)
-            .map(char::from)
-            .collect();
+        let random = nonce();
         let protected = self.exec(log, &t.method, path_of(t)?, vec![])?;
         let baseline = self.exec(log, &t.method, &format!("/centinela-{random}"), vec![])?;
         let distinct = !baseline.is_2xx() || protected.body != baseline.body;
@@ -648,11 +642,7 @@ impl<'a> Ctx<'a> {
     /// `path` es la base (p. ej. `/`). El body de los archivos no entra al `Finding`: solo marcador y largo.
     fn exposed_files(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
         let base = path_of(t)?.trim_end_matches('/');
-        let random: String = rand::thread_rng()
-            .sample_iter(&Alphanumeric)
-            .take(16)
-            .map(char::from)
-            .collect();
+        let random = nonce();
         let baseline = self.exec(
             log,
             &t.method,
@@ -731,6 +721,15 @@ fn has_env_line(body: &str) -> bool {
                 && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         })
     })
+}
+
+/// Sufijo aleatorio de 16 caracteres para rutas que no deben existir en el target.
+fn nonce() -> String {
+    rand::thread_rng()
+        .sample_iter(&Alphanumeric)
+        .take(16)
+        .map(char::from)
+        .collect()
 }
 
 fn path_of(t: &TestDef) -> Result<&str, Stop> {

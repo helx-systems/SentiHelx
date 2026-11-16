@@ -21,7 +21,7 @@ use time::OffsetDateTime;
 use crate::config::{Catalog, Target};
 use crate::llm::Backend;
 use crate::redact::strip_ansi;
-use crate::report::{render_report, AtomicFileWriter, ReportWriter};
+use crate::report::{render_report, severity_text, AtomicFileWriter};
 use crate::triage::LlmFailure;
 use crate::types::{Finding, Label, Severity, Source, Status, Verdict};
 
@@ -81,17 +81,6 @@ enum FailOnSeverity {
     Medium,
     High,
     Critical,
-}
-
-impl FailOnSeverity {
-    fn as_str(&self) -> &'static str {
-        match self {
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::Critical => "critical",
-        }
-    }
 }
 
 impl From<FailOnSeverity> for Severity {
@@ -361,7 +350,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
                 EXIT_FINDINGS,
                 format!(
                     "se encontraron hallazgos con severidad >= {}",
-                    threshold.as_str()
+                    severity_text(Severity::from(threshold))
                 ),
             ));
         }
@@ -373,7 +362,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
                 EXIT_INCOMPLETE,
                 format!(
                     "el escaneo quedó incompleto para pruebas con severidad >= {}",
-                    threshold.as_str()
+                    severity_text(Severity::from(threshold))
                 ),
             ));
         }
