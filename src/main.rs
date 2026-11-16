@@ -1,3 +1,4 @@
+mod baseline;
 mod config;
 mod eval;
 mod llm;
@@ -18,10 +19,14 @@ use clap::{Args, Parser, Subcommand};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
+use crate::baseline::Baseline;
 use crate::config::{Catalog, Target};
 use crate::llm::Backend;
 use crate::redact::strip_ansi;
-use crate::report::{render_json, render_report, render_sarif, severity_text, AtomicFileWriter};
+use crate::report::{
+    render_comparison, render_json_with, render_report, render_sarif_with, severity_text,
+    AtomicFileWriter,
+};
 use crate::triage::LlmFailure;
 use crate::types::{Finding, Label, Severity, Source, Status, Verdict};
 
@@ -134,6 +139,9 @@ struct ScanArgs {
     /// Formato del reporte: md (humanos), json o sarif 2.1.0 (CI)
     #[arg(long, value_enum, default_value = "md")]
     format: Format,
+    /// Compara con un reporte JSON anterior (centinela.report/1) del mismo target
+    #[arg(long)]
+    baseline: Option<PathBuf>,
     #[command(flatten)]
     llm: LlmArgs,
     /// Código de salida 4 si hay hallazgos (o 5 si hay pruebas incompletas) con severidad >= umbral
@@ -286,6 +294,20 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
             )
         })?;
 
+    // El baseline se lee y valida entero antes de resolver DNS o mandar nada (y antes de escribir
+    // el reporte, que puede ser el mismo archivo).
+    let fingerprint = config::target_fingerprint(target);
+    let baseline = args
+        .baseline
+        .as_deref()
+        .map(|path| {
+            let b = baseline::load(path)?;
+            b.check_target(&target.url)?;
+            Ok(b)
+        })
+        .transpose()
+        .map_err(|e: baseline::BaselineError| config_err(e))?;
+
     let catalog_src = std::fs::read_to_string(&catalog_path).map_err(|e| {
         CliError::new(
             EXIT_CONFIG,
@@ -298,6 +320,9 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     let addr = runner::resolve_target(target).map_err(|e| CliError::new(EXIT_CONFIG, e))?;
 
     print_plan(&targets_path, target, addr, &catalog);
+    if let (Some(path), Some(b)) = (&args.baseline, &baseline) {
+        print_baseline(path, b, &fingerprint);
+    }
     if args.dry_run {
         println!("--dry-run: no se mandó ningún request.");
         return Ok(());
@@ -318,6 +343,9 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
             "Aviso: preset LLM en modo solo texto (sin herramientas): la evidencia del target no puede disparar acciones."
         );
     }
+    let comparison = baseline
+        .as_ref()
+        .map(|b| b.compare(&findings, &fingerprint));
     #[allow(unused_mut)] // solo se muta en debug (hook de test)
     let (mut outcome, llm_failure) = triage_findings(&findings, backend.as_ref());
     #[cfg(debug_assertions)]
@@ -340,9 +368,26 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         &findings,
         &outcome.verdicts,
         || match args.format {
-            Format::Md => render_report(&findings, &outcome.verdicts),
-            Format::Json => render_json(&findings, &outcome.verdicts),
-            Format::Sarif => render_sarif(&findings, &outcome.verdicts, &target.url),
+            Format::Md => {
+                let mut md = render_report(&findings, &outcome.verdicts);
+                if let Some(c) = &comparison {
+                    md.push_str(&render_comparison(c));
+                }
+                md
+            }
+            Format::Json => render_json_with(
+                &findings,
+                &outcome.verdicts,
+                &target.url,
+                &fingerprint,
+                comparison.as_ref(),
+            ),
+            Format::Sarif => render_sarif_with(
+                &findings,
+                &outcome.verdicts,
+                &target.url,
+                comparison.as_ref(),
+            ),
         },
         &|content| writer.write_report(content),
     )
@@ -356,6 +401,9 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         );
     }
     println!("{}", summary(&findings, &outcome.verdicts));
+    if let Some(c) = &comparison {
+        println!("{}", c.summary());
+    }
     println!("Reporte: {}", report_path.display());
 
     if let Some(threshold) = args.fail_on {
@@ -457,6 +505,20 @@ fn print_plan(targets_path: &Path, target: &Target, addr: std::net::SocketAddr, 
             t.id,
             t.method,
             path
+        );
+    }
+}
+
+/// Fecha y huella del baseline ya están validadas (RFC 3339 y 12 hexadecimales).
+fn print_baseline(path: &Path, baseline: &Baseline, fingerprint: &str) {
+    match &baseline.generated_at {
+        Some(date) => println!("Baseline: {} (generado {date})", path.display()),
+        None => println!("Baseline: {}", path.display()),
+    }
+    if baseline.fingerprint != fingerprint {
+        println!(
+            "Aviso: la lista blanca cambió desde el baseline (huella del baseline {}, actual {fingerprint}).",
+            baseline.fingerprint
         );
     }
 }

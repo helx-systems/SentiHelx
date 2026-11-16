@@ -1,5 +1,6 @@
 //! Render del reporte Markdown y escritura atómica (TRD §3, G4.2).
 
+use crate::baseline::{display_url, Class, Comparison};
 use crate::redact::strip_ansi;
 use crate::types::{DegradedReason, Finding, Label, Severity, Source, Status, Verdict};
 use std::fs::{self, File};
@@ -153,7 +154,7 @@ fn ordered(findings: &[Finding]) -> Vec<&Finding> {
 }
 
 /// Vulnerable = la prueba corrió y su veredicto de runner empieza por VULNERABLE.
-fn is_vulnerable_ran(f: &Finding) -> bool {
+pub(crate) fn is_vulnerable_ran(f: &Finding) -> bool {
     f.status == Status::Ran && crate::runner::is_vulnerable(&f.evidence)
 }
 
@@ -161,9 +162,110 @@ fn opt_clean(s: &Option<String>) -> Option<String> {
     s.as_deref().map(strip_ansi)
 }
 
-/// JSON para CI (`--format json`). Sin petición ni respuesta crudas; el escapado lo hace serde_json.
+pub(crate) const REPORT_SCHEMA: &str = "centinela.report/1";
+
+/// Sección Markdown de `--baseline`: conteos, aviso de huella y las cuatro listas por id de prueba.
+pub fn render_comparison(c: &Comparison) -> String {
+    let mut out = String::from("\n## Comparación con el baseline\n\n");
+    if let Some(date) = &c.generated_at {
+        out.push_str(&format!("- Fecha del baseline: {}\n", clean(date)));
+    }
+    if !c.fingerprint_matches {
+        out.push_str(&format!(
+            "- Aviso: la lista blanca cambió desde el baseline (huella del baseline {}, actual {}).\n",
+            clean(&c.baseline_fingerprint),
+            clean(&c.current_fingerprint)
+        ));
+    }
+    let lists = [
+        (Class::Fixed, "Arreglado"),
+        (Class::New, "Nuevo"),
+        (Class::Persisting, "Sigue"),
+        (Class::NotComparable, "Sin comparar"),
+    ];
+    for (class, name) in lists {
+        out.push_str(&format!("- {name}: {}\n", c.count(class)));
+    }
+    out.push_str(&format!(
+        "- Sin hallazgo en esta corrida (no listadas): {}\n",
+        c.clean
+    ));
+    for (class, name) in lists {
+        let ids: Vec<&str> = c
+            .entries
+            .iter()
+            .filter(|(_, k)| *k == class)
+            .map(|(id, _)| id.as_str())
+            .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("\n### {name}\n\n"));
+        for id in ids {
+            out.push_str(&format!("- {}\n", clean(id)));
+        }
+    }
+    out
+}
+
+fn comparison_json(c: &Comparison) -> serde_json::Value {
+    serde_json::json!({
+        "generated_at": c.generated_at.as_deref().map(strip_ansi),
+        "fingerprint": strip_ansi(&c.baseline_fingerprint),
+        "fingerprint_matches": c.fingerprint_matches,
+        "counts": {
+            "fixed": c.count(Class::Fixed),
+            "new": c.count(Class::New),
+            "persisting": c.count(Class::Persisting),
+            "not_comparable": c.count(Class::NotComparable),
+            "clean": c.clean,
+        },
+        "tests": c.entries.iter().map(|(id, class)| {
+            serde_json::json!({"test_id": strip_ansi(id), "class": class.code()})
+        }).collect::<Vec<_>>(),
+    })
+}
+
+/// Solo `new` y `unchanged`: el SARIF trae solo vulnerables, así que lo arreglado no tiene resultado.
+fn baseline_state(class: Class) -> Option<&'static str> {
+    match class {
+        Class::New => Some("new"),
+        Class::Persisting => Some("unchanged"),
+        Class::Fixed | Class::NotComparable => None,
+    }
+}
+
+/// Solo para los tests de formato; `scan` usa `render_json_with`.
+#[cfg(test)]
 pub fn render_json(findings: &[Finding], verdicts: &[Verdict]) -> String {
-    let items: Vec<serde_json::Value> = ordered(findings)
+    to_pretty(&serde_json::json!({
+        "schema": REPORT_SCHEMA,
+        "findings": json_findings(findings, verdicts),
+    }))
+}
+
+/// JSON para CI (`--format json`): URL del target (redactada), huella de la lista blanca y, con
+/// `--baseline`, la comparación. Sin petición ni respuesta crudas; el escapado lo hace serde_json.
+pub fn render_json_with(
+    findings: &[Finding],
+    verdicts: &[Verdict],
+    target_url: &str,
+    fingerprint: &str,
+    comparison: Option<&Comparison>,
+) -> String {
+    let mut doc = serde_json::json!({
+        "schema": REPORT_SCHEMA,
+        "target": {"url": display_url(target_url), "fingerprint": fingerprint},
+        "findings": json_findings(findings, verdicts),
+    });
+    if let Some(c) = comparison {
+        doc["baseline"] = comparison_json(c);
+    }
+    to_pretty(&doc)
+}
+
+fn json_findings(findings: &[Finding], verdicts: &[Verdict]) -> Vec<serde_json::Value> {
+    ordered(findings)
         .into_iter()
         .map(|f| {
             let (status, reason) = status_code(&f.status);
@@ -184,8 +286,7 @@ pub fn render_json(findings: &[Finding], verdicts: &[Verdict]) -> String {
                 "reference": opt_clean(&f.reference),
             })
         })
-        .collect();
-    to_pretty(&serde_json::json!({"schema": "centinela.report/1", "findings": items}))
+        .collect()
 }
 
 fn to_pretty(v: &serde_json::Value) -> String {
@@ -204,7 +305,19 @@ fn sarif_level(s: Severity) -> &'static str {
 /// SARIF 2.1.0 mínimo (`--format sarif`): solo los vulnerables van a `results`; el resto de
 /// pruebas no ejecutadas se declara en `invocations`. La ubicación es la URL del target (sin
 /// credenciales ni query secretos): un escáner de URLs no tiene archivo fuente.
+/// Solo para los tests de formato; `scan` usa `render_sarif_with`.
+#[cfg(test)]
 pub fn render_sarif(findings: &[Finding], verdicts: &[Verdict], target_url: &str) -> String {
+    render_sarif_with(findings, verdicts, target_url, None)
+}
+
+/// Con `--baseline`, cada resultado lleva `baselineState` (`new` o `unchanged`).
+pub fn render_sarif_with(
+    findings: &[Finding],
+    verdicts: &[Verdict],
+    target_url: &str,
+    comparison: Option<&Comparison>,
+) -> String {
     // `[REDACTED]` no es un URI válido (los corchetes literales no van en userinfo, query ni fragmento).
     let uri = strip_ansi(&crate::redact::redact_urls(target_url))
         .replace(crate::redact::MASK, "REDACTED");
@@ -244,7 +357,7 @@ pub fn render_sarif(findings: &[Finding], verdicts: &[Verdict], target_url: &str
         .filter(|f| is_vulnerable_ran(f))
         .map(|f| {
             let v = verdicts.iter().find(|v| v.finding_id == f.id);
-            serde_json::json!({
+            let mut result = serde_json::json!({
                 "ruleId": strip_ansi(&f.test_id),
                 "level": sarif_level(f.severity),
                 "message": {"text": strip_ansi(&f.evidence)},
@@ -257,7 +370,14 @@ pub fn render_sarif(findings: &[Finding], verdicts: &[Verdict], target_url: &str
                     "rationale": v.map(|v| strip_ansi(&v.rationale)),
                     "id": strip_ansi(&f.id),
                 },
-            })
+            });
+            if let Some(state) = comparison
+                .and_then(|c| c.class_of_test(&f.test_id))
+                .and_then(baseline_state)
+            {
+                result["baselineState"] = state.into();
+            }
+            result
         })
         .collect();
 
