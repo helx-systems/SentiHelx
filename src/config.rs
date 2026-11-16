@@ -324,8 +324,9 @@ pub(crate) fn path_origin_error(origin: &str, path: &str) -> Option<String> {
 /// Valida `[target.paths]` contra el catálogo ya cargado (#20), antes de resolver DNS o mandar nada.
 /// Cada override: el `test_id` existe; su check admite override (`runner::NO_PATH_OVERRIDE` no); la ruta
 /// empieza con `/`, no contiene `//` y es del mismo origen (`path_origin_error`); y cumple las reglas del
-/// catálogo para esa prueba: con `path_template`, `check_template` (`{id}` presente y llaves cerradas);
-/// con `path` fijo, sin placeholders. Las pruebas deshabilitadas también se validan, aunque el override no
+/// catálogo para el campo que lee su check (`runner::TEMPLATE_CHECKS`): `path_template` con `check_template`
+/// (`{id}` presente y llaves cerradas), o `path` fijo sin placeholders; si la prueba habilitada no define ese
+/// campo, el override se rechaza. Además, la ruta debe estar en forma canónica (lo impreso es lo enviado). Las pruebas deshabilitadas también se validan, aunque el override no
 /// tenga efecto.
 pub fn validate_path_overrides(target: &Target, catalog: &Catalog) -> Result<(), ConfigError> {
     let url = &target.url;
@@ -362,7 +363,16 @@ pub fn validate_path_overrides(target: &Target, catalog: &Catalog) -> Result<(),
         if let Some(msg) = path_origin_error(&origin, path) {
             return Err(invalid(msg));
         }
-        if t.path_template.is_some() {
+        // Qué campo lee el check (`runner::TEMPLATE_CHECKS`), no cuál define la prueba: si falta, el override
+        // no se pediría nunca (NotRun en runtime) y el plan prometería una ruta falsa.
+        let template = crate::runner::TEMPLATE_CHECKS.contains(&t.check.as_str());
+        let field = if template { "path_template" } else { "path" };
+        if t.enabled && (if template { &t.path_template } else { &t.path }).is_none() {
+            return Err(invalid(format!(
+                "la prueba no define {field}, que es la ruta que lee su check: el override no tendría efecto"
+            )));
+        }
+        if template {
             check_template(test_id, path)?;
         } else if path.contains('{') || path.contains('}') {
             return Err(invalid(
@@ -1083,6 +1093,35 @@ idor-second-identity = \"/v1/orders/{id}\""
         for ok in ["/v1/orders/{id}", "/o/{id}/items", "/p%C3%A1nel/{id}"] {
             assert_eq!(override_of("idor-second-identity", ok), Ok(()), "{ok}");
         }
+    }
+
+    fn override_in(catalog_src: &str, path: &str) -> Result<(), ConfigError> {
+        let mut t = load_targets(TARGETS_OK).unwrap().targets.remove(0);
+        t.paths.insert("t".into(), path.into());
+        validate_path_overrides(&t, &load_catalog(catalog_src).unwrap())
+    }
+
+    #[test]
+    fn config_paths_el_campo_validado_es_el_que_lee_el_check() {
+        let both = "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"low\"\nmethod = \"GET\"\npath = \"/old\"\npath_template = \"/unused/{id}\"\ncheck = \"security_headers\"\n";
+        // security_headers lee `path`: una plantilla no vale, una ruta fija sí.
+        assert!(matches!(
+            override_in(both, "/new/{id}"),
+            Err(ConfigError::InvalidPathOverride { .. })
+        ));
+        assert_eq!(override_in(both, "/new"), Ok(()));
+        // idor lee `path_template`: sin ella el override no tendría efecto y se rechaza.
+        let only_path = "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"low\"\nmethod = \"GET\"\npath = \"/old\"\ncheck = \"idor_cross_identity\"\n";
+        let e = override_in(only_path, "/new/{id}").unwrap_err();
+        assert!(
+            matches!(e, ConfigError::InvalidPathOverride { .. }),
+            "{e:?}"
+        );
+        assert!(e.to_string().contains("no define path_template"), "{e}");
+        // y al revés: un check de ruta fija en una prueba que solo define `path_template`.
+        let only_tpl = "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"low\"\nmethod = \"GET\"\npath_template = \"/r/{id}\"\ncheck = \"security_headers\"\n";
+        let e = override_in(only_tpl, "/new").unwrap_err();
+        assert!(e.to_string().contains("no define path"), "{e}");
     }
 
     #[test]

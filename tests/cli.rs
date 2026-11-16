@@ -2131,3 +2131,20 @@ fn accepted_override_is_printed_in_the_plan_exactly_as_the_server_receives_it() 
         );
     }
 }
+
+#[test]
+fn override_on_a_test_with_both_path_and_path_template_prints_what_the_check_reads() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    std::fs::write(
+        env.dir.path().join("catalog.toml"),
+        "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"low\"\nmethod = \"GET\"\npath = \"/old\"\npath_template = \"/unused/{id}\"\ncheck = \"security_headers\"\n",
+    )
+    .unwrap();
+    add_paths(&env, "t = \"/new\"");
+    let o = env.scan(&env.url(), &["--yes"], &[]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    assert!(out(&o).contains("t (GET /new) [override"), "{}", out(&o));
+    let lines = request_lines(&t);
+    assert_eq!(lines, vec!["GET /new HTTP/1.1".to_string()], "{lines:?}");
+}

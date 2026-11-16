@@ -38,6 +38,10 @@ pub const CHECKS: [&str; 8] = [
 /// tres sondas más un baseline): `[target.paths]` no puede sustituirlos, sin inventar semántica de prefijo.
 pub const NO_PATH_OVERRIDE: [&str; 1] = ["exposed_files"];
 
+/// Checks que leen `path_template` (con `{id}`); todos los demás leen `path`. Única fuente de verdad de qué campo
+/// de la prueba consume el check: la usan `with_path_override`, `config::validate_path_overrides` y el plan.
+pub const TEMPLATE_CHECKS: [&str; 1] = ["idor_cross_identity"];
+
 /// La evidencia de una prueba que corrió empieza por `VULNERABLE` o `OK`; este es el único criterio.
 pub fn is_vulnerable(evidence: &str) -> bool {
     evidence.starts_with("VULNERABLE")
@@ -156,14 +160,14 @@ fn run_with_timeout(
         .collect()
 }
 
-/// `t` con la ruta de `[target.paths]` en lugar de la del catálogo (`path_template` si la prueba usa plantilla,
-/// `path` si no); `Cow::Borrowed` si el target no la sustituye. Nada más de la prueba cambia (#20).
+/// `t` con la ruta de `[target.paths]` en lugar de la del catálogo, en el campo que lee su check
+/// (`TEMPLATE_CHECKS`: `path_template`; los demás: `path`); `Cow::Borrowed` si el target no la sustituye. Nada más de la prueba cambia (#20).
 pub fn with_path_override<'a>(target: &Target, t: &'a TestDef) -> Cow<'a, TestDef> {
     let Some(path) = target.paths.get(&t.id) else {
         return Cow::Borrowed(t);
     };
     let mut o = t.clone();
-    if o.path_template.is_some() {
+    if TEMPLATE_CHECKS.contains(&t.check.as_str()) {
         o.path_template = Some(path.clone());
     } else {
         o.path = Some(path.clone());
@@ -1282,6 +1286,19 @@ mod tests {
             &[("otra", "/panel")],
         );
         assert!(seen.lock().unwrap().contains(&"/admin".to_string()));
+    }
+
+    #[test]
+    fn runner_override_en_prueba_con_path_y_path_template_sustituye_lo_que_el_check_lee() {
+        let cat = load_catalog(
+            "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"low\"\nmethod = \"GET\"\npath = \"/old\"\npath_template = \"/unused/{id}\"\ncheck = \"security_headers\"\n",
+        )
+        .unwrap();
+        let (fx, seen) = recording(&[]);
+        let mut t = target(format!("http://{}", fx.addr), None);
+        t.paths.insert("t".into(), "/new".into());
+        run(&cat, &t, fx.addr, NOW, &mut |_| {});
+        assert_eq!(*seen.lock().unwrap(), vec!["/new".to_string()]);
     }
 
     #[test]
