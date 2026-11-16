@@ -50,6 +50,20 @@ centinela scan --target http://127.0.0.1:3000 [--dry-run] [--yes]
 
 - `targets.toml` (fuera de git) es la lista blanca: cada `[[target]]` declara `url`, `owner = true`,
   `allowed_methods` y, para IDOR, `[target.auth.identity_a|identity_b]`. Un target ausente o sin `owner` aborta (exit 1) sin mandar requests; una clave desconocida (un typo como `alow_private`), un `expires_at` mal formado o una tabla raíz mal escrita también abortan al cargar.
+- `[target.paths]` (opcional, dentro de `[[target]]`) sustituye la ruta de una prueba del catálogo para ese target, por `test_id`:
+  ```toml
+  [[target]]
+  url = "https://staging.example.test"
+  owner = true
+  allowed_methods = ["GET", "HEAD", "OPTIONS"]
+
+  [target.paths]
+  auth-bypass-admin = "/panel"
+  idor-second-identity = "/v1/orders/{id}"
+  ```
+  - Admiten override todas las pruebas con una sola ruta (`path` o `path_template`): `headers-csp-script-unsafe`, `headers-csp-style-unsafe`, `cors-reflected-credentials`, `auth-bypass-admin`, `idor-second-identity`, `cookies-flags` y `headers-security-basic`. `exposed-files` no (usa su `path` como base de tres sondas más un baseline): un override para ella aborta. `auth-bypass-admin` sigue comparando contra su ruta aleatoria en la raíz.
+  - Se valida al cargar, antes de DNS y también con `--dry-run`, con exit 1: la ruta debe empezar con `/`, no contener `//` ni cambiar el origen; si la prueba usa `path_template` el override debe contener `{id}` con las llaves cerradas, y si usa `path` fijo no puede traer placeholders; un `test_id` que no existe en el catálogo es un error (typos). Un override para una prueba deshabilitada se acepta y no tiene efecto.
+  - El plan que se imprime antes de la confirmación marca cada prueba con override y muestra la ruta efectiva y la del catálogo. Las rutas entran en la huella de la lista blanca (solo si hay overrides: sin ellos la huella no cambia), así que agregarlas a un target con baseline dispara el aviso de que la lista blanca cambió.
 - Sin terminal interactiva y sin `--yes` aborta con exit 2. Salidas: 0 ok (incluso con triaje degradado), 1 config/autorización, 2 rechazo, 3 bug de IDs (sin reporte), 4 hallazgos sobre umbral (`--fail-on`), 5 scan incompleto (`--fail-on`), 130 Ctrl+C.
 - `--fail-on <severidad>`: compuerta para CI. Sale con exit 4 si existen vulnerabilidades con severidad $\ge$ umbral (por defecto en CI, `likely_fp` del LLM no anula el exit 4 para evitar bypass por prompt injection indirecto desde el target hostil; usar `--trust-llm-fp` para permitir que el LLM descarte hallazgos); sale con exit 5 si alguna prueba quedó incompleta (`Status::TimedOut` o `Status::Degraded` por 429).
 - `--format <md|json|sarif>` (por defecto `md`): `md` escribe `reporte.md` para humanos; `json` y `sarif` son para CI y escriben `reporte.json` / `reporte.sarif` (o la ruta de `--report`). Mismos invariantes que el Markdown: orden del catálogo, aserción de IDs antes de escribir, escritura atómica y saneo de texto externo. Ninguno incluye petición ni respuesta crudas.
@@ -162,7 +176,7 @@ centinela no promete cobertura total. Esto es lo que hoy no hace:
 - **`random_path` del catálogo no tiene efecto:** la comparación contra ruta aleatoria se hace siempre.
 - **TLS inválido sin test real.** El rechazo de un certificado autofirmado o inválido no tiene test: solo se prueba que un fallo de handshake queda como error de la prueba y que `src/` no contiene el flag que desactiva la verificación.
 - **Redirects:** nunca se siguen; se anota el `Location` y la prueba evalúa la respuesta 3xx.
-- **Un target por corrida** (#20).
+- **Un target por corrida** (#20): `[target.paths]` cubre las rutas por target; `--all`, varios `--target`, un reporte por target y límites de tiempo por target siguen pendientes. Los overrides se validan solo para el target elegido con `--target`, no para los demás `[[target]]` del archivo, y no hay prefijo global de ruta.
 - **`--baseline` compara por id de prueba.** Dos corridas con catálogos distintos solo comparan los ids que comparten; una prueba renombrada cuenta como nueva y su versión anterior como `sin comparar`. Compara solo dos corridas y no mira el contenido del hallazgo: si el mismo id sigue vulnerable por otra causa, sale `sigue`. La URL se compara en su forma redactada, así que dos URL que difieren solo en un secreto de query se consideran el mismo target. Un `--fail-on` que mire solo hallazgos nuevos no existe.
 - **En SARIF lo arreglado no aparece.** El SARIF solo trae vulnerables (con `baselineState` `new` o `unchanged`); lo arreglado y lo que quedó sin comparar se ven en el Markdown y el JSON.
 

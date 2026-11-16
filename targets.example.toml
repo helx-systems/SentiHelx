@@ -7,6 +7,12 @@ owner = true
 allowed_methods = ["GET", "OPTIONS"]
 allow_private = true  # Requerido explícitamente para targets en loopback/IP privada
 
+# Rutas propias de este target (opcional): sustituyen la ruta de una prueba del catálogo.
+# Una plantilla debe conservar {id}; exposed-files no admite override.
+# [target.paths]
+# auth-bypass-admin = "/panel"
+# idor-second-identity = "/v1/orders/{id}"
+
 # Autenticación para pruebas que requieren dos identidades (ej. idor-second-identity)
 [target.auth.identity_a]
 type = "bearer"

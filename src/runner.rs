@@ -1222,13 +1222,20 @@ mod tests {
             &[("t", "/panel")],
         );
         assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
-        assert!(f.request.contains("GET http://") && f.request.contains("/panel"), "{}", f.request);
+        assert!(
+            f.request.contains("GET http://") && f.request.contains("/panel"),
+            "{}",
+            f.request
+        );
         assert!(!f.request.contains("/admin"), "{}", f.request);
         let seen = seen.lock().unwrap();
         assert!(seen.contains(&"/panel".to_string()), "{seen:?}");
         assert!(!seen.contains(&"/admin".to_string()), "{seen:?}");
         // el baseline sigue siendo la ruta aleatoria
-        assert!(seen.iter().any(|p| p.starts_with("/centinela-")), "{seen:?}");
+        assert!(
+            seen.iter().any(|p| p.starts_with("/centinela-")),
+            "{seen:?}"
+        );
     }
 
     #[test]

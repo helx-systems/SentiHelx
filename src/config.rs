@@ -946,12 +946,14 @@ follow_redirects = false
     }
 
     fn paths_target(extra: &str) -> Target {
-        load_targets(&format!("{TARGETS_OK}[target.paths]
+        load_targets(&format!(
+            "{TARGETS_OK}[target.paths]
 {extra}
-"))
-            .unwrap()
-            .targets
-            .remove(0)
+"
+        ))
+        .unwrap()
+        .targets
+        .remove(0)
     }
 
     fn overrides(extra: &str) -> Result<(), ConfigError> {
@@ -961,12 +963,19 @@ follow_redirects = false
 
     #[test]
     fn config_paths_ruta_fija_y_plantilla_validas() {
-        let t = paths_target("auth-bypass-admin = \"/panel\"
-idor-second-identity = \"/v1/orders/{id}\"");
+        let t = paths_target(
+            "auth-bypass-admin = \"/panel\"
+idor-second-identity = \"/v1/orders/{id}\"",
+        );
         assert_eq!(t.paths.len(), 2);
         assert_eq!(t.paths["auth-bypass-admin"], "/panel");
-        assert_eq!(overrides("auth-bypass-admin = \"/panel\"
-idor-second-identity = \"/v1/orders/{id}\""), Ok(()));
+        assert_eq!(
+            overrides(
+                "auth-bypass-admin = \"/panel\"
+idor-second-identity = \"/v1/orders/{id}\""
+            ),
+            Ok(())
+        );
     }
 
     #[test]
@@ -1010,13 +1019,19 @@ idor-second-identity = \"/v1/orders/{id}\""), Ok(()));
     #[test]
     fn config_paths_ruta_fija_no_admite_placeholders() {
         let r = overrides("auth-bypass-admin = \"/panel/{id}\"");
-        assert!(matches!(r, Err(ConfigError::InvalidPathOverride { .. })), "{r:?}");
+        assert!(
+            matches!(r, Err(ConfigError::InvalidPathOverride { .. })),
+            "{r:?}"
+        );
     }
 
     #[test]
     fn config_paths_id_inexistente_nombra_id_y_target() {
         let e = overrides("auth-bypass-admn = \"/panel\"").unwrap_err();
-        assert!(matches!(e, ConfigError::UnknownPathOverrideTest { .. }), "{e:?}");
+        assert!(
+            matches!(e, ConfigError::UnknownPathOverrideTest { .. }),
+            "{e:?}"
+        );
         let msg = e.to_string();
         assert!(msg.contains("auth-bypass-admn"), "{msg}");
         assert!(msg.contains("https://staging.example.test"), "{msg}");
@@ -1025,7 +1040,10 @@ idor-second-identity = \"/v1/orders/{id}\""), Ok(()));
     #[test]
     fn config_paths_prueba_que_no_admite_override_se_rechaza() {
         let e = overrides("exposed-files = \"/app\"").unwrap_err();
-        assert!(matches!(e, ConfigError::PathOverrideUnsupported { .. }), "{e:?}");
+        assert!(
+            matches!(e, ConfigError::PathOverrideUnsupported { .. }),
+            "{e:?}"
+        );
         assert!(e.to_string().contains("no admite override"), "{e}");
     }
 
@@ -1036,12 +1054,16 @@ idor-second-identity = \"/v1/orders/{id}\""), Ok(()));
 
     #[test]
     fn config_paths_clave_desconocida_y_valor_no_string_siguen_fallando() {
-        let typo = format!("{TARGETS_OK}alow_private = true
-");
+        let typo = format!(
+            "{TARGETS_OK}alow_private = true
+"
+        );
         assert!(matches!(load_targets(&typo), Err(ConfigError::Toml(_))));
-        let num = format!("{TARGETS_OK}[target.paths]
+        let num = format!(
+            "{TARGETS_OK}[target.paths]
 auth-bypass-admin = 7
-");
+"
+        );
         assert!(matches!(load_targets(&num), Err(ConfigError::Toml(_))));
     }
 
@@ -1077,11 +1099,15 @@ resource_id = \"2\"
         let uno = fp_paths("auth-bypass-admin = \"/panel\"");
         assert_ne!(uno, base);
         assert_ne!(fp_paths("auth-bypass-admin = \"/panel2\""), uno);
-        let dos = fp_paths("auth-bypass-admin = \"/panel\"
-cookies-flags = \"/c\"");
+        let dos = fp_paths(
+            "auth-bypass-admin = \"/panel\"
+cookies-flags = \"/c\"",
+        );
         assert_ne!(dos, uno);
-        let mut t = paths_target("auth-bypass-admin = \"/panel\"
-cookies-flags = \"/c\"");
+        let mut t = paths_target(
+            "auth-bypass-admin = \"/panel\"
+cookies-flags = \"/c\"",
+        );
         t.paths.remove("cookies-flags");
         assert_eq!(target_fingerprint(&t), uno);
         t.paths.clear();
@@ -1091,10 +1117,14 @@ cookies-flags = \"/c\"");
     #[test]
     fn config_huella_no_depende_del_orden_de_claves_de_paths() {
         assert_eq!(
-            fp_paths("auth-bypass-admin = \"/panel\"
-cookies-flags = \"/c\""),
-            fp_paths("cookies-flags = \"/c\"
-auth-bypass-admin = \"/panel\"")
+            fp_paths(
+                "auth-bypass-admin = \"/panel\"
+cookies-flags = \"/c\""
+            ),
+            fp_paths(
+                "cookies-flags = \"/c\"
+auth-bypass-admin = \"/panel\""
+            )
         );
     }
 
