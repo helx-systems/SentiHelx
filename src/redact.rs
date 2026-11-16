@@ -253,13 +253,18 @@ fn basic_len(b: &[u8]) -> Option<usize> {
     ok.then_some(6 + total)
 }
 
-/// Largo del tramo que sigue a la cabecera PEM: el resto vacío de su línea y las líneas contiguas
-/// de base64 sin espacios (sin incluir el salto final). Una línea en blanco, `-----...` o con
-/// texto lo corta, para no tragarse el body que viene después.
+/// Largo del tramo que sigue a la cabecera PEM: el resto vacío de su línea y las líneas de base64 sin
+/// espacios (sin incluir el salto final). Las líneas en blanco se saltan sin sumarse, así que las finales
+/// no entran en la máscara; una línea `-----...` o con texto no base64 corta, para no tragarse el body.
 fn pem_material_len(b: &[u8]) -> usize {
     let (mut end, mut pos) = (0, 0);
     for (n, line) in b.split(|&c| c == b'\n').enumerate() {
         let t = line.trim_ascii();
+        if t.is_empty() && n > 0 {
+            // En blanco tras la cabecera (PEM legado, relleno): se salta sin avanzar `end`.
+            pos += line.len() + 1;
+            continue;
+        }
         let material = if n == 0 {
             t.is_empty()
         } else {
@@ -310,6 +315,8 @@ fn secret_len(b: &[u8]) -> Option<usize> {
         let body = 11 + head + TAIL.len();
         // ponytail: el cierre se busca en 16 KiB (una RSA-8192 en PEM pesa ~6,5 KiB); sin tope, N cabeceras
         // seguidas costaban O(N^2). Más allá cae a la rama sin cierre, que sigue enmascarando el material.
+        // Límite conocido: un PEM legado con `Proc-Type:`/`DEK-Info:` y sin END dentro de la ventana corta en
+        // esas cabeceras (texto no base64) y deja el material en claro.
         if let Some(end) = find(&b[body..b.len().min(body + 16 * 1024)], b"-----END ") {
             // Cierre correcto: `-----END <TIPO> PRIVATE KEY-----`, con el tipo acotado como en la cabecera.
             let after = body + end + 9;
@@ -1272,6 +1279,37 @@ resto"
     }
 
     #[test]
+    fn pem_linea_en_blanco_tras_la_cabecera_no_interrumpe_el_material_sin_cierre() {
+        let l = ["A".repeat(64), "B".repeat(64), "C".repeat(64)];
+        let text = format!(
+            "-----BEGIN PRIVATE KEY-----\n\n{}\n{}\n{}\n\ntexto normal",
+            l[0], l[1], l[2]
+        );
+        assert_eq!(redact_body(&text), format!("{MASK}\n\ntexto normal"));
+    }
+
+    #[test]
+    fn pem_material_tras_linea_en_blanco_con_cierre_fuera_del_tope_no_se_filtra() {
+        let material = format!("{}\n{}\n{}", "A".repeat(64), "B".repeat(64), "C".repeat(64));
+        let pad = "   \n".repeat(5000); // ~20 KiB: el END queda fuera de la ventana
+        let text = format!(
+            "-----BEGIN PRIVATE KEY-----\n\n{material}\n{pad}-----END PRIVATE KEY-----\nresto"
+        );
+        assert_eq!(
+            redact_body(&text),
+            format!("{MASK}\n{pad}-----END PRIVATE KEY-----\nresto")
+        );
+    }
+
+    #[test]
+    fn pem_prosa_tras_linea_en_blanco_no_se_enmascara() {
+        assert_eq!(
+            redact_body("-----BEGIN PRIVATE KEY-----\n\nEsto es prosa normal.\n"),
+            format!("{MASK}\n\nEsto es prosa normal.\n")
+        );
+    }
+
+    #[test]
     fn pem_con_cierre_mas_alla_del_tope_enmascara_el_material() {
         let line = "A".repeat(64);
         let body = format!(
@@ -1334,11 +1372,8 @@ resto"
             redact_body("-----BEGIN PRIVATE KEY----- foo\nMIIE"),
             format!("{MASK} foo\nMIIE")
         );
-        // Línea en blanco tras la cabecera: no hay material contiguo.
-        assert_eq!(
-            redact_body("-----BEGIN PRIVATE KEY-----\n\nMIIE"),
-            format!("{MASK}\n\nMIIE")
-        );
+        // Una línea en blanco tras la cabecera no interrumpe el material (PEM legado y relleno).
+        assert_eq!(redact_body("-----BEGIN PRIVATE KEY-----\n\nMIIE"), MASK);
     }
 
     #[test]
