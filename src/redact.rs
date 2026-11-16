@@ -255,9 +255,11 @@ fn basic_len(b: &[u8]) -> Option<usize> {
 
 /// Solo las dos claves de RFC 1421, no un `Clave: valor` genérico (evita tragarse cabeceras HTTP o prosa).
 fn is_rfc1421_header(t: &[u8]) -> bool {
-    [b"proc-type:".as_slice(), b"dek-info:"]
-        .iter()
-        .any(|k| t.len() >= k.len() && t[..k.len()].eq_ignore_ascii_case(k))
+    // Sin `-----`: un marcador BEGIN dentro de una línea saltada se reescanearía todo el resto (O(N^2)).
+    !t.windows(5).any(|w| w == b"-----")
+        && [b"proc-type:".as_slice(), b"dek-info:"]
+            .iter()
+            .any(|k| t.len() >= k.len() && t[..k.len()].eq_ignore_ascii_case(k))
 }
 
 /// Largo del tramo que sigue a la cabecera PEM: el resto vacío de su línea y las líneas de base64 sin
@@ -1353,6 +1355,27 @@ resto"
             )),
             format!("{MASK}\nContent-Type: text/html\n{m}\n")
         );
+    }
+
+    /// ~256 KiB: cabecera PEM y N líneas `<clave> -----BEGIN ...` sin material ni cierre.
+    fn marcadores_en_cabeceras_rfc1421(clave: &str) -> (String, String) {
+        let unit = format!("{clave} -----BEGIN PRIVATE KEY-----\n");
+        let n = 256 * 1024 / unit.len();
+        let input = format!("-----BEGIN PRIVATE KEY-----\n{}", unit.repeat(n));
+        let expected = format!("{MASK}\n{}", format!("{clave} {MASK}\n").repeat(n));
+        (input, expected)
+    }
+
+    #[test]
+    fn pem_proc_type_con_marcador_begin_en_su_valor_no_es_cuadratico() {
+        let (input, expected) = marcadores_en_cabeceras_rfc1421("Proc-Type:");
+        assert_eq!(within(move || redact_body(&input)), expected);
+    }
+
+    #[test]
+    fn pem_dek_info_con_marcador_begin_en_su_valor_no_es_cuadratico() {
+        let (input, expected) = marcadores_en_cabeceras_rfc1421("DEK-Info:");
+        assert_eq!(within(move || redact_body(&input)), expected);
     }
 
     #[test]
