@@ -42,6 +42,7 @@ Prueba el escáner completo localmente en 30 segundos sin configurar staging ni 
 ```
 centinela scan --target http://127.0.0.1:3000 [--dry-run] [--yes]
                [--targets targets.toml] [--catalog catalog.toml] [--report reporte.md] [--format md|json|sarif]
+               [--baseline reporte.json]
                [--fail-on <low|medium|high|critical>] [--trust-llm-fp]
                [--llm <preset> | --llm-cmd "<comando>" | --llm-url <url> --llm-model <modelo>]
                [--config centinela.toml]
@@ -52,9 +53,17 @@ centinela scan --target http://127.0.0.1:3000 [--dry-run] [--yes]
 - Sin terminal interactiva y sin `--yes` aborta con exit 2. Salidas: 0 ok (incluso con triaje degradado), 1 config/autorización, 2 rechazo, 3 bug de IDs (sin reporte), 4 hallazgos sobre umbral (`--fail-on`), 5 scan incompleto (`--fail-on`), 130 Ctrl+C.
 - `--fail-on <severidad>`: compuerta para CI. Sale con exit 4 si existen vulnerabilidades con severidad $\ge$ umbral (por defecto en CI, `likely_fp` del LLM no anula el exit 4 para evitar bypass por prompt injection indirecto desde el target hostil; usar `--trust-llm-fp` para permitir que el LLM descarte hallazgos); sale con exit 5 si alguna prueba quedó incompleta (`Status::TimedOut` o `Status::Degraded` por 429).
 - `--format <md|json|sarif>` (por defecto `md`): `md` escribe `reporte.md` para humanos; `json` y `sarif` son para CI y escriben `reporte.json` / `reporte.sarif` (o la ruta de `--report`). Mismos invariantes que el Markdown: orden del catálogo, aserción de IDs antes de escribir, escritura atómica y saneo de texto externo. Ninguno incluye petición ni respuesta crudas.
-  - `json`: `{"schema": "centinela.report/1", "findings": [{id, test_id, category, severity, status, status_reason, vulnerable, verdict, label, source, rationale, fix, reference}]}`.
+  - `json`: `{"schema": "centinela.report/1", "target": {url, fingerprint}, "findings": [{id, test_id, category, severity, status, status_reason, vulnerable, verdict, label, source, rationale, fix, reference}]}`. `target.url` va redactada (sin userinfo ni secretos de query o fragmento) y `target.fingerprint` es la huella de la lista blanca que imprime el plan.
   - `sarif`: SARIF 2.1.0; una regla por prueba (`ruleId = test_id`), `results` solo con los hallazgos `VULNERABLE` (`level`: critical/high `error`, medium `warning`, low `note`) y las pruebas no ejecutadas, con timeout o degradadas como `invocations[0].toolExecutionNotifications`.
   - Límite de GitHub Code Scanning: un escáner de URLs no tiene archivo fuente, así que la ubicación de cada resultado es la URL del target (sin credenciales ni query secretos). GitHub recomienda que `artifactLocation.uri` sea una ruta relativa a la raíz del repositorio y rechaza la subida si un URI absoluto no coincide con el esquema de la raíz de código ([SARIF support for code scanning](https://docs.github.com/en/code-security/code-scanning/integrating-with-code-scanning/sarif-support-for-code-scanning)). Es SARIF 2.1.0 válido, pero la subida a GitHub Code Scanning no está verificada y probablemente exige reemplazar la URL por una ruta del repositorio.
+- `--baseline <reporte.json>` compara la corrida con un reporte JSON anterior (esquema `centinela.report/1`; nunca Markdown ni SARIF) y dice, por id de prueba, qué se arregló, qué es nuevo y qué sigue. Flujo:
+  1. `centinela scan --target URL --format json --report antes.json`
+  2. Se corrige el target.
+  3. `centinela scan --target URL --format json --report despues.json --baseline antes.json`
+  - Clases: `arreglado` (antes vulnerable, ahora corrió y no lo es), `nuevo` (ahora vulnerable y antes no, no había corrido o la prueba no existía), `sigue` (vulnerable en ambas), `sin comparar` (ahora sin veredicto: `not_run`, `timed_out` o `degraded`, o una prueba antes vulnerable que ya no está en el catálogo). Un timeout o un 429 nunca cuentan como arreglado. Las pruebas que corrieron limpias no se listan: solo se cuentan.
+  - Sale como sección "Comparación con el baseline" en Markdown, objeto `baseline` en JSON (fecha y huella del baseline, si la huella coincide, conteos y clase por prueba) y `baselineState` (`new` o `unchanged`) en cada resultado SARIF. Sin `--baseline` la salida no cambia, salvo el campo `target` del JSON.
+  - Falla con exit 1 y sin mandar requests (también con `--dry-run`) si el archivo no existe o no se puede leer, pesa más de 4 MiB, no es JSON, no declara `centinela.report/1`, no trae `target` (reporte generado antes de `--baseline`: hay que regenerarlo) o es de otra URL. Una huella distinta con la misma URL no aborta: avisa "la lista blanca cambió desde el baseline" en el plan y en el reporte.
+  - Del baseline solo se usan el esquema, la URL, la huella, `generated_at` si existe (RFC 3339) y, por prueba, `test_id`, `status` y `vulnerable`; el resto se ignora y nada de su texto llega al reporte. Puede ser la misma ruta que `--report`: se lee entero antes de escribir.
 - Sin LLM configurado el scan corre igual y todo queda `needs_review` (`llm_unavailable`) con aviso.
 
 ## Triaje LLM (cualquier modelo)
@@ -153,7 +162,8 @@ centinela no promete cobertura total. Esto es lo que hoy no hace:
 - **`random_path` del catálogo no tiene efecto:** la comparación contra ruta aleatoria se hace siempre.
 - **TLS inválido sin test real.** El rechazo de un certificado autofirmado o inválido no tiene test: solo se prueba que un fallo de handshake queda como error de la prueba y que `src/` no contiene el flag que desactiva la verificación.
 - **Redirects:** nunca se siguen; se anota el `Location` y la prueba evalúa la respuesta 3xx.
-- **Un target por corrida** (#20) y sin comparación entre corridas (#31).
+- **Un target por corrida** (#20).
+- **`--baseline` compara por id de prueba.** Dos corridas con catálogos distintos solo comparan los ids que comparten; una prueba renombrada cuenta como nueva y su versión anterior como `sin comparar`. Compara solo dos corridas y no mira el contenido del hallazgo: si el mismo id sigue vulnerable por otra causa, sale `sigue`. La URL se compara en su forma redactada, así que dos URL que difieren solo en un secreto de query se consideran el mismo target. Un `--fail-on` que mire solo hallazgos nuevos no existe.
 
 ## Nombre y versionado
 
