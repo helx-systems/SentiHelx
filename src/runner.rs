@@ -370,6 +370,56 @@ struct Ctx<'a> {
     target: &'a Target,
 }
 
+/// Cadenas de directivas por contexto de CSP3: manda la primera presente (la más específica).
+const CSP_SCRIPT_ELEM: &[&str] = &["script-src-elem", "script-src", "default-src"];
+const CSP_SCRIPT_ATTR: &[&str] = &["script-src-attr", "script-src", "default-src"];
+const CSP_SCRIPT_EVAL: &[&str] = &["script-src", "default-src"];
+const CSP_STYLE_ELEM: &[&str] = &["style-src-elem", "style-src", "default-src"];
+
+/// Valores de la primera aparición de `name` en la política (CSP ignora las repetidas).
+fn csp_directive<'a>(policy: &'a str, name: &str) -> Option<Vec<&'a str>> {
+    policy.split(';').find_map(|d| {
+        let mut parts = d.split_whitespace();
+        parts
+            .next()?
+            .eq_ignore_ascii_case(name)
+            .then(|| parts.collect())
+    })
+}
+
+/// `'nonce-<b64>'` o `'sha256|384|512-<b64>'` completo: base64 de 1 o más caracteres y hasta 2 `=`.
+fn csp_is_nonce_or_hash(v: &str) -> bool {
+    let Some(inner) = v.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) else {
+        return false;
+    };
+    let Some((prefix, b64)) = inner.split_once('-') else {
+        return false;
+    };
+    let prefix = prefix.to_ascii_lowercase();
+    if !matches!(prefix.as_str(), "nonce" | "sha256" | "sha384" | "sha512") {
+        return false;
+    }
+    let body = b64.trim_end_matches('=');
+    b64.len() - body.len() <= 2
+        && !body.is_empty()
+        && body
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"+/_-".contains(&c))
+}
+
+/// ¿Esta directiva permite `kind`? Un nonce/hash válido anula `'unsafe-inline'` (CSP3), también en
+/// estilos; `'strict-dynamic'` lo anula solo en scripts.
+fn csp_permits(values: &[&str], kind: &str, script: bool) -> bool {
+    if !values.iter().any(|v| v.eq_ignore_ascii_case(kind)) {
+        return false;
+    }
+    let suppressed = kind == "'unsafe-inline'"
+        && values.iter().any(|v| {
+            csp_is_nonce_or_hash(v) || (script && v.eq_ignore_ascii_case("'strict-dynamic'"))
+        });
+    !suppressed
+}
+
 impl<'a> Ctx<'a> {
     fn new(target: &'a Target, addr: SocketAddr, timeout: Duration) -> Result<Self, String> {
         let url = Url::parse(&target.url).map_err(|e| format!("URL de target inválida: {e}"))?;
@@ -468,49 +518,49 @@ impl<'a> Ctx<'a> {
                 "OK: sin CSP, cubierto por headers-csp-script-unsafe".into()
             });
         }
+        // Por capacidad (inline en elementos, inline en atributos, eval) manda la primera directiva
+        // presente de su cadena; con varias cabeceras el navegador aplica todas, así que la
+        // capacidad existe solo si TODAS las políticas la permiten (una sin directiva aplicable la
+        // permite). `style-src-attr` no se evalúa.
+        let caps: &[(&str, &[&str])] = if script {
+            &[
+                ("'unsafe-inline'", CSP_SCRIPT_ELEM),
+                ("'unsafe-inline'", CSP_SCRIPT_ATTR),
+                ("'unsafe-eval'", CSP_SCRIPT_EVAL),
+            ]
+        } else {
+            &[("'unsafe-inline'", CSP_STYLE_ELEM)]
+        };
+        for (kind, chain) in caps {
+            let governing: Vec<Option<(&str, Vec<&str>)>> = policies
+                .iter()
+                .map(|p| {
+                    chain
+                        .iter()
+                        .find_map(|name| csp_directive(p, name).map(|v| (*name, v)))
+                })
+                .collect();
+            let Some((name, _)) = governing.iter().flatten().next() else {
+                if script {
+                    return Ok(
+                        "VULNERABLE: la CSP no restringe scripts (sin script-src ni default-src)"
+                            .into(),
+                    );
+                }
+                continue;
+            };
+            if governing
+                .iter()
+                .all(|g| g.as_ref().is_none_or(|(_, v)| csp_permits(v, kind, script)))
+            {
+                return Ok(format!("VULNERABLE: {name} permite {kind}"));
+            }
+        }
         let (own, kinds): (&str, &[&str]) = if script {
             ("script-src", &["'unsafe-inline'", "'unsafe-eval'"])
         } else {
             ("style-src", &["'unsafe-inline'"])
         };
-        for policy in policies {
-            let directive = |name: &str| {
-                policy.split(';').find_map(|d| {
-                    let mut parts = d.split_whitespace();
-                    let n = parts.next()?;
-                    n.eq_ignore_ascii_case(name).then_some(parts)
-                })
-            };
-            // Sin la directiva propia aplica default-src; la primera aparición manda (CSP ignora repetidas).
-            let (name, values) = match directive(own) {
-                Some(v) => (own, v),
-                None => match directive("default-src") {
-                    Some(v) => ("default-src", v),
-                    None if script => {
-                        return Ok("VULNERABLE: la CSP no restringe scripts (sin script-src ni default-src)".into());
-                    }
-                    None => continue,
-                },
-            };
-            let val_list: Vec<&str> = values.collect();
-            let has_modern_script_protection = script
-                && val_list.iter().any(|v| {
-                    let lower = v.to_ascii_lowercase();
-                    lower.starts_with("'nonce-")
-                        || lower.starts_with("'sha256-")
-                        || lower.starts_with("'sha384-")
-                        || lower.starts_with("'sha512-")
-                        || lower == "'strict-dynamic'"
-                });
-            for v in val_list {
-                if v.eq_ignore_ascii_case("'unsafe-inline'") && has_modern_script_protection {
-                    continue;
-                }
-                if let Some(k) = kinds.iter().find(|k| v.eq_ignore_ascii_case(k)) {
-                    return Ok(format!("VULNERABLE: {name} permite {k}"));
-                }
-            }
-        }
         Ok(format!(
             "OK: la CSP no permite {} en {own}/default-src",
             kinds.join(" ni ")
@@ -1062,6 +1112,104 @@ mod tests {
         assert_eq!(csp_pair(Some("default-src 'unsafe-inline'")), (true, true));
         // sin script-src ni default-src los scripts no estan restringidos; style no es hallazgo
         assert_eq!(csp_pair(Some("frame-ancestors 'self'")), (true, false));
+    }
+
+    /// Como `csp_with`, pero con una cabecera `Content-Security-Policy` por política.
+    fn csp_headers(check: &str, values: &'static [&'static str]) -> Finding {
+        let fx = spawn(move |_| {
+            let headers: Vec<(&str, &str)> = values
+                .iter()
+                .map(|v| ("Content-Security-Policy", *v))
+                .collect();
+            reply(200, &headers, "ok")
+        });
+        run_one(check, "GET", "path = \"/\"", &fx, None)
+    }
+
+    fn csp_vuln(check: &str, value: &'static str) -> bool {
+        let f = csp_with(check, Some(value));
+        assert_eq!(f.status, Status::Ran);
+        f.evidence.starts_with("VULNERABLE")
+    }
+
+    #[test]
+    fn runner_csp_script_src_elem_y_attr_con_unsafe_inline_son_vulnerables() {
+        assert!(csp_vuln(
+            SCRIPT,
+            "script-src 'self'; script-src-elem 'self' 'unsafe-inline'"
+        ));
+        assert!(csp_vuln(
+            SCRIPT,
+            "script-src 'self'; script-src-attr 'unsafe-inline'"
+        ));
+        // una directiva específica estricta manda sobre script-src permisivo
+        assert!(!csp_vuln(
+            SCRIPT,
+            "script-src 'unsafe-inline'; script-src-elem 'self'; script-src-attr 'none'"
+        ));
+    }
+
+    #[test]
+    fn runner_csp_style_src_elem_con_unsafe_inline_es_vulnerable() {
+        assert!(csp_vuln(
+            STYLE,
+            "default-src 'self'; style-src 'self'; style-src-elem 'unsafe-inline'"
+        ));
+        assert!(!csp_vuln(
+            STYLE,
+            "default-src 'unsafe-inline'; style-src-elem 'self'"
+        ));
+    }
+
+    #[test]
+    fn runner_csp_usa_la_primera_aparicion_de_cada_directiva() {
+        assert!(!csp_vuln(
+            SCRIPT,
+            "script-src 'self'; script-src 'unsafe-inline'"
+        ));
+        assert!(csp_vuln(
+            SCRIPT,
+            "script-src 'unsafe-inline'; script-src 'self'"
+        ));
+    }
+
+    #[test]
+    fn runner_csp_nonce_o_hash_mal_formado_no_suprime_unsafe_inline() {
+        assert!(csp_vuln(SCRIPT, "script-src 'nonce-' 'unsafe-inline'"));
+        assert!(csp_vuln(SCRIPT, "script-src 'sha256-' 'unsafe-inline'"));
+        assert!(csp_vuln(SCRIPT, "script-src nonce-abc 'unsafe-inline'"));
+        assert!(!csp_vuln(
+            SCRIPT,
+            "script-src 'nonce-abc123==' 'unsafe-inline'"
+        ));
+    }
+
+    #[test]
+    fn runner_csp_nonce_suprime_unsafe_inline_en_estilos_pero_strict_dynamic_no() {
+        assert!(!csp_vuln(
+            STYLE,
+            "style-src 'self' 'nonce-abc123' 'unsafe-inline'"
+        ));
+        assert!(csp_vuln(
+            STYLE,
+            "style-src 'strict-dynamic' 'unsafe-inline'"
+        ));
+    }
+
+    #[test]
+    fn runner_csp_varias_cabeceras_se_intersectan() {
+        // frame-ancestors no restringe scripts, pero la otra política sí
+        let f = csp_headers(SCRIPT, &["frame-ancestors 'none'", "default-src 'self'"]);
+        assert!(f.evidence.starts_with("OK"), "{}", f.evidence);
+        let f = csp_headers(SCRIPT, &["script-src 'unsafe-inline'", "script-src 'self'"]);
+        assert!(f.evidence.starts_with("OK"), "{}", f.evidence);
+        let f = csp_headers(
+            SCRIPT,
+            &["script-src 'unsafe-inline'", "default-src 'unsafe-inline'"],
+        );
+        assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
+        let f = csp_headers(STYLE, &["style-src 'unsafe-inline'", "style-src 'self'"]);
+        assert!(f.evidence.starts_with("OK"), "{}", f.evidence);
     }
 
     fn cors_fixture(vulnerable: bool) -> Fixture {
