@@ -15,7 +15,8 @@ CRÍTICA   1) Oscuro + ámbar es "segunda generación": lo distingue el petróle
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; font-src data:; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-zbMov1y8+igh1ihadlv445iMy7jgW9exao667OBzVU4='; style-src 'unsafe-inline'; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<!-- CSP: el script va fijado por hash. Tras editar el script, cargo test --test viewer imprime el hash esperado; ponlo en script-src. style-src conserva unsafe-inline: las hojas son propias y ningún dato del reporte llega a un atributo style ni a HTML. -->
 <meta name="color-scheme" content="dark light">
 <title>centinela, visor de reportes</title>
 <style>
@@ -46,7 +47,7 @@ CRÍTICA   1) Oscuro + ámbar es "segunda generación": lo distingue el petróle
 @media (prefers-color-scheme:light){
   :root{
     color-scheme:light;
-    --ground:#eee4cf; --surface:#f6efe1; --hover:#f6efe1; --press:#e2d8c3; --panel:#d8ceba;
+    --ground:#eee4cf; --surface:#f6efe1; --hover:#e6dcc7; --press:#ddd2bb; --panel:#d3c8b0;
     --text:#1f1a10; --muted:#554c3a;
     --rule:#cdc3af; --control:#74674f;
     --signal:#9b4b00; --sevtxt:var(--text);
@@ -105,7 +106,9 @@ body[data-arrastrando] .zona{border-style:solid;border-color:var(--signal)}
 .veredicto .nw{white-space:nowrap}
 .dist.rev .seg.l{border-color:var(--text);background:var(--text)}
 
-.dist{margin-top:var(--entre);display:flex;flex-wrap:wrap;gap:var(--i3) var(--entre)}
+.dist{margin-top:var(--entre);display:grid;grid-template-columns:repeat(2,max-content);justify-content:start;gap:var(--i3) var(--entre)}
+@media (min-width:720px){.dist{grid-template-columns:repeat(4,max-content)}}
+@media (max-width:479px){.dist .frac{display:none}.medidor.xl .seg{width:12px;height:18px}}
 .dist li{display:inline-flex;align-items:center;gap:var(--i3)}
 .dist .seg.l{border-color:var(--signal);background:var(--signal)}
 .dist .c{font:700 1.25rem/1 var(--f-text);font-variant-numeric:tabular-nums}
@@ -174,7 +177,7 @@ body[data-arrastrando] .zona{border-style:solid;border-color:var(--signal)}
 .medidor.xl{gap:4px}
 .medidor.xl .seg{width:14px;height:20px}
 .medidor.off .seg{background:transparent;border-color:var(--control)}
-.zona .medidor,.errorbox .medidor{margin-bottom:var(--i2)}
+.veredicto:focus,.errorbox h1:focus{outline:none}
 .seg{width:8px;height:14px;border:1px solid var(--control);border-radius:var(--r)}
 .seg.l{border-color:var(--text);background:var(--text)}
 .accion .seg.l{border-color:var(--signal);background:var(--signal)}
@@ -183,13 +186,13 @@ body[data-arrastrando] .zona{border-style:solid;border-color:var(--signal)}
 /* Detalle */
 .detalle{padding:var(--i4) var(--i3) var(--entre);background:var(--panel);border-radius:var(--r);animation:abre 120ms ease-out}
 @keyframes abre{from{opacity:0}to{opacity:1}}
-.detalle .v{max-width:44em;white-space:pre-line;overflow-wrap:anywhere}
+.detalle .v{max-width:none;white-space:pre-line;overflow-wrap:anywhere}
 .detalle p.v.rv{font:400 .8125rem/1.6 var(--f-mono);font-variant-numeric:tabular-nums}
 .detalle dl{margin-top:var(--i4);display:grid;gap:var(--i3)}
 .detalle dt{color:var(--muted);font-size:.75rem;line-height:1.4;letter-spacing:.02em}
-.detalle dd{margin-top:var(--i1);max-width:44em;white-space:pre-line;overflow-wrap:anywhere}
+.detalle dd{margin-top:var(--i1);min-width:0;max-width:44em;white-space:pre-line;overflow-wrap:anywhere}
 @media (min-width:720px){
-  .detalle dl>div{display:grid;grid-template-columns:7rem 1fr;gap:var(--i4)}
+  .detalle dl>div{display:grid;grid-template-columns:7rem minmax(0,1fr);gap:var(--i4)}
   .detalle dd{margin-top:0}
   .detalle dt{padding-top:3px}
 }
@@ -199,13 +202,13 @@ body[data-arrastrando] .zona{border-style:solid;border-color:var(--signal)}
 .detalle .contradice{margin-top:var(--i4);color:var(--sevtxt)}
 
 /* Sin hallazgo (colapsado) */
-.sinh>summary{display:flex;align-items:center;min-height:44px;cursor:pointer;list-style:none;padding-inline:0;border-radius:var(--r)}
+.sinh>summary{display:flex;align-items:center;min-height:44px;cursor:pointer;list-style:none;padding-inline:0;border-radius:var(--r);border-bottom:1px solid var(--rule)}
 .sinh>summary::-webkit-details-marker{display:none}
 .sinh>summary::after{content:"+";margin-left:auto;font:400 1rem/1 var(--f-mono);color:var(--muted)}
 .sinh[open]>summary::after{content:"\2212"}
 .sinh>summary:hover{background:var(--hover)}
 .sinh>summary:active{background:var(--press)}
-.sinh .filas{margin-top:var(--i2)}
+.sinh .filas{margin-top:0;border-top:0}
 .sinh li{padding-block:var(--i3)}
 .sinh .l1{display:flex;justify-content:space-between;gap:var(--i4);align-items:baseline}
 .sinh .l1 .base{padding-left:var(--i4)}
@@ -243,10 +246,9 @@ body[data-arrastrando] .zona{border-style:solid;border-color:var(--signal)}
 <main class="col" id="main">
   <section class="carga" id="vacio" aria-labelledby="t-vacio">
     <div class="zona">
-      <span class="medidor xl off" aria-hidden="true"><span class="seg"></span><span class="seg"></span><span class="seg"></span><span class="seg"></span></span>
       <h1 id="t-vacio">Suelta un reporte.</h1>
-      <p>Arrastra aquí el JSON de <span class="mono">centinela scan --format json</span> o elige el archivo.</p>
-      <label class="btn" id="elegir">Elegir archivo<input type="file" accept=".json,application/json" aria-label="Elegir reporte JSON"></label>
+      <p>Arrastra aquí el JSON de <span class="mono">centinela scan --target URL --format json --report reporte.json</span> o elige el archivo.</p>
+      <label class="btn" id="elegir">Elegir archivo<input type="file" accept=".json,application/json" aria-label="Elegir archivo, reporte JSON"></label>
     </div>
     <p class="dato privado">Se lee en este navegador. Nada sale a la red. Esquema aceptado: centinela.report/1.</p>
   </section>
@@ -260,6 +262,7 @@ body[data-arrastrando] .zona{border-style:solid;border-color:var(--signal)}
 // Todo texto del reporte entra con createTextNode: sin HTML construido a partir de datos.
 const ESQUEMA = 'centinela.report/1';
 const MAX_BYTES = 4 * 1024 * 1024;
+const CMD = 'centinela scan --target URL --format json --report reporte.json';
 const SEV = {
   low: { n: 1, txt: 'BAJA', uno: 'baja', varias: 'bajas' },
   medium: { n: 2, txt: 'MEDIA', uno: 'media', varias: 'medias' },
@@ -278,8 +281,8 @@ const PALABRA_ETIQUETA = { confirmed: 'Confirmada por el LLM', likely_fp: 'Proba
 function limpio(valor) {
   if (valor === null || valor === undefined) return '';
   return String(valor).replace(
-    /[\u0000-\u0008\u000b-\u001f\u007f-\u009f؜‎‏‪-‮⁦-⁩]/g,
-    (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')
+    /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]/gu,
+    (c) => { const cp = c.codePointAt(0); return cp > 0xffff ? '\\u{' + cp.toString(16) + '}' : '\\u' + cp.toString(16).padStart(4, '0'); }
   );
 }
 
@@ -361,7 +364,12 @@ function analizar(d) {
     umbral[k] = d.findings.filter((f) => f.status === 'ran' && f.vulnerable && SEV[f.severity].n >= SEV[k].n).length;
   }
   const incompletas = d.findings.filter((f) => f.status === 'timed_out' || f.status === 'degraded').length;
-  return { g, porSev, porSevRev, umbral, incompletas, hayBase: Boolean(d.baseline) };
+  const incUmbral = {};
+  for (const k of ['critical', 'high', 'medium', 'low']) {
+    incUmbral[k] = d.findings.filter((f) => (f.status === 'timed_out' || f.status === 'degraded') && SEV[f.severity].n >= SEV[k].n).length;
+  }
+  const noEjecutadas = d.findings.filter((f) => f.status === 'not_run').length;
+  return { g, porSev, porSevRev, umbral, incUmbral, incompletas, noEjecutadas, hayBase: Boolean(d.baseline) };
 }
 
 function titular(m) {
@@ -440,6 +448,17 @@ function autochequeo() {
   caso('limpio(): bidi y C0 visibles, \\n y \\t intactos', () => {
     const s = limpio('a‮b\u001bc\nd\te');
     assert(s === 'a\\u202eb\\u001bc\nd\te', JSON.stringify(s));
+    const z = limpio('a\u200bb\u00adc\ufeffd\u2028e\u2029f\u2060g\u{e0041}h');
+    assert(z === 'a\\u200bb\\u00adc\\ufeffd\\u2028e\\u2029f\\u2060g\\u{e0041}h', JSON.stringify(z));
+  });
+  caso('textoFin: con pruebas sin veredicto nunca dice que nada exige acción', () => {
+    const doc = (fs) => ({ findings: fs, baseline: null });
+    const m = analizar(doc([con({ severity: 'critical', status: 'timed_out', vulnerable: false, verdict: '' }), con({ severity: 'critical', status: 'not_run', vulnerable: false, verdict: '' })]));
+    const t = textoFin(m);
+    assert(t.includes('no es seguro') && !t.includes('Nada exige'), t);
+    assert(m.incUmbral.critical === 1 && m.noEjecutadas === 1 && m.umbral.critical === 0, JSON.stringify([m.incUmbral, m.noEjecutadas]));
+    assert(textoFin(analizar(doc([con({ vulnerable: false })]))) === 'Fin del reporte. Nada exige acción.', 'limpio de verdad');
+    assert(textoFin(analizar(doc([con({ status: 'not_run', vulnerable: false })]))) === 'Fin del reporte. Nada exige acción.', 'not_run no cambia el código de salida');
   });
   caso('listaSeveridades: plural, singular y coma', () => {
     assert(listaSeveridades({ critical: 2, high: 1, medium: 0, low: 0 }) === '2 críticas y 1 alta', 'dos');
@@ -600,13 +619,29 @@ function franja(b, d, m) {
   return s;
 }
 
+// Una prueba timed_out o degraded deja sin cubrir lo que debía medir: nunca se lee como "seguro".
+function textoFin(m) {
+  const n = m.g.accion.length, r = m.g.revisar.length, inc = m.incompletas;
+  const cola = inc ? ' ' + inc + (inc === 1 ? ' prueba sin veredicto: no es seguro.' : ' pruebas sin veredicto: no es seguro.') : '';
+  if (n > 0) return 'Fin del reporte. ' + n + (n === 1 ? ' exige acción.' : ' exigen acción.') + cola;
+  if (r > 0) return 'Fin del reporte. ' + r + ' para revisar a mano.' + cola;
+  if (inc > 0) return 'Fin del reporte.' + cola;
+  return 'Fin del reporte. Nada exige acción.';
+}
+
 function cierre(m) {
   const n = m.g.accion.length;
   const c = el('footer', 'cierre');
-  c.append(el('p', 'fin', n === 0 ? (m.g.revisar.length ? 'Fin del reporte. ' + m.g.revisar.length + ' para revisar a mano.' : 'Fin del reporte. Nada exige acción.') : 'Fin del reporte. ' + n + (n === 1 ? ' exige acción.' : ' exigen acción.')));
+  c.append(el('p', 'fin', textoFin(m)));
   const par = (k) => el('span', 'par', k + ' ' + m.umbral[k]);
   c.append(el('p', 'umbrales', 'Si usas --fail-on: ', par('critical'), ' · ', par('high'), ' · ', par('medium'), ' · ', par('low')));
   c.append(el('p', 'cola', 'Si el umbral elegido tiene alguna, el CLI sale con código 4.'));
+  if (m.incompletas > 0) {
+    const pi = (k) => el('span', 'par', k + ' ' + m.incUmbral[k]);
+    c.append(el('p', 'umbrales', 'Sin veredicto (tiempo agotado o degradada): ', pi('critical'), ' · ', pi('high'), ' · ', pi('medium'), ' · ', pi('low')));
+    c.append(el('p', 'cola', 'Si no hay vulnerables y el umbral alcanza alguna de ellas, el CLI sale con código 5.'));
+  }
+  if (m.noEjecutadas > 0) c.append(el('p', 'cola', 'Pruebas no ejecutadas: ' + m.noEjecutadas + '. No están cubiertas y no cambian el código de salida.'));
   c.append(el('details', 'como', el('summary', null, 'Cómo se calcula'),
     el('p', 'cola', 'Cuenta las pruebas que corrieron y salieron vulnerables con severidad igual o mayor al umbral, probables falsos positivos incluidos. Con --trust-llm-fp se descuentan los que el LLM marcó likely_fp. Si ninguna alcanza el umbral pero hay pruebas timed_out o degraded en él, el código es 5. Pruebas timed_out o degraded en este reporte, de cualquier severidad: ' + m.incompletas + '.')));
   return c;
@@ -639,6 +674,13 @@ function pintar(d) {
   raiz.append(cierre(m));
   document.getElementById('vivo').textContent = limpio('Reporte cargado: ' + d.findings.length + ' pruebas, ' + m.g.accion.length + ' exigen acción' + (m.g.accion.length ? ' (' + listaSeveridades(m.porSev) + ')' : '') + '.');
   mostrar('reporte');
+  enfocar(h1);
+}
+
+// Tras cargar o fallar, el foco va al titular para que no caiga a body.
+function enfocar(h) {
+  h.tabIndex = -1;
+  h.focus({ preventScroll: true });
 }
 
 function mostrar(que) {
@@ -656,12 +698,13 @@ function error(titulo, motivo) {
   const inp = document.createElement('input');
   inp.type = 'file';
   inp.accept = '.json,application/json';
-  inp.setAttribute('aria-label', 'Elegir otro reporte JSON');
+  inp.setAttribute('aria-label', 'Elegir otro archivo, reporte JSON');
   otro.append(inp);
   conectar(inp);
-  box.append(medidor(0, 'xl'), el('h1', null, titulo), el('p', 'motivo', motivo),
-    el('p', null, 'Genera un reporte válido y suéltalo aquí:'), el('p', 'cmd', 'centinela scan --target URL --format json --report reporte.json'), otro);
+  const h1 = el('h1', null, titulo);
+  box.append(h1, el('p', 'motivo', motivo), el('p', null, 'Genera un reporte válido y suéltalo aquí:'), el('p', 'cmd', CMD), otro);
   mostrar('error');
+  enfocar(h1);
 }
 
 function mostrarTexto(texto) {
@@ -689,14 +732,20 @@ async function leer(file) {
   const ins = document.querySelectorAll('input[type=file]');
   for (const i of ins) i.disabled = true;
   document.body.setAttribute('aria-busy', 'true');
+  let texto = null;
   try {
-    mostrarTexto(await file.text());
+    texto = await file.text();
   } catch (e) {
-    error('No se pudo leer el archivo', 'El navegador no dejó abrirlo.');
-  } finally {
-    for (const i of ins) i.disabled = false;
-    document.body.removeAttribute('aria-busy');
+    console.error(e);
   }
+  for (const i of ins) i.disabled = false;
+  document.body.removeAttribute('aria-busy');
+  if (texto === null) {
+    error('No se pudo leer el archivo', 'El navegador no dejó abrirlo.');
+    return;
+  }
+  // Fuera del try: un fallo al pintar no se disfraza de error de lectura.
+  mostrarTexto(texto);
 }
 
 function conectar(inp) {

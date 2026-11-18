@@ -81,7 +81,8 @@ centinela scan --target http://127.0.0.1:3000 [--dry-run] [--yes]
 - Sin LLM configurado el scan corre igual y todo queda `needs_review` (`llm_unavailable`) con aviso.
 - **Visor de reportes.** `tools/report-viewer.html` es un solo archivo, sin servidor ni red, que muestra un reporte `--format json` agrupado por estado (exige acción, para revisar, probable falso positivo, sin veredicto, sin hallazgo) y su comparación con el baseline.
 - Ábrelo con doble clic y arrastra el JSON a la página (o elige el archivo). Todo se lee en el navegador y el texto del reporte entra como texto, nunca como HTML.
-- `?selftest` en la URL corre el autochequeo de la lógica de estados; `cargo test --test viewer` revisa las guardias estáticas del archivo.
+- `?selftest` en la URL corre el autochequeo de la lógica de estados en el navegador.
+- `cargo test --test viewer` ejecuta: las guardias estáticas del archivo (CSP con el script fijado por hash, sin APIs de inyección, fuentes, tamaño), la validez de los fixtures y, si `node` está en el PATH, el script del visor con ese mismo autochequeo y la carga de cada fixture. No ejecuta el render en un navegador ni la interacción (arrastrar, abrir detalles, foco); eso se revisa a mano. Tras editar el script, el test imprime el hash que va en `script-src`.
 
 ## Triaje LLM (cualquier modelo)
 
