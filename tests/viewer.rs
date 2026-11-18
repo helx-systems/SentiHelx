@@ -51,7 +51,10 @@ fn viewer_has_csp_that_blocks_network() {
 fn viewer_has_no_external_urls() {
     let html = viewer();
     for scheme in ["http://", "https://"] {
-        assert!(!html.contains(scheme), "el visor contiene una URL `{scheme}`");
+        assert!(
+            !html.contains(scheme),
+            "el visor contiene una URL `{scheme}`"
+        );
     }
 }
 
