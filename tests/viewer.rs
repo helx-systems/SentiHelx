@@ -119,3 +119,24 @@ fn viewer_fixtures_are_valid_reports() {
         assert!(v["findings"].is_array(), "{name}");
     }
 }
+
+#[test]
+fn viewer_data_face_is_not_the_broken_mono() {
+    // B612 Mono pinta la puntuación con huecos ("http: //127. 0. 0. 1: 8080"): los datos van en Spline Sans Mono.
+    let html = viewer();
+    assert!(
+        !html.contains("B612 Mono"),
+        "B612 Mono no debe usarse para datos"
+    );
+    assert!(html.contains("Spline Sans Mono"));
+}
+
+#[test]
+fn viewer_keeps_brand_and_buttons_on_one_line_and_detail_in_two_columns() {
+    let html = viewer();
+    assert!(html.contains(".marca,.btn{white-space:nowrap}"));
+    assert!(
+        html.contains("@media (min-width:720px)"),
+        "el detalle necesita su rejilla de 2 columnas desde 720 px"
+    );
+}
