@@ -5,3 +5,7 @@ reporte.md
 *.tmp
 .claude/worktrees/
 CLAUDE.local.md
+centinela.toml
+.aider*
+/eval.md
+/*.eval.md

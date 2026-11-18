@@ -1,0 +1,10 @@
+{
+  "schema": "centinela.report/1",
+  "generated_at": "2026-11-17T08:03:51Z",
+  "target": { "url": "https://staging.example.test", "fingerprint": "c41f08aa92d7" },
+  "findings": [
+    { "id": "auth-bypass-admin", "test_id": "auth-bypass-admin", "category": "auth", "severity": "critical", "status": "ran", "status_reason": null, "vulnerable": false, "verdict": "NO VULNERABLE: GET /admin sin credenciales respondió 302 a /login.", "label": null, "source": null, "rationale": null, "fix": null, "reference": null },
+    { "id": "cookies-flags", "test_id": "cookies-flags", "category": "cookies", "severity": "medium", "status": "ran", "status_reason": null, "vulnerable": false, "verdict": "NO VULNERABLE: HttpOnly, Secure y SameSite presentes.", "label": null, "source": null, "rationale": null, "fix": null, "reference": null },
+    { "id": "exposed-files", "test_id": "exposed-files", "category": "exposure", "severity": "high", "status": "ran", "status_reason": null, "vulnerable": false, "verdict": "NO VULNERABLE: ninguna ruta sensible respondió 200.", "label": null, "source": null, "rationale": null, "fix": null, "reference": null }
+  ]
+}

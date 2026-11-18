@@ -1,7 +1,7 @@
 //! Tipos núcleo compartidos (specs/02_TRD.md §2). Contrato fijo: los módulos consumen estas firmas.
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Low,
@@ -31,6 +31,8 @@ pub struct Finding {
     pub request: String,  // ya redactado
     pub response: String, // ya redactado
     pub evidence: String,
+    pub fix: Option<String>,
+    pub reference: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,14 +1,17 @@
+mod baseline;
 mod config;
+mod eval;
 mod llm;
 mod redact;
 mod report;
 mod runner;
+mod settings;
 mod triage;
 mod types;
 
 use std::fmt;
-use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -16,12 +19,16 @@ use clap::{Args, Parser, Subcommand};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
+use crate::baseline::Baseline;
 use crate::config::{Catalog, Target};
 use crate::llm::Backend;
 use crate::redact::strip_ansi;
-use crate::report::{render_report, AtomicFileWriter, ReportWriter};
-use crate::triage::TriageError;
-use crate::types::{DegradedReason, Finding, Label, Source, Status, Verdict};
+use crate::report::{
+    render_comparison, render_json_with, render_report, render_sarif_with, severity_text,
+    AtomicFileWriter,
+};
+use crate::triage::LlmFailure;
+use crate::types::{Finding, Label, Severity, Source, Status, Verdict};
 
 const LLM_TIMEOUT: Duration = Duration::from_secs(50);
 
@@ -38,6 +45,8 @@ fn llm_timeout() -> Duration {
 }
 const EXIT_CONFIG: u8 = 1;
 const EXIT_DECLINED: u8 = 2;
+const EXIT_FINDINGS: u8 = 4;
+const EXIT_INCOMPLETE: u8 = 5;
 /// Ctrl+C: 128 + SIGINT. La escritura atómica del reporte garantiza que no queda uno parcial.
 const EXIT_INTERRUPTED: i32 = 130;
 
@@ -56,6 +65,55 @@ struct Cli {
 enum Command {
     /// Corre el catálogo contra un target autorizado y genera el reporte
     Scan(ScanArgs),
+    /// Mide precisión/recall del triaje contra el fixture expected.toml (no valida targets.toml)
+    Eval(EvalArgs),
+}
+
+#[derive(Args)]
+struct EvalArgs {
+    #[arg(long, default_value = "expected.toml")]
+    expected: PathBuf,
+    /// Además de stdout, escribe el reporte (atómico) en esta ruta
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[command(flatten)]
+    llm: LlmArgs,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum FailOnSeverity {
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+impl From<FailOnSeverity> for Severity {
+    fn from(s: FailOnSeverity) -> Self {
+        match s {
+            FailOnSeverity::Low => Severity::Low,
+            FailOnSeverity::Medium => Severity::Medium,
+            FailOnSeverity::High => Severity::High,
+            FailOnSeverity::Critical => Severity::Critical,
+        }
+    }
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum Format {
+    Md,
+    Json,
+    Sarif,
+}
+
+impl Format {
+    fn default_report(self) -> &'static str {
+        match self {
+            Format::Md => "reporte.md",
+            Format::Json => "reporte.json",
+            Format::Sarif => "reporte.sarif",
+        }
+    }
 }
 
 #[derive(Args)]
@@ -69,36 +127,77 @@ struct ScanArgs {
     /// Salta la confirmación interactiva
     #[arg(long)]
     yes: bool,
-    #[arg(long, default_value = "targets.toml")]
-    targets: PathBuf,
-    #[arg(long, default_value = "catalog.toml")]
-    catalog: PathBuf,
-    #[arg(long, default_value = "reporte.md")]
-    report: PathBuf,
-    /// Comando del LLM (prompt por stdin, respuesta por stdout), p. ej. `claude -p`
-    #[arg(long, env = "CENTINELA_LLM_CMD", conflicts_with_all = ["llm_url", "llm_model"])]
+    /// Por defecto `targets.toml` (o env CENTINELA_TARGETS, o [paths] de centinela.toml)
+    #[arg(long)]
+    targets: Option<PathBuf>,
+    /// Por defecto `catalog.toml` (o env CENTINELA_CATALOG, o [paths])
+    #[arg(long)]
+    catalog: Option<PathBuf>,
+    /// Por defecto `reporte.md`, `reporte.json` o `reporte.sarif` según --format (o env CENTINELA_REPORT, o [paths])
+    #[arg(long)]
+    report: Option<PathBuf>,
+    /// Formato del reporte: md (humanos), json o sarif 2.1.0 (CI)
+    #[arg(long, value_enum, default_value = "md")]
+    format: Format,
+    /// Compara con un reporte JSON anterior (centinela.report/1) del mismo target
+    #[arg(long)]
+    baseline: Option<PathBuf>,
+    #[command(flatten)]
+    llm: LlmArgs,
+    /// Código de salida 4 si hay hallazgos (o 5 si hay pruebas incompletas) con severidad >= umbral
+    #[arg(long, value_enum)]
+    fail_on: Option<FailOnSeverity>,
+    /// Con --fail-on, permite que un veredicto likely_fp del LLM descarte el hallazgo del fallo de CI
+    #[arg(long, requires = "fail_on")]
+    trust_llm_fp: bool,
+}
+
+/// Selección de backend LLM compartida por `scan` y `eval`. Precedencia: flag > env > centinela.toml.
+#[derive(Args)]
+struct LlmArgs {
+    /// Preset de solo texto (sin herramientas): `claude` u `ollama:<modelo>` (env CENTINELA_LLM)
+    #[arg(long = "llm", conflicts_with_all = ["llm_cmd", "llm_url", "llm_model"])]
+    preset: Option<String>,
+    /// Comando del LLM (prompt por stdin, respuesta por stdout), p. ej. `claude -p` (env CENTINELA_LLM_CMD)
+    #[arg(long, conflicts_with_all = ["llm_url", "llm_model"])]
     llm_cmd: Option<String>,
     /// Endpoint compatible con OpenAI /v1/chat/completions (requiere --llm-model)
     #[arg(long, requires = "llm_model")]
     llm_url: Option<String>,
     #[arg(long, requires = "llm_url")]
     llm_model: Option<String>,
+    /// Archivo de configuración (por defecto `centinela.toml` en el cwd, si existe)
+    #[arg(long)]
+    config: Option<PathBuf>,
 }
 
-impl ScanArgs {
+fn env_var(k: &str) -> Option<String> {
+    std::env::var(k).ok()
+}
+
+fn config_err(e: impl fmt::Display) -> CliError {
+    CliError::new(EXIT_CONFIG, e)
+}
+
+impl LlmArgs {
     /// `None` = sin LLM configurado (no es error). La key HTTP es opcional y solo viene del entorno.
-    fn backend(&self) -> Option<Backend> {
-        match (&self.llm_cmd, &self.llm_url, &self.llm_model) {
-            (Some(c), _, _) if !c.trim().is_empty() => Some(Backend::Cmd(c.clone())),
-            (_, Some(url), Some(model)) => Some(Backend::Http {
-                url: url.clone(),
-                model: model.clone(),
-                key: std::env::var("CENTINELA_LLM_KEY")
-                    .ok()
-                    .filter(|k| !k.is_empty()),
-            }),
-            _ => None,
-        }
+    fn backend(&self, file: &settings::FileConfig) -> Result<Option<Backend>, CliError> {
+        let flags = settings::LlmFlags {
+            preset: self.preset.as_deref(),
+            cmd: self.llm_cmd.as_deref(),
+            url: self.llm_url.as_deref(),
+            model: self.llm_model.as_deref(),
+        };
+        let choice = settings::resolve_llm(&flags, &env_var, file).map_err(config_err)?;
+        Ok(choice.map(|c| match c {
+            settings::LlmChoice::Preset(cmd) => Backend::Preset(cmd),
+            settings::LlmChoice::Cmd(cmd) => Backend::Cmd(cmd),
+            settings::LlmChoice::Http { url, model } => Backend::Http {
+                url,
+                model,
+                key: env_var("CENTINELA_LLM_KEY").filter(|k| !k.is_empty()),
+            },
+        }))
     }
 }
 
@@ -125,6 +224,7 @@ fn main() -> ExitCode {
     }
     let result = match cli.command {
         Command::Scan(args) => scan(&args),
+        Command::Eval(args) => run_eval(&args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -136,21 +236,52 @@ fn main() -> ExitCode {
 }
 
 fn scan(args: &ScanArgs) -> Result<(), CliError> {
-    let targets_src = std::fs::read_to_string(&args.targets).map_err(|e| {
+    // La configuración se resuelve entera antes de tocar nada: un error aquí es exit 1 sin requests.
+    let file = settings::load(args.llm.config.as_deref()).map_err(config_err)?;
+    let backend = args.llm.backend(&file)?;
+    let from_file = file.paths.as_ref();
+    let path_of = |flag: &Option<PathBuf>, key, file: Option<&PathBuf>, default| {
+        settings::resolve_path(
+            flag.as_deref(),
+            key,
+            &env_var,
+            file.map(PathBuf::as_path),
+            default,
+        )
+    };
+    let targets_path = path_of(
+        &args.targets,
+        "CENTINELA_TARGETS",
+        from_file.and_then(|p| p.targets.as_ref()),
+        "targets.toml",
+    );
+    let catalog_path = path_of(
+        &args.catalog,
+        "CENTINELA_CATALOG",
+        from_file.and_then(|p| p.catalog.as_ref()),
+        "catalog.toml",
+    );
+    let report_path = path_of(
+        &args.report,
+        "CENTINELA_REPORT",
+        from_file.and_then(|p| p.report.as_ref()),
+        args.format.default_report(),
+    );
+    let targets_src = std::fs::read_to_string(&targets_path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             CliError::new(
                 EXIT_CONFIG,
                 format!(
                     "no existe {}: créalo (fuera de git) con un [[target]] que declare url y owner = true, o indica otra ruta con --targets",
-                    args.targets.display()
+                    targets_path.display()
                 ),
             )
         } else {
-            CliError::new(EXIT_CONFIG, format!("no se pudo leer {}: {e}", args.targets.display()))
+            CliError::new(EXIT_CONFIG, format!("no se pudo leer {}: {e}", targets_path.display()))
         }
     })?;
     let targets = config::load_targets(&targets_src)
-        .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", args.targets.display())))?;
+        .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?;
     let wanted = args.target.trim_end_matches('/');
     let target: &Target = targets
         .targets
@@ -163,18 +294,38 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
             )
         })?;
 
-    let catalog_src = std::fs::read_to_string(&args.catalog).map_err(|e| {
+    // El baseline se lee y valida entero antes de resolver DNS o mandar nada (y antes de escribir
+    // el reporte, que puede ser el mismo archivo).
+    let fingerprint = config::target_fingerprint(target);
+    let baseline = args
+        .baseline
+        .as_deref()
+        .map(|path| {
+            let b = baseline::load(path)?;
+            b.check_target(&target.url)?;
+            Ok(b)
+        })
+        .transpose()
+        .map_err(|e: baseline::BaselineError| config_err(e))?;
+
+    let catalog_src = std::fs::read_to_string(&catalog_path).map_err(|e| {
         CliError::new(
             EXIT_CONFIG,
-            format!("no se pudo leer {}: {e}", args.catalog.display()),
+            format!("no se pudo leer {}: {e}", catalog_path.display()),
         )
     })?;
     let catalog: Catalog = config::load_catalog(&catalog_src)
-        .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", args.catalog.display())))?;
+        .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", catalog_path.display())))?;
+
+    config::validate_path_overrides(target, &catalog)
+        .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?;
 
     let addr = runner::resolve_target(target).map_err(|e| CliError::new(EXIT_CONFIG, e))?;
 
-    print_plan(args, target, addr, &catalog);
+    print_plan(&targets_path, target, addr, &catalog);
+    if let (Some(path), Some(b)) = (&args.baseline, &baseline) {
+        print_baseline(path, b, &fingerprint);
+    }
     if args.dry_run {
         println!("--dry-run: no se mandó ningún request.");
         return Ok(());
@@ -185,11 +336,21 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         .format(&Rfc3339)
         .map_err(|e| CliError::new(EXIT_CONFIG, format!("no se pudo formatear la hora: {e}")))?;
     println!("Ejecutando {} prueba(s)...", catalog.tests.len());
-    let findings = runner::run(&catalog, target, addr, &now);
-    print_progress(&findings);
+    let total = catalog.tests.len();
+    let findings = runner::run(&catalog, target, addr, &now, &mut |f| {
+        print_progress(f, total);
+    });
 
+    if matches!(backend, Some(Backend::Preset(_))) {
+        println!(
+            "Aviso: preset LLM en modo solo texto (sin herramientas): la evidencia del target no puede disparar acciones."
+        );
+    }
+    let comparison = baseline
+        .as_ref()
+        .map(|b| b.compare(&findings, &fingerprint));
     #[allow(unused_mut)] // solo se muta en debug (hook de test)
-    let (mut outcome, llm_failure) = triage_findings(&findings, args.backend().as_ref());
+    let (mut outcome, llm_failure) = triage_findings(&findings, backend.as_ref());
     #[cfg(debug_assertions)]
     if std::env::var("CENTINELA_TEST_FORCE_ID_MISMATCH").as_deref() == Ok("1") {
         outcome.verdicts.pop(); // simula un bug de merge: solo para el test de exit 3
@@ -204,12 +365,34 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     }
 
     let writer = AtomicFileWriter {
-        path: args.report.clone(),
+        path: report_path.clone(),
     };
     triage::publish(
         &findings,
         &outcome.verdicts,
-        || render_report(&findings, &outcome.verdicts),
+        || match args.format {
+            Format::Md => {
+                let mut md = render_report(&findings, &outcome.verdicts);
+                if let Some(c) = &comparison {
+                    md.push_str(&render_comparison(c));
+                }
+                md
+            }
+            Format::Json => render_json_with(
+                &findings,
+                &outcome.verdicts,
+                &target.url,
+                &fingerprint,
+                &now,
+                comparison.as_ref(),
+            ),
+            Format::Sarif => render_sarif_with(
+                &findings,
+                &outcome.verdicts,
+                &target.url,
+                comparison.as_ref(),
+            ),
+        },
         &|content| writer.write_report(content),
     )
     .map_err(|e| CliError::new(e.exit_code() as u8, e))?;
@@ -222,27 +405,113 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         );
     }
     println!("{}", summary(&findings, &outcome.verdicts));
-    println!("Reporte: {}", args.report.display());
+    if let Some(c) = &comparison {
+        println!("{}", c.summary());
+    }
+    println!("Reporte: {}", report_path.display());
+
+    if let Some(threshold) = args.fail_on {
+        let min_sev: Severity = threshold.into();
+        let has_findings = findings.iter().any(|f| {
+            f.severity >= min_sev
+                && f.status == Status::Ran
+                && runner::is_vulnerable(&f.evidence)
+                && !(args.trust_llm_fp
+                    && outcome.verdicts.iter().any(|v| {
+                        v.finding_id == f.id
+                            && v.label == Label::LikelyFp
+                            && v.source == Source::Llm
+                    }))
+        });
+        if has_findings {
+            return Err(CliError::new(
+                EXIT_FINDINGS,
+                format!(
+                    "se encontraron hallazgos con severidad >= {}",
+                    severity_text(Severity::from(threshold))
+                ),
+            ));
+        }
+        let has_incomplete = findings.iter().any(|f| {
+            f.severity >= min_sev && matches!(f.status, Status::TimedOut(_) | Status::Degraded(_))
+        });
+        if has_incomplete {
+            return Err(CliError::new(
+                EXIT_INCOMPLETE,
+                format!(
+                    "el escaneo quedó incompleto para pruebas con severidad >= {}",
+                    severity_text(Severity::from(threshold))
+                ),
+            ));
+        }
+    }
+
     Ok(())
 }
 
-fn print_plan(args: &ScanArgs, target: &Target, addr: std::net::SocketAddr, catalog: &Catalog) {
+fn run_eval(args: &EvalArgs) -> Result<(), CliError> {
+    let src = std::fs::read_to_string(&args.expected).map_err(|e| {
+        CliError::new(
+            EXIT_CONFIG,
+            format!("no se pudo leer {}: {e}", args.expected.display()),
+        )
+    })?;
+    let fixture = eval::load(&src)
+        .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", args.expected.display())))?;
+    let file = settings::load(args.llm.config.as_deref()).map_err(config_err)?;
+    let backend = args.llm.backend(&file)?.ok_or_else(|| {
+        CliError::new(
+            EXIT_CONFIG,
+            "eval requiere un LLM: usa --llm, --llm-cmd o --llm-url con --llm-model (o [llm] en centinela.toml)",
+        )
+    })?;
+    println!("Evaluando el holdout con 1 llamada al LLM...");
+    let evaluation = eval::run(&fixture, Some(&backend), llm_timeout())
+        .map_err(|e| CliError::new(EXIT_CONFIG, e))?;
+    let report = eval::render(&evaluation).map_err(|e| CliError::new(EXIT_CONFIG, e))?;
+    if let Some(path) = &args.out {
+        AtomicFileWriter { path: path.clone() }
+            .write_report(&report)
+            .map_err(|e| {
+                CliError::new(
+                    EXIT_CONFIG,
+                    format!("no se pudo escribir {}: {e}", path.display()),
+                )
+            })?;
+    }
+    println!("{report}");
+    Ok(())
+}
+
+fn print_plan(targets_path: &Path, target: &Target, addr: std::net::SocketAddr, catalog: &Catalog) {
     println!("Target: {}", target.url);
     println!(
         "Autorizado por {} (owner = true); IP fijada para toda la corrida: {}",
-        args.targets.display(),
+        targets_path.display(),
         addr.ip()
+    );
+    println!(
+        "Huella de la lista blanca: {}",
+        config::target_fingerprint(target)
     );
     println!("Pruebas:");
     for (i, t) in catalog.tests.iter().enumerate() {
-        let path = t
-            .path
-            .as_deref()
-            .or(t.path_template.as_deref())
-            .unwrap_or("-");
+        let shown = |t: &config::TestDef| {
+            t.path
+                .as_deref()
+                .or(t.path_template.as_deref())
+                .unwrap_or("-")
+                .to_string()
+        };
+        let path = shown(&runner::with_path_override(target, t));
         let note = if t.enabled { "" } else { " [deshabilitada]" };
+        let over = if target.paths.contains_key(&t.id) {
+            format!(" [override de ruta; catálogo: {}]", shown(t))
+        } else {
+            String::new()
+        };
         println!(
-            "  [{}/{}] {} ({} {}){note}",
+            "  [{}/{}] {} ({} {}){over}{note}",
             i + 1,
             catalog.tests.len(),
             t.id,
@@ -252,12 +521,45 @@ fn print_plan(args: &ScanArgs, target: &Target, addr: std::net::SocketAddr, cata
     }
 }
 
+/// Fecha y huella del baseline ya están validadas (RFC 3339 y 12 hexadecimales).
+fn print_baseline(path: &Path, baseline: &Baseline, fingerprint: &str) {
+    match &baseline.generated_at {
+        Some(date) => println!("Baseline: {} (generado {date})", path.display()),
+        None => println!("Baseline: {}", path.display()),
+    }
+    if baseline.fingerprint != fingerprint {
+        println!(
+            "Aviso: la lista blanca cambió desde el baseline (huella del baseline {}, actual {fingerprint}).",
+            baseline.fingerprint
+        );
+    }
+}
+
+/// Rechaza salvo que stdin y stderr sean ambos terminales.
+fn must_refuse(stdin_tty: bool, stderr_tty: bool) -> bool {
+    !(stdin_tty && stderr_tty)
+}
+
+/// Etiqueta de progreso de una prueba `Ran` según el prefijo de su evidencia.
+fn progress_label(evidence: &str) -> &'static str {
+    if runner::is_vulnerable(evidence) {
+        "VULNERABLE"
+    } else if evidence.starts_with("OK") {
+        "OK"
+    } else {
+        "Ran"
+    }
+}
+
 /// Sin TTY y sin --yes no se asume consentimiento.
 fn confirm(yes: bool) -> Result<(), CliError> {
     if yes {
         return Ok(());
     }
-    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+    if must_refuse(
+        std::io::stdin().is_terminal(),
+        std::io::stderr().is_terminal(),
+    ) {
         return Err(CliError::new(
             EXIT_DECLINED,
             "sin terminal interactiva y sin --yes: no se manda ningún request",
@@ -277,30 +579,26 @@ fn confirm(yes: bool) -> Result<(), CliError> {
     }
 }
 
-fn print_progress(findings: &[Finding]) {
-    let total = findings.len();
-    for (i, f) in findings.iter().enumerate() {
-        let outcome = match &f.status {
-            Status::Ran if f.evidence.starts_with("VULNERABLE") => "VULNERABLE".to_owned(),
-            Status::Ran if f.evidence.starts_with("OK") => "OK".to_owned(),
-            Status::Ran => "Ran".to_owned(),
-            Status::NotRun(r) => format!("NotRun ({r})"),
-            Status::TimedOut(r) => format!("TimedOut ({r})"),
-            Status::Degraded(r) => format!("Degraded ({r})"),
-        };
-        println!(
-            "[{}/{}] {}... {}",
-            i + 1,
-            total,
-            strip_ansi(&f.test_id),
-            strip_ansi(&outcome)
-        );
-    }
+/// Una línea por prueba, impresa al terminar; el flush evita que el buffer de stdout la retrase.
+fn print_progress(f: &Finding, total: usize) {
+    let outcome = match &f.status {
+        Status::Ran => progress_label(&f.evidence).to_owned(),
+        Status::NotRun(r) => format!("NotRun ({r})"),
+        Status::TimedOut(r) => format!("TimedOut ({r})"),
+        Status::Degraded(r) => format!("Degraded ({r})"),
+    };
+    println!(
+        "[{}/{}] {}... {}",
+        f.order + 1,
+        total,
+        strip_ansi(&f.test_id),
+        strip_ansi(&outcome)
+    );
+    let _ = std::io::stdout().flush();
 }
 
-/// Triaje en una llamada. Devuelve el merge y, si el LLM no se pudo usar por red/clave/timeout,
-/// la causa. ponytail: `triage::merge` marca todo error como Degraded(Invalid); aquí se reetiqueta
-/// a LlmUnavailable cuando el fallo fue de transporte, sin tocar triage.rs.
+/// Triaje en una llamada. Devuelve el merge y, si el LLM no se pudo usar, la causa.
+/// `merge` decide la etiqueta (transporte vs respuesta inválida).
 fn triage_findings(
     findings: &[Finding],
     backend: Option<&Backend>,
@@ -318,24 +616,11 @@ fn triage_findings(
             );
         }
     }
-    match llm::call_triage(backend, &request, llm_timeout()) {
-        Ok(text) => {
-            let parsed = triage::parse_llm_response(&text);
-            let why = parsed.as_ref().err().map(|e| e.to_string());
-            (triage::merge(findings, parsed), why)
-        }
-        Err(e) => {
-            let why = e.to_string();
-            let mut outcome = triage::merge(findings, Err(TriageError::Parse(why.clone())));
-            for v in &mut outcome.verdicts {
-                if v.source == Source::Degraded(DegradedReason::Invalid) {
-                    v.source = Source::LlmUnavailable;
-                    v.rationale = format!("triaje no disponible: {why}");
-                }
-            }
-            (outcome, Some(why))
-        }
-    }
+    let llm = llm::call_triage(backend, &request, llm_timeout())
+        .map_err(LlmFailure::from)
+        .and_then(|text| triage::parse_llm_result(&text));
+    let why = llm.as_ref().err().map(|f| f.reason().to_owned());
+    (triage::merge(findings, llm), why)
 }
 
 fn summary(findings: &[Finding], verdicts: &[Verdict]) -> String {
@@ -384,6 +669,8 @@ mod tests {
             request: String::new(),
             response: String::new(),
             evidence: String::new(),
+            fix: None,
+            reference: None,
         }
     }
 
@@ -416,5 +703,51 @@ mod tests {
             summary(&findings, &verdicts),
             "1 confirmed, 1 needs_review, 1 likely_fp, 1 NotRun, 1 TimedOut"
         );
+    }
+
+    #[test]
+    fn must_refuse_only_when_both_streams_are_tty() {
+        assert!(!must_refuse(true, true));
+    }
+
+    #[test]
+    fn must_refuse_when_stdin_is_not_tty() {
+        assert!(must_refuse(true, false));
+    }
+
+    #[test]
+    fn must_refuse_when_stderr_is_not_tty() {
+        assert!(must_refuse(false, true));
+    }
+
+    #[test]
+    fn must_refuse_when_neither_stream_is_tty() {
+        assert!(must_refuse(false, false));
+    }
+
+    #[test]
+    fn progress_label_reads_vulnerable_prefix() {
+        assert_eq!(progress_label("VULNERABLE: x"), "VULNERABLE");
+    }
+
+    #[test]
+    fn progress_label_reads_ok_prefix() {
+        assert_eq!(progress_label("OK: x"), "OK");
+    }
+
+    #[test]
+    fn progress_label_defaults_to_ran_without_prefix() {
+        assert_eq!(progress_label("otra cosa"), "Ran");
+    }
+
+    #[test]
+    fn progress_label_empty_evidence_is_ran() {
+        assert_eq!(progress_label(""), "Ran");
+    }
+
+    #[test]
+    fn progress_label_requires_prefix_at_start() {
+        assert_eq!(progress_label("x VULNERABLE: y"), "Ran");
+        assert_eq!(progress_label("x OK: y"), "Ran");
     }
 }

@@ -1,0 +1,27 @@
+# targets.example.toml — Lista blanca de objetivos de ejemplo para centinela.
+# Copia este archivo a targets.toml (mantenlo FUERA de control de versiones).
+
+[[target]]
+url = "http://127.0.0.1:3000"
+owner = true
+allowed_methods = ["GET", "OPTIONS"]
+allow_private = true  # Requerido explícitamente para targets en loopback/IP privada
+
+# Rutas propias de este target (opcional): sustituyen la ruta de una prueba del catálogo.
+# Una plantilla debe conservar {id}; exposed-files no admite override.
+# [target.paths]
+# auth-bypass-admin = "/panel"
+# idor-second-identity = "/v1/orders/{id}"
+
+# Autenticación para pruebas que requieren dos identidades (ej. idor-second-identity)
+[target.auth.identity_a]
+type = "bearer"
+value = "demo_token_alice"
+resource_id = "1"
+label = "Alice"
+
+[target.auth.identity_b]
+type = "bearer"
+value = "demo_token_bob"
+resource_id = "2"
+label = "Bob"

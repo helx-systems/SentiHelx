@@ -1,0 +1,369 @@
+//! `centinela.toml` opcional y resolución de la configuración del operador (issue #13).
+//! Precedencia por nivel completo: flag > entorno > archivo > default. La key HTTP NO vive aquí:
+//! solo por `CENTINELA_LLM_KEY` (el archivo que la lleve se rechaza).
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use crate::llm::{preset_command, PresetError};
+
+pub const DEFAULT_CONFIG: &str = "centinela.toml";
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileConfig {
+    pub llm: Option<LlmSection>,
+    pub paths: Option<PathsSection>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmSection {
+    preset: Option<String>,
+    cmd: Option<String>,
+    url: Option<String>,
+    model: Option<String>,
+    /// Solo existe para rechazarlo con un mensaje claro; nunca se lee su valor.
+    key: Option<toml::Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathsSection {
+    pub targets: Option<PathBuf>,
+    pub catalog: Option<PathBuf>,
+    pub report: Option<PathBuf>,
+}
+
+/// Backend elegido, ya validado. `Preset` trae el comando expandido.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LlmChoice {
+    Preset(String),
+    Cmd(String),
+    Http { url: String, model: String },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SettingsError {
+    Read { path: String, msg: String },
+    Toml { path: String, msg: String },
+    KeyInFile,
+    Blank(&'static str),
+    UrlModelPair,
+    Conflict,
+    EmptyLlmSection,
+    Preset(PresetError),
+}
+
+impl fmt::Display for SettingsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read { path, msg } => write!(f, "no se pudo leer {path}: {msg}"),
+            Self::Toml { path, msg } => write!(f, "{path}: {msg}"),
+            Self::KeyInFile => write!(
+                f,
+                "[llm] no admite `key`: la clave API va solo en la variable de entorno CENTINELA_LLM_KEY"
+            ),
+            Self::Blank(what) => write!(f, "{what} está vacío"),
+            Self::UrlModelPair => write!(f, "url y model van juntos (url requiere model y al revés)"),
+            Self::Conflict => write!(
+                f,
+                "elige exactamente un backend LLM: preset, cmd, o url + model (son excluyentes)"
+            ),
+            Self::EmptyLlmSection => write!(
+                f,
+                "[llm] sin backend: define exactamente uno de preset, cmd, o url + model"
+            ),
+            Self::Preset(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for SettingsError {}
+
+impl From<PresetError> for SettingsError {
+    fn from(e: PresetError) -> Self {
+        Self::Preset(e)
+    }
+}
+
+fn parse(src: &str, path: &str) -> Result<FileConfig, SettingsError> {
+    let cfg: FileConfig = toml::from_str(src).map_err(|e| SettingsError::Toml {
+        path: path.to_owned(),
+        msg: crate::config::toml_err(e).to_string(),
+    })?;
+    if cfg.llm.as_ref().is_some_and(|l| l.key.is_some()) {
+        return Err(SettingsError::KeyInFile);
+    }
+    Ok(cfg)
+}
+
+/// `explicit` (`--config`) debe existir; sin él, `centinela.toml` del cwd es opcional.
+pub fn load(explicit: Option<&Path>) -> Result<FileConfig, SettingsError> {
+    let path = explicit.unwrap_or(Path::new(DEFAULT_CONFIG));
+    match std::fs::read_to_string(path) {
+        Ok(src) => parse(&src, &path.display().to_string()),
+        Err(e) if explicit.is_none() && e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(FileConfig::default())
+        }
+        Err(e) => Err(SettingsError::Read {
+            path: path.display().to_string(),
+            msg: e.to_string(),
+        }),
+    }
+}
+
+/// Valida un nivel (flags, entorno o archivo): como mucho un backend, sin valores en blanco.
+/// `None` = ese nivel no eligió nada.
+fn choose(
+    preset: Option<&str>,
+    cmd: Option<&str>,
+    url: Option<&str>,
+    model: Option<&str>,
+) -> Result<Option<LlmChoice>, SettingsError> {
+    for (name, v) in [
+        ("preset", preset),
+        ("cmd", cmd),
+        ("url", url),
+        ("model", model),
+    ] {
+        if v.is_some_and(|s| s.trim().is_empty()) {
+            return Err(SettingsError::Blank(name));
+        }
+    }
+    if url.is_some() != model.is_some() {
+        return Err(SettingsError::UrlModelPair);
+    }
+    let picked = [preset.is_some(), cmd.is_some(), url.is_some()];
+    if picked.iter().filter(|p| **p).count() > 1 {
+        return Err(SettingsError::Conflict);
+    }
+    Ok(match (preset, cmd, url, model) {
+        (Some(p), ..) => Some(LlmChoice::Preset(preset_command(p)?)),
+        (_, Some(c), ..) => Some(LlmChoice::Cmd(c.to_owned())),
+        (_, _, Some(u), Some(m)) => Some(LlmChoice::Http {
+            url: u.to_owned(),
+            model: m.to_owned(),
+        }),
+        _ => None,
+    })
+}
+
+/// Valores de los flags `--llm`, `--llm-cmd`, `--llm-url`, `--llm-model`.
+pub struct LlmFlags<'a> {
+    pub preset: Option<&'a str>,
+    pub cmd: Option<&'a str>,
+    pub url: Option<&'a str>,
+    pub model: Option<&'a str>,
+}
+
+/// Flag > entorno (`CENTINELA_LLM`, `CENTINELA_LLM_CMD`) > archivo. Variables vacías cuentan como ausentes.
+pub fn resolve_llm(
+    flags: &LlmFlags,
+    env: &dyn Fn(&str) -> Option<String>,
+    file: &FileConfig,
+) -> Result<Option<LlmChoice>, SettingsError> {
+    if let Some(c) = choose(flags.preset, flags.cmd, flags.url, flags.model)? {
+        return Ok(Some(c));
+    }
+    let var = |k: &str| env(k).filter(|v| !v.is_empty());
+    if let Some(c) = choose(
+        var("CENTINELA_LLM").as_deref(),
+        var("CENTINELA_LLM_CMD").as_deref(),
+        None,
+        None,
+    )? {
+        return Ok(Some(c));
+    }
+    match &file.llm {
+        None => Ok(None),
+        Some(l) => choose(
+            l.preset.as_deref(),
+            l.cmd.as_deref(),
+            l.url.as_deref(),
+            l.model.as_deref(),
+        )?
+        .map(Some)
+        .ok_or(SettingsError::EmptyLlmSection),
+    }
+}
+
+/// Flag > entorno > archivo > default.
+pub fn resolve_path(
+    flag: Option<&Path>,
+    env_key: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+    file: Option<&Path>,
+    default: &str,
+) -> PathBuf {
+    flag.map(Path::to_path_buf)
+        .or_else(|| env(env_key).filter(|v| !v.is_empty()).map(PathBuf::from))
+        .or_else(|| file.map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from(default))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let m: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |k| m.get(k).cloned()
+    }
+
+    const NO_FLAGS: LlmFlags = LlmFlags {
+        preset: None,
+        cmd: None,
+        url: None,
+        model: None,
+    };
+
+    fn file(src: &str) -> FileConfig {
+        parse(src, "t.toml").unwrap()
+    }
+
+    #[test]
+    fn llm_precedence_flag_over_env_over_file_over_default() {
+        let f = file("[llm]\ncmd = \"from-file\"");
+        let e = env_of(&[("CENTINELA_LLM_CMD", "from-env")]);
+        let flags = LlmFlags {
+            cmd: Some("from-flag"),
+            ..NO_FLAGS
+        };
+        let got = |flags: &LlmFlags, e: &dyn Fn(&str) -> Option<String>, f: &FileConfig| {
+            resolve_llm(flags, e, f).unwrap()
+        };
+        assert_eq!(
+            got(&flags, &e, &f),
+            Some(LlmChoice::Cmd("from-flag".into()))
+        );
+        assert_eq!(
+            got(&NO_FLAGS, &e, &f),
+            Some(LlmChoice::Cmd("from-env".into()))
+        );
+        assert_eq!(
+            got(&NO_FLAGS, &env_of(&[]), &f),
+            Some(LlmChoice::Cmd("from-file".into()))
+        );
+        assert_eq!(got(&NO_FLAGS, &env_of(&[]), &FileConfig::default()), None);
+    }
+
+    #[test]
+    fn flag_preset_beats_env_cmd_and_env_preset_beats_file() {
+        let flags = LlmFlags {
+            preset: Some("claude"),
+            ..NO_FLAGS
+        };
+        let e = env_of(&[("CENTINELA_LLM_CMD", "x")]);
+        assert_eq!(
+            resolve_llm(&flags, &e, &FileConfig::default()).unwrap(),
+            Some(LlmChoice::Preset("claude -p --tools \"\"".into()))
+        );
+        let e = env_of(&[("CENTINELA_LLM", "ollama:m1")]);
+        let f = file("[llm]\ncmd = \"from-file\"");
+        assert_eq!(
+            resolve_llm(&NO_FLAGS, &e, &f).unwrap(),
+            Some(LlmChoice::Preset("ollama run m1".into()))
+        );
+    }
+
+    #[test]
+    fn empty_env_var_counts_as_absent() {
+        let e = env_of(&[("CENTINELA_LLM_CMD", "")]);
+        let f = file("[llm]\ncmd = \"from-file\"");
+        assert_eq!(
+            resolve_llm(&NO_FLAGS, &e, &f).unwrap(),
+            Some(LlmChoice::Cmd("from-file".into()))
+        );
+    }
+
+    #[test]
+    fn paths_precedence_in_four_levels() {
+        let e = env_of(&[("CENTINELA_REPORT", "env.md")]);
+        let none = env_of(&[]);
+        let flag = Path::new("flag.md");
+        let from_file = Path::new("file.md");
+        let r = |fl, e: &dyn Fn(&str) -> Option<String>, fi| {
+            resolve_path(fl, "CENTINELA_REPORT", e, fi, "reporte.md")
+        };
+        assert_eq!(r(Some(flag), &e, Some(from_file)), PathBuf::from("flag.md"));
+        assert_eq!(r(None, &e, Some(from_file)), PathBuf::from("env.md"));
+        assert_eq!(r(None, &none, Some(from_file)), PathBuf::from("file.md"));
+        assert_eq!(r(None, &none, None), PathBuf::from("reporte.md"));
+    }
+
+    #[test]
+    fn file_with_unknown_field_is_rejected() {
+        for src in [
+            "bogus = 1",
+            "[llm]\ncmd = \"x\"\nextra = 1",
+            "[paths]\ntarget = \"x\"",
+        ] {
+            assert!(
+                matches!(parse(src, "t.toml"), Err(SettingsError::Toml { .. })),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn file_with_key_is_rejected_with_clear_message() {
+        let e = parse(
+            "[llm]\nurl = \"u\"\nmodel = \"m\"\nkey = \"secreto-123\"",
+            "t.toml",
+        )
+        .unwrap_err();
+        assert_eq!(e, SettingsError::KeyInFile);
+        let msg = e.to_string();
+        assert!(msg.contains("CENTINELA_LLM_KEY") && !msg.contains("secreto-123"));
+    }
+
+    #[test]
+    fn invalid_llm_choices_are_errors() {
+        let bad = |src: &str| resolve_llm(&NO_FLAGS, &env_of(&[]), &file(src)).unwrap_err();
+        assert_eq!(bad("[llm]"), SettingsError::EmptyLlmSection);
+        assert_eq!(
+            bad("[llm]\npreset = \"claude\"\ncmd = \"x\""),
+            SettingsError::Conflict
+        );
+        assert_eq!(bad("[llm]\nurl = \"u\""), SettingsError::UrlModelPair);
+        assert_eq!(bad("[llm]\ncmd = \" \""), SettingsError::Blank("cmd"));
+        assert!(matches!(
+            bad("[llm]\npreset = \"ollama:a b\""),
+            SettingsError::Preset(PresetError::BadModel(_))
+        ));
+        let e = env_of(&[("CENTINELA_LLM", "claude"), ("CENTINELA_LLM_CMD", "x")]);
+        assert_eq!(
+            resolve_llm(&NO_FLAGS, &e, &FileConfig::default()).unwrap_err(),
+            SettingsError::Conflict
+        );
+    }
+
+    #[test]
+    fn http_choice_from_file() {
+        let f = file("[llm]\nurl = \"http://h/v1\"\nmodel = \"m\"");
+        assert_eq!(
+            resolve_llm(&NO_FLAGS, &env_of(&[]), &f).unwrap(),
+            Some(LlmChoice::Http {
+                url: "http://h/v1".into(),
+                model: "m".into()
+            })
+        );
+    }
+
+    #[test]
+    fn explicit_missing_config_is_an_error() {
+        let d = tempfile::tempdir().unwrap();
+        let missing = d.path().join("nope.toml");
+        assert!(matches!(
+            load(Some(&missing)),
+            Err(SettingsError::Read { .. })
+        ));
+    }
+}

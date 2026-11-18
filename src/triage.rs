@@ -7,6 +7,7 @@ use std::fmt;
 
 use serde_json::json;
 
+use crate::llm::LlmError;
 use crate::types::{
     DegradedReason, Finding, Label, LlmResponse, LlmVerdict, Source, Status, Verdict,
 };
@@ -52,6 +53,35 @@ impl fmt::Display for TriageError {
 
 impl std::error::Error for TriageError {}
 
+/// Por qué no hay veredictos del LLM; decide la etiqueta de origen en `merge`.
+#[derive(Debug)]
+pub enum LlmFailure {
+    /// No se obtuvo respuesta (red, clave, timeout, comando): `Source::LlmUnavailable`.
+    Transport(String),
+    /// Llegó una respuesta que no cumple el esquema: `Source::Degraded(Invalid)`.
+    Invalid(String),
+}
+
+impl LlmFailure {
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::Transport(m) | Self::Invalid(m) => m,
+        }
+    }
+}
+
+/// Cualquier `LlmError` es de transporte: la respuesta aún no existe.
+impl From<LlmError> for LlmFailure {
+    fn from(e: LlmError) -> Self {
+        Self::Transport(e.to_string())
+    }
+}
+
+/// Parseo del texto del LLM; un fallo de esquema es respuesta inválida.
+pub fn parse_llm_result(raw: &str) -> Result<Vec<LlmVerdict>, LlmFailure> {
+    parse_llm_response(raw).map_err(|e| LlmFailure::Invalid(e.to_string()))
+}
+
 #[derive(Debug)]
 pub struct MergeOutcome {
     pub verdicts: Vec<Verdict>,
@@ -96,7 +126,7 @@ fn no_enviado_verdict(id: &str, motivo: String) -> Verdict {
 
 /// Une el scan con la respuesta del LLM. Salida: exactamente un Verdict por Finding, en orden de `order`.
 /// `Severity` nunca interviene.
-pub fn merge(findings: &[Finding], llm: Result<Vec<LlmVerdict>, TriageError>) -> MergeOutcome {
+pub fn merge(findings: &[Finding], llm: Result<Vec<LlmVerdict>, LlmFailure>) -> MergeOutcome {
     let mut ordered: Vec<&Finding> = findings.iter().collect();
     ordered.sort_by_key(|f| f.order);
 
@@ -105,8 +135,12 @@ pub fn merge(findings: &[Finding], llm: Result<Vec<LlmVerdict>, TriageError>) ->
     let scan_ids: HashSet<&str> = findings.iter().map(|f| f.id.as_str()).collect();
 
     let verdicts = match llm {
-        Err(e) => {
-            let motivo = e.to_string();
+        Err(failure) => {
+            let motivo = failure.reason();
+            let source = match failure {
+                LlmFailure::Transport(_) => Source::LlmUnavailable,
+                LlmFailure::Invalid(_) => Source::Degraded(DegradedReason::Invalid),
+            };
             ordered
                 .iter()
                 .map(|f| match motivo_no_enviado(&f.status) {
@@ -115,7 +149,7 @@ pub fn merge(findings: &[Finding], llm: Result<Vec<LlmVerdict>, TriageError>) ->
                         finding_id: f.id.clone(),
                         label: Label::NeedsReview,
                         rationale: format!("triaje no disponible: {motivo}"),
-                        source: Source::Degraded(DegradedReason::Invalid),
+                        source: source.clone(),
                     },
                 })
                 .collect()
@@ -235,6 +269,8 @@ mod tests {
             request: format!("GET /{n}"),
             response: "200 OK".into(),
             evidence: String::new(),
+            fix: None,
+            reference: None,
         }
     }
 
@@ -242,8 +278,8 @@ mod tests {
         finding(n, Status::Ran)
     }
 
-    fn llm_ok(raw: &str) -> Result<Vec<LlmVerdict>, TriageError> {
-        parse_llm_response(raw)
+    fn llm_ok(raw: &str) -> Result<Vec<LlmVerdict>, LlmFailure> {
+        parse_llm_result(raw)
     }
 
     fn ids(verdicts: &[Verdict]) -> Vec<String> {
@@ -263,8 +299,79 @@ mod tests {
                             {"finding_id":"prueba-2#1","label":"likely_fp","rationale":"no"}]}"#,
         )
         .unwrap();
-        assert_eq!(v.len(), 2);
-        assert_eq!(v[1].label, Label::LikelyFp);
+        let got: Vec<_> = v
+            .iter()
+            .map(|x| (x.finding_id.as_str(), x.label, x.rationale.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("prueba-1#1", Label::Confirmed, "ok"),
+                ("prueba-2#1", Label::LikelyFp, "no"),
+            ]
+        );
+    }
+
+    #[test]
+    fn triage_merge_happy_path_marks_every_sent_verdict_as_llm() {
+        let findings = vec![
+            ran(2),
+            finding(3, Status::NotRun("sin credencial".into())),
+            ran(1),
+        ];
+        let llm = llm_ok(
+            r#"{"verdicts":[{"finding_id":"prueba-2#1","label":"likely_fp","rationale":"dos"},
+                            {"finding_id":"prueba-1#1","label":"confirmed","rationale":"uno"}]}"#,
+        );
+        let out = merge(&findings, llm);
+        assert!(out.anomalies.is_empty());
+        let got: Vec<_> = out
+            .verdicts
+            .iter()
+            .map(|v| {
+                (
+                    v.finding_id.as_str(),
+                    v.label,
+                    v.rationale.as_str(),
+                    v.source.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("prueba-1#1", Label::Confirmed, "uno", Source::Llm),
+                ("prueba-2#1", Label::LikelyFp, "dos", Source::Llm),
+                (
+                    "prueba-3#1",
+                    Label::NeedsReview,
+                    "prueba no ejecutada: sin credencial",
+                    Source::LlmUnavailable
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn triage_error_display_es_exacto_por_variante() {
+        let parse = TriageError::Parse("campo".into());
+        assert_eq!(
+            parse.to_string(),
+            "respuesta del LLM fuera de esquema: campo"
+        );
+        let mismatch = TriageError::IdMismatch {
+            missing: vec!["a#1".into()],
+            unexpected: vec!["b#1".into(), "c#1".into()],
+        };
+        assert_eq!(
+            mismatch.to_string(),
+            r#"discrepancia de IDs tras el merge (bug): faltan ["a#1"], sobran ["b#1", "c#1"]"#
+        );
+        let io = TriageError::Io(std::io::Error::other("disco lleno"));
+        assert_eq!(
+            io.to_string(),
+            "no se pudo escribir el reporte: disco lleno"
+        );
     }
 
     #[test]
@@ -327,7 +434,7 @@ mod tests {
     #[test]
     fn triage_parse_error_degrades_all_ran_findings() {
         let findings = vec![ran(1), ran(2)];
-        let out = merge(&findings, parse_llm_response("no es json"));
+        let out = merge(&findings, parse_llm_result("no es json"));
         assert_eq!(out.verdicts.len(), 2);
         for v in &out.verdicts {
             assert_eq!(v.label, Label::NeedsReview);
@@ -336,9 +443,39 @@ mod tests {
     }
 
     #[test]
+    fn triage_transport_failure_marks_ran_findings_llm_unavailable() {
+        let findings = vec![ran(1), finding(2, Status::NotRun("x".into()))];
+        let out = merge(&findings, Err(LlmFailure::Transport("HTTP 503".into())));
+        assert_eq!(out.verdicts[0].source, Source::LlmUnavailable);
+        assert_eq!(out.verdicts[0].label, Label::NeedsReview);
+        assert!(out.verdicts[0].rationale.contains("HTTP 503"));
+        assert_eq!(out.verdicts[1].source, Source::LlmUnavailable);
+        assert!(out.verdicts[1].rationale.contains("no ejecutada"));
+    }
+
+    #[test]
+    fn triage_invalid_response_marks_ran_findings_degraded_invalid() {
+        let findings = vec![ran(1)];
+        let out = merge(&findings, Err(LlmFailure::Invalid("esquema".into())));
+        assert_eq!(
+            out.verdicts[0].source,
+            Source::Degraded(DegradedReason::Invalid)
+        );
+        assert!(out.verdicts[0].rationale.contains("esquema"));
+    }
+
+    #[test]
+    fn triage_llm_error_converts_to_transport() {
+        assert!(matches!(
+            LlmFailure::from(LlmError::Timeout),
+            LlmFailure::Transport(_)
+        ));
+    }
+
+    #[test]
     fn triage_ids_match_scan_in_every_case() {
         let findings = vec![ran(2), finding(1, Status::NotRun("x".into())), ran(3)];
-        let cases: Vec<Result<Vec<LlmVerdict>, TriageError>> = vec![
+        let cases: Vec<Result<Vec<LlmVerdict>, LlmFailure>> = vec![
             llm_ok(r#"{"verdicts":[]}"#),
             llm_ok(
                 r#"{"verdicts":[{"finding_id":"prueba-3#1","label":"confirmed","rationale":"a"},
@@ -346,7 +483,8 @@ mod tests {
                                    {"finding_id":"zzz#1","label":"confirmed","rationale":"c"},
                                    {"finding_id":"prueba-1#1","label":"confirmed","rationale":"d"}]}"#,
             ),
-            Err(TriageError::Parse("roto".into())),
+            Err(LlmFailure::Invalid("roto".into())),
+            Err(LlmFailure::Transport("sin red".into())),
         ];
         for case in cases {
             let out = merge(&findings, case);
@@ -386,7 +524,7 @@ mod tests {
     #[test]
     fn triage_publish_mismatch_never_writes_and_exits_3() {
         let findings = vec![ran(1), ran(2)];
-        let out = merge(&findings, parse_llm_response(r#"{"verdicts":[]}"#));
+        let out = merge(&findings, llm_ok(r#"{"verdicts":[]}"#));
         let mut broken = out.verdicts.clone();
         broken.pop();
         let writes = Cell::new(0usize);
@@ -414,7 +552,7 @@ mod tests {
     #[test]
     fn triage_publish_ok_writes_once() {
         let findings = vec![ran(1)];
-        let out = merge(&findings, parse_llm_response(r#"{"verdicts":[]}"#));
+        let out = merge(&findings, llm_ok(r#"{"verdicts":[]}"#));
         let writes = Cell::new(0usize);
         let write = |_: &str| {
             writes.set(writes.get() + 1);
