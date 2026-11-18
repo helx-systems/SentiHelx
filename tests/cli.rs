@@ -485,8 +485,8 @@ fn hanging_llm_command_times_out_degrades_and_leaves_no_process_alive() {
     let file = env.dir.path().join("grow.txt");
     let hang = if cfg!(windows) {
         format!(
-            "powershell -NoProfile -Command \"for($i=0;$i -lt 150;$i++){{Add-Content {} x; Start-Sleep -Milliseconds 100}}\"",
-            file.display()
+            "powershell -NoProfile -Command \"for($i=0;$i -lt 150;$i++){{Add-Content -LiteralPath '{}' -Value x; Start-Sleep -Milliseconds 100}}\"",
+            file.display().to_string().replace('\'', "''")
         )
     } else {
         format!(
