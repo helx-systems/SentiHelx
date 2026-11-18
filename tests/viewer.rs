@@ -545,3 +545,126 @@ fn viewer_detail_labels_are_not_tiny() {
     assert!(html.contains(".detalle dt{color:var(--muted);font-size:.8125rem"));
     assert!(html.contains(".meta dt{color:var(--muted);font-size:.8125rem"));
 }
+
+// ---------- CodeRabbit: claves no texto y carrera de cargas ----------
+
+const HARNESS_KEYS: &str = r#"
+import fs from 'node:fs';
+import vm from 'node:vm';
+const src = fs.readFileSync(process.argv[2], 'utf8').replace(/\r\n/g, '\n');
+const m = src.match(/<script>([\s\S]*?)<\/script>/);
+const ctx = { console: { log() {}, error() {} }, location: { search: '' } };
+vm.createContext(ctx);
+const api = vm.runInContext(m[1] + '\n;({ validar })', ctx);
+const bad = [{ toString: null }, { valueOf: null, toString: null }, [], 5, null, true, {}];
+const base = (o) => Object.assign({ id: 'a#1', test_id: 'a', category: 'c', severity: 'high', status: 'ran', status_reason: null, vulnerable: true, verdict: 'v', label: null, source: null, rationale: null, fix: null, reference: null }, o);
+const doc = (f) => ({ schema: 'centinela.report/1', generated_at: 'x', target: { url: 'u', fingerprint: 'f' }, findings: [f] });
+const counts = { fixed: 0, new: 0, persisting: 0, not_comparable: 0, clean: 0, no_verdict: 0 };
+const withBase = (t) => Object.assign(doc(base({})), { baseline: { generated_at: null, fingerprint: 'f', fingerprint_matches: true, counts, tests: [t] } });
+const optional = ['label', 'source', 'status_reason', 'rationale', 'fix', 'reference'];
+let n = 0;
+const fails = [];
+const probe = (nombre, d) => {
+  let r;
+  try { r = api.validar(d); } catch (e) { fails.push(nombre + ' lanza ' + e.message); return; }
+  if (typeof r !== 'string') fails.push(nombre + ' pasa la validación'); else n++;
+};
+for (const v of bad) {
+  const j = JSON.stringify(v);
+  for (const field of ['id', 'test_id', 'category', 'severity', 'status', 'verdict', 'vulnerable', ...optional]) {
+    if (v === null && optional.includes(field)) continue;
+    if (v === true && field === 'vulnerable') continue;
+    probe(field + '=' + j, doc(base({ [field]: v })));
+  }
+  probe('schema=' + j, Object.assign(doc(base({})), { schema: v }));
+  if (!Array.isArray(v)) probe('findings=' + j, Object.assign(doc(base({})), { findings: v }));
+  probe('baseline.test_id=' + j, withBase({ test_id: v, class: 'new' }));
+  probe('baseline.class=' + j, withBase({ test_id: 'a', class: v }));
+  probe('raiz=' + j, v);
+}
+console.log(fails.length ? 'FALLA claves: ' + fails.join(' | ') : 'claves: ' + n + ' OK');
+"#;
+
+const HARNESS_RACE: &str = r#"
+import fs from 'node:fs';
+import vm from 'node:vm';
+const src = fs.readFileSync(process.argv[2], 'utf8').replace(/\r\n/g, '\n');
+const m = src.match(/<script>([\s\S]*?)<\/script>/);
+const inputs = [{ disabled: false }];
+let live = false;
+const doc = { querySelectorAll: () => (live ? inputs : []), addEventListener() {}, getElementById: () => ({}), body: { setAttribute() {}, removeAttribute() {} }, documentElement: {} };
+const ctx = { console: { log() {}, error() {} }, location: { search: '' }, document: doc, setTimeout };
+vm.createContext(ctx);
+vm.runInContext(m[1], ctx);
+live = true;
+const calls = [];
+ctx.mostrarTexto = (t) => calls.push('ok:' + t);
+ctx.error = (t) => calls.push('err:' + t);
+const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+const file = (ms, v, fail, size = 10) => ({ size, text: () => new Promise((res, rej) => setTimeout(() => (fail ? rej(new Error('x')) : res(v)), ms)) });
+const out = [];
+const caso = async (nombre, a, b, esperado) => {
+  calls.length = 0;
+  inputs[0].disabled = false;
+  const pa = ctx.leer(a);
+  await delay(10);
+  const pb = ctx.leer(b);
+  await Promise.all([pa, pb]);
+  await delay(5);
+  const ok = JSON.stringify(calls) === JSON.stringify(esperado) && inputs[0].disabled === false;
+  out.push((ok ? 'OK ' : 'FALLA ') + nombre + ' ' + JSON.stringify(calls) + ' disabled=' + inputs[0].disabled);
+};
+await caso('A lenta, B rápida: gana B', file(80, 'A'), file(5, 'B'), ['ok:B']);
+await caso('fallo tardío de A no pisa a B', file(80, 'A', true), file(5, 'B'), ['ok:B']);
+await caso('B excede el tope: A queda invalidada', file(80, 'A'), file(5, 'B', false, 5 * 1024 * 1024), ['err:El archivo es demasiado grande']);
+await caso('fallo de B es de B', file(5, 'A'), file(30, 'B', true), ['ok:A', 'err:No se pudo leer el archivo']);
+console.log(out.join('\n'));
+"#;
+
+fn run_node(harness: &str, extra: &[PathBuf]) -> Option<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("h.mjs");
+    std::fs::write(&file, harness).unwrap();
+    let out = match std::process::Command::new("node")
+        .arg(&file)
+        .arg(root().join("tools").join("report-viewer.html"))
+        .args(extra)
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("se salta: no hay `node` en el PATH ({e})");
+            return None;
+        }
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        out.status.success(),
+        "node falló:\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some(stdout)
+}
+
+#[test]
+fn viewer_validation_never_throws_on_non_text_keys() {
+    let Some(stdout) = run_node(HARNESS_KEYS, &[]) else {
+        return;
+    };
+    assert!(!stdout.contains("FALLA"), "{stdout}");
+    assert!(
+        stdout.contains("claves: ") && stdout.contains(" OK"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn viewer_stale_loads_never_overwrite_the_latest_one() {
+    let Some(stdout) = run_node(HARNESS_RACE, &[]) else {
+        return;
+    };
+    assert!(!stdout.contains("FALLA"), "{stdout}");
+    assert_eq!(stdout.matches("OK ").count(), 4, "{stdout}");
+    let html = viewer();
+    assert!(html.contains("++generacion") && html.contains("!== generacion"));
+}
