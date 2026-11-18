@@ -19,7 +19,7 @@ Escáner de seguridad local para tus propios targets, con triaje por LLM opciona
 
 Prueba el escáner completo localmente en 30 segundos sin configurar staging ni infraestructura:
 
-1. **Inicia el target de prueba vulnerable**:
+1. **Inicia el target de prueba vulnerable** (déjalo corriendo; los pasos siguientes van en otra terminal):
    ```bash
    python scripts/demo_target.py --port 3000
    ```
@@ -31,7 +31,7 @@ Prueba el escáner completo localmente en 30 segundos sin configurar staging ni 
    ```bash
    cargo run --release -- scan --target http://127.0.0.1:3000 --yes
    ```
-4. **Verifica la remediación** (inicia el demo con `--fixed` y re-escanea):
+4. **Verifica la remediación** (detén el servidor vulnerable con Ctrl+C para liberar el puerto 3000, arranca `--fixed` y re-escanea desde la otra terminal):
    ```bash
    python scripts/demo_target.py --port 3000 --fixed
    cargo run --release -- scan --target http://127.0.0.1:3000 --yes
