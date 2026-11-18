@@ -278,3 +278,227 @@ fn viewer_real_reports_follow_the_contract() {
         }
     }
 }
+
+// ---------- Ronda 5 ----------
+
+fn base64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = (chunk[0] as u32) << 16
+            | (*chunk.get(1).unwrap_or(&0) as u32) << 8
+            | *chunk.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Contenido exacto del único elemento script, con saltos normalizados como hace el parser HTML.
+fn script_body(html: &str) -> String {
+    let html = html.replace("\r\n", "\n");
+    let start = html.find("<script>").expect("falta el script") + "<script>".len();
+    let end = html[start..].find("</script>").expect("falta </script>") + start;
+    html[start..end].to_string()
+}
+
+#[test]
+fn viewer_csp_pins_the_script_by_hash_and_drops_unsafe_inline_for_scripts() {
+    use sha2::{Digest, Sha256};
+    let html = viewer().replace("\r\n", "\n");
+    let expected = base64(&Sha256::digest(script_body(&html).as_bytes()));
+    let marker = "script-src 'sha256-";
+    let at = html.find(marker).unwrap_or_else(|| {
+        panic!("script-src debe fijar el script por hash; hash esperado: sha256-{expected}")
+    });
+    let rest = &html[at + marker.len()..];
+    let got = &rest[..rest.find('\'').unwrap()];
+    assert_eq!(
+        got, expected,
+        "hash desactualizado tras editar el script; pon script-src 'sha256-{expected}'"
+    );
+    let meta_start = html.find("Content-Security-Policy").unwrap();
+    let meta_end = html[meta_start..].find('>').unwrap() + meta_start;
+    let csp = &html[meta_start..meta_end];
+    let script_src = &csp[csp.find("script-src").unwrap()..];
+    let script_src = &script_src[..script_src.find(';').unwrap()];
+    assert!(!script_src.contains("unsafe-inline"), "{script_src}");
+    assert!(!csp.contains("img-src"), "no hay imágenes: sin img-src");
+}
+
+#[test]
+fn viewer_blocks_dom_injection_and_navigation_apis() {
+    let html = viewer();
+    for needle in [
+        "createContextualFragment",
+        "DOMParser",
+        "srcdoc",
+        ".href",
+        ".src =",
+        "createElement('a'",
+        "window.open",
+        "location.assign",
+        "location.replace",
+        "location =",
+        "import(",
+    ] {
+        assert!(!html.contains(needle), "el visor contiene `{needle}`");
+    }
+    // setAttribute solo con nombres de una lista cerrada: nunca href, src ni on*.
+    for (i, _) in html.match_indices("setAttribute(") {
+        let arg = &html[i + "setAttribute(".len()..];
+        let name = arg.trim_start_matches(['\'', '"']);
+        let name = &name[..name.find(['\'', '"']).unwrap()];
+        assert!(
+            !(name.starts_with("on") || ["href", "src", "srcset", "xlink:href"].contains(&name)),
+            "setAttribute({name}) no está permitido"
+        );
+    }
+}
+
+#[test]
+fn viewer_neutralizes_invisible_and_tag_characters() {
+    let html = viewer();
+    assert!(html.contains("\\u200b-\\u200f"));
+    assert!(html.contains("\\u2028\\u2029"));
+    assert!(html.contains("\\ufeff"));
+    assert!(html.contains("\\u00ad"));
+    assert!(html.contains("\\u2060"));
+    assert!(html.contains("\\u{e0000}-\\u{e007f}"));
+    assert!(html.contains("/gu"), "la clase necesita el flag u");
+}
+
+#[test]
+fn viewer_hostile_fixture_is_valid_json_with_the_nasty_cases() {
+    let dir = root().join("tests").join("fixtures").join("viewer");
+    let text = std::fs::read_to_string(dir.join("report-hostile.json")).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["schema"], "centinela.report/1");
+    let findings = v["findings"].as_array().unwrap();
+    assert!(findings.iter().any(|f| f["test_id"] == "__proto__"));
+    assert!(findings
+        .iter()
+        .any(|f| f["verdict"].as_str().unwrap().len() > 4000));
+    assert!(text.contains("\\u202e") && text.contains("\\udb40\\udc41"));
+}
+
+const HARNESS: &str = r#"
+import fs from 'node:fs';
+import vm from 'node:vm';
+import path from 'node:path';
+const [html, dir] = process.argv.slice(2);
+const src = fs.readFileSync(html, 'utf8').replace(/\r\n/g, '\n');
+const m = src.match(/<script>([\s\S]*?)<\/script>/);
+const logs = [];
+const ctx = { console: { log: (s) => logs.push(String(s)), error: (s) => logs.push(String(s)) }, location: { search: '?selftest' } };
+vm.createContext(ctx);
+const api = vm.runInContext(m[1] + '\n;({ validar, analizar, titular })', ctx);
+let n = 0;
+for (const f of fs.readdirSync(dir)) {
+  if (!f.endsWith('.json') || f === 'report-broken.json') continue;
+  const d = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+  const e = api.validar(d);
+  if (e) { logs.push('FALLA fixture ' + f + ': ' + e); continue; }
+  api.titular(api.analizar(d));
+  n++;
+}
+logs.push('fixtures: ' + n + ' OK');
+console.log(logs.join('\n'));
+"#;
+
+#[test]
+fn viewer_script_runs_selftest_and_loads_every_fixture_under_node() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = dir.path().join("harness.mjs");
+    std::fs::write(&harness, HARNESS).unwrap();
+    let out = match std::process::Command::new("node")
+        .arg(&harness)
+        .arg(root().join("tools").join("report-viewer.html"))
+        .arg(root().join("tests").join("fixtures").join("viewer"))
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("se salta: no hay `node` en el PATH ({e}); el JS del visor no se ejecutó");
+            return;
+        }
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "node falló:\n{stdout}\n{stderr}");
+    assert!(!stdout.contains("FALLA"), "{stdout}");
+    let line = stdout
+        .lines()
+        .find(|l| l.starts_with("selftest: "))
+        .unwrap_or_else(|| panic!("sin línea selftest:\n{stdout}"));
+    let (a, b) = line["selftest: ".len()..].split_once('/').unwrap();
+    assert!(
+        b.ends_with(" OK") && a == b.trim_end_matches(" OK"),
+        "{line}"
+    );
+    assert!(stdout.contains("fixtures: 5 OK"), "{stdout}");
+}
+
+#[test]
+fn viewer_closing_never_claims_safety_with_unfinished_tests() {
+    let html = viewer();
+    assert!(html.contains("no es seguro"));
+    assert!(html.contains("código 5"));
+    assert!(html.contains("function textoFin("));
+}
+
+#[test]
+fn viewer_empty_and_error_states_have_no_meter_and_share_one_command() {
+    let html = viewer();
+    let vacio = &html[html.find("id=\"vacio\"").unwrap()..];
+    let vacio = &vacio[..vacio.find("</section>").unwrap()];
+    assert!(!vacio.contains("medidor"), "el vacío no lleva medidor");
+    assert!(
+        !html.contains("box.append(medidor("),
+        "el error no lleva medidor"
+    );
+    assert!(
+        html.matches("centinela scan --target URL --format json --report reporte.json")
+            .count()
+            >= 2
+    );
+}
+
+#[test]
+fn viewer_layout_has_stable_severity_grid_and_uniform_group_rules() {
+    let html = viewer();
+    assert!(html.contains("repeat(4,max-content)"));
+    assert!(
+        html.contains(".sinh>summary{") && html.contains("border-bottom:1px solid var(--rule)")
+    );
+    assert!(
+        html.contains("minmax(0,1fr);gap:var(--i4)}"),
+        "el valor del detalle no se desborda"
+    );
+}
+
+#[test]
+fn viewer_a11y_labels_start_with_visible_text_and_focus_moves_to_the_headline() {
+    let html = viewer();
+    assert!(!html.contains("aria-label=\"Elegir reporte JSON\""));
+    assert!(!html.contains("'Elegir otro reporte JSON'"));
+    assert!(html.contains("tabIndex = -1"));
+    assert!(html.contains("preventScroll"));
+}
+
+#[test]
+fn viewer_read_errors_are_not_confused_with_render_bugs() {
+    let html = viewer();
+    let leer = &html[html.find("async function leer(").unwrap()..];
+    let leer = &leer[..leer.find("\nfunction conectar").unwrap()];
+    assert!(
+        !leer.contains("mostrarTexto(await"),
+        "pintar no puede ir dentro del try"
+    );
+    assert!(leer.contains("console.error(e)"));
+}
