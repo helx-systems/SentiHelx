@@ -738,7 +738,19 @@ impl<'a> Ctx<'a> {
             (GIT_CONFIG, "[core]"),
             ("/.env", "línea KEY="),
         ] {
-            let r = self.exec_with(log, &t.method, &format!("{base}{rel}"), vec![], false)?;
+            let r = match self.exec_with(log, &t.method, &format!("{base}{rel}"), vec![], false) {
+                Ok(r) => r,
+                // No se insiste ante un 429 o un timeout: la exposición ya confirmada no se pierde.
+                Err(Stop::NotRun(m) | Stop::TimedOut(m) | Stop::Degraded(m))
+                    if !found.is_empty() =>
+                {
+                    return Ok(format!(
+                        "VULNERABLE: {}; sondas incompletas: {rel} ({m})",
+                        found.join("; ")
+                    ));
+                }
+                Err(stop) => return Err(stop),
+            };
             let distinct = !baseline.is_2xx() || r.body != baseline.body;
             if r.is_2xx() && distinct && has_marker(rel, &r.body) {
                 let marker = if rel == GIT_HEAD && !r.body.trim_start().starts_with("ref: ") {
@@ -2334,6 +2346,24 @@ mod tests {
         assert_eq!(
             ev("b=1; Path=/"),
             "VULNERABLE: cookie 'b' sin HttpOnly ni Secure | SameSite ausente (solo informativo): 'b'"
+        );
+    }
+
+    #[test]
+    fn runner_archivos_expuestos_conserva_la_exposicion_si_una_sonda_posterior_falla() {
+        let fx = spawn(|r| match r.path.as_str() {
+            "/.git/HEAD" => reply(200, &[], "ref: refs/heads/main\n"),
+            "/.env" => reply(429, &[], "x"),
+            _ => reply(404, &[], "nada"),
+        });
+        let f = exposed(&fx);
+        assert_eq!(f.status, Status::Ran, "{:?}", f.status);
+        assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
+        assert!(f.evidence.contains("/.git/HEAD"), "{}", f.evidence);
+        assert!(
+            f.evidence.contains("sondas incompletas: /.env"),
+            "{}",
+            f.evidence
         );
     }
 
