@@ -1,0 +1,85 @@
+{
+  "schema": "centinela.report/1",
+  "generated_at": "2026-11-16T22:41:07Z",
+  "target": { "url": "http://127.0.0.1:8080", "fingerprint": "8059b0b7541d" },
+  "findings": [
+    {
+      "id": "auth-bypass-admin", "test_id": "auth-bypass-admin", "category": "auth", "severity": "critical",
+      "status": "ran", "status_reason": null, "vulnerable": true,
+      "verdict": "VULNERABLE: GET /admin sin credenciales respondió 200 y devolvió el panel (4.1 KB).",
+      "label": "confirmed", "source": "llm",
+      "rationale": "La ruta administrativa responde 200 sin sesión y el cuerpo contiene el panel real, no una página de login.",
+      "fix": "Exigir sesión y rol en el middleware de /admin y responder 401/302 a anónimos.",
+      "reference": "OWASP A01:2021 Broken Access Control"
+    },
+    {
+      "id": "idor-second-identity", "test_id": "idor-second-identity", "category": "idor", "severity": "critical",
+      "status": "ran", "status_reason": null, "vulnerable": true,
+      "verdict": "VULNERABLE: la identidad B leyó /api/orders/IDPROBE0 que pertenece a la identidad A (200, 312 bytes).",
+      "label": "confirmed", "source": "llm",
+      "rationale": "El recurso de A se sirvió a B sin comprobación de propietario; el cuerpo coincide con el pedido de A.",
+      "fix": "Comprobar que el recurso pertenece al usuario autenticado antes de responder.",
+      "reference": "OWASP A01:2021 Broken Access Control"
+    },
+    {
+      "id": "cors-reflected-credentials", "test_id": "cors-reflected-credentials", "category": "cors", "severity": "high",
+      "status": "ran", "status_reason": null, "vulnerable": true,
+      "verdict": "VULNERABLE: Origin https://evil.example fue reflejado en Access-Control-Allow-Origin con Allow-Credentials: true.",
+      "label": "needs_review", "source": "degraded_missing",
+      "rationale": "El LLM no devolvió etiqueta; se conserva el veredicto del runner y queda para revisión humana.",
+      "fix": "Lista cerrada de orígenes; nunca reflejar Origin junto con credenciales.",
+      "reference": "CWE-942"
+    },
+    {
+      "id": "exposed-files", "test_id": "exposed-files", "category": "exposure", "severity": "high",
+      "status": "ran", "status_reason": null, "vulnerable": true,
+      "verdict": "VULNERABLE: /.env respondió 200 (238 bytes) con líneas CLAVE=valor; valores enmascarados en este reporte.",
+      "label": "confirmed", "source": "llm",
+      "rationale": "El archivo es accesible y su estructura es la de un .env real. Rotar los secretos que contenga.",
+      "fix": "Bloquear dotfiles en el servidor web y mover los secretos fuera del directorio público.",
+      "reference": "CWE-538"
+    },
+    {
+      "id": "cookies-flags", "test_id": "cookies-flags", "category": "cookies", "severity": "medium",
+      "status": "ran", "status_reason": null, "vulnerable": true,
+      "verdict": "VULNERABLE: la cookie de sesión no tiene HttpOnly ni SameSite.",
+      "label": "likely_fp", "source": "llm",
+      "rationale": "La cookie marcada es un identificador de interfaz (tema), no la sesión; probable falso positivo.",
+      "fix": "Añadir HttpOnly; Secure; SameSite=Lax a las cookies de sesión.",
+      "reference": "CWE-1004"
+    },
+    {
+      "id": "headers-csp-script-unsafe", "test_id": "headers-csp-script-unsafe", "category": "headers", "severity": "medium",
+      "status": "ran", "status_reason": null, "vulnerable": false,
+      "verdict": "NO VULNERABLE: script-src ya no permite 'unsafe-inline'.",
+      "label": null, "source": null, "rationale": null, "fix": null, "reference": null
+    },
+    {
+      "id": "headers-csp-style-unsafe", "test_id": "headers-csp-style-unsafe", "category": "headers", "severity": "low",
+      "status": "ran", "status_reason": null, "vulnerable": false,
+      "verdict": "NO VULNERABLE: style-src no permite 'unsafe-inline'.",
+      "label": null, "source": null, "rationale": null, "fix": null, "reference": null
+    },
+    {
+      "id": "headers-security-basic", "test_id": "headers-security-basic", "category": "headers", "severity": "low",
+      "status": "timed_out", "status_reason": "sin respuesta en 10 s", "vulnerable": false,
+      "verdict": "",
+      "label": null, "source": null, "rationale": null, "fix": null, "reference": null
+    }
+  ],
+  "baseline": {
+    "generated_at": "2026-11-10T09:12:40Z",
+    "fingerprint": "8059b0b7541d",
+    "fingerprint_matches": true,
+    "counts": { "fixed": 1, "new": 2, "persisting": 3, "not_comparable": 1, "clean": 1, "no_verdict": 0 },
+    "tests": [
+      { "test_id": "auth-bypass-admin", "class": "new" },
+      { "test_id": "idor-second-identity", "class": "new" },
+      { "test_id": "cors-reflected-credentials", "class": "persisting" },
+      { "test_id": "exposed-files", "class": "persisting" },
+      { "test_id": "cookies-flags", "class": "persisting" },
+      { "test_id": "headers-csp-script-unsafe", "class": "fixed" },
+      { "test_id": "headers-security-basic", "class": "not_comparable" }
+    ]
+  }
+}
