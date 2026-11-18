@@ -79,6 +79,9 @@ centinela scan --target http://127.0.0.1:3000 [--dry-run] [--yes]
   - Falla con exit 1 y sin mandar requests (también con `--dry-run`) si el archivo no existe o no se puede leer, excede el tope de 4 MiB, no es JSON, tiene un `test_id` de más de 200 bytes o con caracteres de control, no declara `centinela.report/1`, no trae `target` (reporte generado antes de `--baseline`: hay que regenerarlo) o es de otra URL. Una huella distinta con la misma URL no aborta: avisa "la lista blanca cambió desde el baseline" en el plan y en el reporte.
   - Del baseline solo se usan el esquema, la URL, la huella, `generated_at` (RFC 3339, si existe) y, por prueba, `test_id`, `status` y `vulnerable`; el resto se ignora y nada de su texto llega al reporte. Puede ser la misma ruta que `--report`: se lee entero antes de escribir.
 - Sin LLM configurado el scan corre igual y todo queda `needs_review` (`llm_unavailable`) con aviso.
+- **Visor de reportes.** `tools/report-viewer.html` es un solo archivo, sin servidor ni red, que muestra un reporte `--format json` agrupado por estado (exige acción, para revisar, probable falso positivo, sin veredicto, sin hallazgo) y su comparación con el baseline.
+- Ábrelo con doble clic y arrastra el JSON a la página (o elige el archivo). Todo se lee en el navegador y el texto del reporte entra como texto, nunca como HTML.
+- `?type=b` cambia el juego tipográfico y `?selftest` corre el autochequeo de la lógica de estados; `cargo test --test viewer` revisa las guardias estáticas del archivo.
 
 ## Triaje LLM (cualquier modelo)
 
