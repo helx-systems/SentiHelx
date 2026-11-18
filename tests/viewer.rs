@@ -238,3 +238,43 @@ fn viewer_panels_stay_inside_the_column() {
         "ningún panel sobresale de los filetes de la columna"
     );
 }
+
+#[test]
+fn viewer_has_a_single_type_set_and_stays_small() {
+    // Decisión cerrada: B612 + Barlow Condensed 600 + Spline Sans Mono. El juego B ya no existe.
+    let html = viewer();
+    assert!(!html.contains("Source Serif"), "el juego B se borró");
+    assert!(!html.contains("data-type"), "ya no hay atributo data-type");
+    assert!(!html.contains("get('type')"), "ya no hay parámetro ?type");
+    let len = html.len();
+    assert!(len <= 130 * 1024, "el visor pesa {len} B (tope 130 KiB)");
+}
+
+#[test]
+fn viewer_does_not_repeat_the_cli_filler_as_justification() {
+    // Sin LLM, el CLI rellena `rationale` con "triaje no disponible: ..."; el visor no lo repite.
+    let html = viewer();
+    assert!(html.contains("'Justificación', e.degradado ? null : f.rationale"));
+}
+
+#[test]
+fn viewer_real_reports_follow_the_contract() {
+    // Reportes generados por el binario contra scripts/demo_target.py (con y sin LLM).
+    let dir = root().join("tests").join("fixtures").join("viewer");
+    for name in ["report-real.json", "report-real-no-llm.json"] {
+        let text = std::fs::read_to_string(dir.join(name)).unwrap();
+        assert!(!text.contains(":\\"), "{name} trae una ruta absoluta");
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["schema"], "centinela.report/1", "{name}");
+        assert!(v["generated_at"].is_string() && v["target"]["fingerprint"].is_string());
+        let findings = v["findings"].as_array().unwrap();
+        assert!(findings.len() >= 8, "{name}");
+        for f in findings {
+            assert!(f["id"].as_str().unwrap().contains('#'), "{name}: id sin #N");
+            assert!(f["test_id"].is_string() && f["verdict"].is_string());
+            assert!(["ran", "not_run", "timed_out", "degraded"]
+                .contains(&f["status"].as_str().unwrap()));
+            assert!(f["vulnerable"].is_boolean());
+        }
+    }
+}
