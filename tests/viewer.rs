@@ -150,9 +150,67 @@ fn viewer_headline_has_one_scale_for_every_state() {
         "veredicto, vacío y error deben usar la misma escala"
     );
     assert!(
-        html.contains(".veredicto.calma"),
-        "el estado sin acción es más calmado"
+        !html.contains(".veredicto.calma"),
+        "el estado limpio usa el mismo tamaño de titular que el de hallazgos"
     );
+}
+
+#[test]
+fn viewer_meter_is_the_system_language() {
+    let html = viewer();
+    assert!(
+        html.contains(".medidor.xl"),
+        "falta el medidor grande del titular"
+    );
+    assert!(
+        html.contains(".medidor.off"),
+        "falta la variante apagada sin severidad"
+    );
+    assert!(
+        html.contains("--t-numero:clamp("),
+        "el número del titular tiene su propia escala"
+    );
+}
+
+#[test]
+fn viewer_header_meta_reads_as_three_instrument_columns() {
+    let html = viewer();
+    assert!(html.contains("repeat(3,minmax(0,1fr))"));
+}
+
+#[test]
+fn viewer_primary_group_outweighs_the_rest() {
+    let html = viewer();
+    assert!(html.contains(".grupo.accion h2{"));
+    assert!(html.contains("min-height:56px"));
+    assert!(
+        html.contains("--sec:48px"),
+        "una sola regla de espacio entre grupos"
+    );
+}
+
+#[test]
+fn viewer_microcopy_hides_codes_and_tells_how_to_generate_a_report() {
+    let html = viewer();
+    assert!(html.contains("--format json --report reporte.json"));
+    assert!(html.contains("no estaba en el baseline"));
+    assert!(
+        !html.contains("Sin etiqueta del LLM (' + limpio(f.source)"),
+        "el código del origen solo va en el detalle"
+    );
+    assert!(html.contains("El triaje no devolvió etiqueta"));
+}
+
+#[test]
+fn viewer_surfaces_have_distinct_hover_and_a_light_panel_step() {
+    let html = viewer();
+    assert!(html.contains(".btn:hover{background:var(--hover);border-color:var(--text)}"));
+    assert!(html.contains(".fila>summary:hover{background:var(--hover)}"));
+    assert!(
+        html.contains("--panel:"),
+        "el panel de detalle tiene su propio escalón"
+    );
+    assert!(html.contains(".detalle .corregir"));
 }
 
 #[test]
