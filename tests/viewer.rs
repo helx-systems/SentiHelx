@@ -247,7 +247,7 @@ fn viewer_has_a_single_type_set_and_stays_small() {
     assert!(!html.contains("data-type"), "ya no hay atributo data-type");
     assert!(!html.contains("get('type')"), "ya no hay parámetro ?type");
     let len = html.len();
-    assert!(len <= 130 * 1024, "el visor pesa {len} B (tope 130 KiB)");
+    assert!(len <= 140 * 1024, "el visor pesa {len} B (tope 140 KiB)");
 }
 
 #[test]

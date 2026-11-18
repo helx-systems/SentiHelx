@@ -81,7 +81,7 @@ centinela scan --target http://127.0.0.1:3000 [--dry-run] [--yes]
 - Sin LLM configurado el scan corre igual y todo queda `needs_review` (`llm_unavailable`) con aviso.
 - **Visor de reportes.** `tools/report-viewer.html` es un solo archivo, sin servidor ni red, que muestra un reporte `--format json` agrupado por estado (exige acción, para revisar, probable falso positivo, sin veredicto, sin hallazgo) y su comparación con el baseline.
 - Ábrelo con doble clic y arrastra el JSON a la página (o elige el archivo). Todo se lee en el navegador y el texto del reporte entra como texto, nunca como HTML.
-- `?type=b` cambia el juego tipográfico y `?selftest` corre el autochequeo de la lógica de estados; `cargo test --test viewer` revisa las guardias estáticas del archivo.
+- `?selftest` en la URL corre el autochequeo de la lógica de estados; `cargo test --test viewer` revisa las guardias estáticas del archivo.
 
 ## Triaje LLM (cualquier modelo)
 
