@@ -15,7 +15,7 @@ CRÍTICA   1) Oscuro + ámbar es "segunda generación": lo distingue el petróle
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-iRJsbwQ8sqIYuli/Am1T5f7KffdXKamHDZc56ESPyWY='; style-src 'unsafe-inline'; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-F5AqlUiAf4HfsYIQpUOqaGL+ku18j3museHqjWEgmwQ='; style-src 'unsafe-inline'; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
 <!-- CSP: el script va fijado por hash. Tras editar el script, cargo test --test viewer imprime el hash esperado; ponlo en script-src. style-src conserva unsafe-inline: las hojas son propias y ningún dato del reporte llega a un atributo style ni a HTML. -->
 <meta name="color-scheme" content="dark light">
 <title>centinela, visor de reportes</title>
@@ -329,7 +329,7 @@ function validar(d) {
     const f = d.findings[i];
     const malo = !esObj(f) ? 'hallazgo'
       : !cad(f.id) ? 'id' : !cad(f.test_id) ? 'test_id' : !cad(f.category) ? 'category'
-      : !Object.hasOwn(SEV, f.severity) ? 'severity' : !ESTADOS.includes(f.status) ? 'status'
+      : !(cad(f.severity) && Object.hasOwn(SEV, f.severity)) ? 'severity' : !ESTADOS.includes(f.status) ? 'status'
       : typeof f.vulnerable !== 'boolean' ? 'vulnerable' : !cad(f.verdict) ? 'verdict'
       : !(f.label === null || f.label === undefined || ETIQUETAS.includes(f.label)) ? 'label'
       : !['source', 'rationale', 'fix', 'reference', 'status_reason'].every((k) => f[k] === undefined || cadONull(f[k])) ? 'texto opcional'
@@ -499,6 +499,13 @@ function autochequeo() {
     for (const src of ['degraded_missing', 'degraded_invalid', 'llm_unavailable', 'llm']) {
       const t = motivoRevision(con({ source: src }));
       assert(!/degraded|needs_review|llm_unavailable/.test(t) && t.length > 10, src + ': ' + t);
+    }
+  });
+  caso('validar: severity no texto da error de validación y no lanza', () => {
+    const ok = { schema: ESQUEMA, generated_at: 'x', target: { url: 'u', fingerprint: 'f' }, findings: [base] };
+    for (const v of [{ toString: null }, [], 5, null, true, {}]) {
+      const r = validar(Object.assign({}, ok, { findings: [con({ severity: v })] }));
+      assert(typeof r === 'string' && r.includes('severity'), JSON.stringify(v) + ': ' + r);
     }
   });
   caso('validar: esquema distinto y hallazgo sin campo', () => {
@@ -744,14 +751,24 @@ function mostrarTexto(texto) {
   pintar(datos);
 }
 
+let generacion = 0;
+
+function reposo() {
+  for (const i of document.querySelectorAll('input[type=file]')) i.disabled = false;
+  document.body.removeAttribute('aria-busy');
+}
+
+// Cada archivo soltado o elegido invalida a los anteriores, también el rechazado por tamaño:
+// una lectura vieja que termine tarde (o falle tarde) no toca ni el reporte ni el error.
 async function leer(file) {
   if (!file) return;
+  const mia = ++generacion;
   if (file.size > MAX_BYTES) {
+    reposo();
     error('El archivo es demasiado grande', 'Pesa ' + (file.size / 1048576).toFixed(1) + ' MiB y el tope es 4 MiB.');
     return;
   }
-  const ins = document.querySelectorAll('input[type=file]');
-  for (const i of ins) i.disabled = true;
+  for (const i of document.querySelectorAll('input[type=file]')) i.disabled = true;
   document.body.setAttribute('aria-busy', 'true');
   let texto = null;
   try {
@@ -759,8 +776,8 @@ async function leer(file) {
   } catch (e) {
     console.error(e);
   }
-  for (const i of ins) i.disabled = false;
-  document.body.removeAttribute('aria-busy');
+  if (mia !== generacion) return;
+  reposo();
   if (texto === null) {
     error('No se pudo leer el archivo', 'El navegador no dejó abrirlo.');
     return;
