@@ -140,3 +140,43 @@ fn viewer_keeps_brand_and_buttons_on_one_line_and_detail_in_two_columns() {
         "el detalle necesita su rejilla de 2 columnas desde 720 px"
     );
 }
+
+#[test]
+fn viewer_headline_has_one_scale_for_every_state() {
+    let html = viewer();
+    assert!(html.contains("--t-titular:clamp("), "falta la escala única");
+    assert!(
+        html.matches("var(--t-titular)").count() >= 3,
+        "veredicto, vacío y error deben usar la misma escala"
+    );
+    assert!(
+        html.contains(".veredicto.calma"),
+        "el estado sin acción es más calmado"
+    );
+}
+
+#[test]
+fn viewer_light_mode_is_warm_paper_not_ice_blue() {
+    let html = viewer().to_lowercase();
+    assert!(
+        !html.contains("#edf7fa"),
+        "el fondo claro ya no es azul hielo"
+    );
+    assert!(!html.contains("#964d09"), "la señal clara ya no es marrón");
+}
+
+#[test]
+fn viewer_group_notes_are_short_and_the_closing_hides_the_long_detail() {
+    let html = viewer();
+    assert!(!html.contains("Vulnerables y sin descartar"));
+    assert!(html.contains("Cómo se calcula"));
+}
+
+#[test]
+fn viewer_panels_stay_inside_the_column() {
+    let html = viewer();
+    assert!(
+        !html.contains("margin-inline:calc(-1*var(--i3))"),
+        "ningún panel sobresale de los filetes de la columna"
+    );
+}
