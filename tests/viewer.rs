@@ -472,7 +472,7 @@ fn viewer_empty_and_error_states_have_no_meter_and_share_one_command() {
 #[test]
 fn viewer_layout_has_stable_severity_grid_and_uniform_group_rules() {
     let html = viewer();
-    assert!(html.contains("repeat(4,max-content)"));
+    assert!(html.contains("repeat(4,minmax(0,1fr))"));
     assert!(
         html.contains(".sinh>summary{") && html.contains("border-bottom:1px solid var(--rule)")
     );
@@ -501,4 +501,47 @@ fn viewer_read_errors_are_not_confused_with_render_bugs() {
         "pintar no puede ir dentro del try"
     );
     assert!(leer.contains("console.error(e)"));
+}
+
+// ---------- Ronda 6 ----------
+
+#[test]
+fn viewer_command_block_scrolls_instead_of_wrapping() {
+    let html = viewer();
+    let at = html.find(".cmd{").expect("falta .cmd");
+    let rule = &html[at..at + html[at..].find('}').unwrap()];
+    assert!(
+        rule.contains("white-space:nowrap") && rule.contains("overflow-x:auto"),
+        "{rule}"
+    );
+    assert!(
+        rule.contains("user-select:all"),
+        "se copia entero con un clic"
+    );
+}
+
+#[test]
+fn viewer_severity_row_cannot_outgrow_the_column() {
+    let html = viewer();
+    assert!(
+        !html.contains("max-content)"),
+        "las columnas no pueden medir más que la columna"
+    );
+    assert!(html.contains(".dist li{") && html.contains("min-width:0"));
+}
+
+#[test]
+fn viewer_counts_use_the_same_words_as_the_closing_and_notes_name_the_real_cause() {
+    let html = viewer();
+    assert!(html.contains("terminó sin veredicto"));
+    assert!(html.contains("no ejecutada"));
+    assert!(html.contains("No hubo triaje con LLM; revísalas a mano."));
+    assert!(html.contains("function notaRevisar("));
+}
+
+#[test]
+fn viewer_detail_labels_are_not_tiny() {
+    let html = viewer();
+    assert!(html.contains(".detalle dt{color:var(--muted);font-size:.8125rem"));
+    assert!(html.contains(".meta dt{color:var(--muted);font-size:.8125rem"));
 }
