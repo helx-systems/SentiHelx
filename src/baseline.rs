@@ -14,12 +14,10 @@ use serde_json::Value;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
+use crate::config::{id_has_invalid_shape, MAX_ID_BYTES};
 use crate::redact::{redact_body, redact_urls, strip_ansi};
 use crate::report::{is_vulnerable_ran, REPORT_SCHEMA};
 use crate::types::{Finding, Status};
-
-/// Más allá de esto un `test_id` no es un id de catálogo.
-const MAX_ID_BYTES: usize = 200;
 
 /// Un reporte real pesa unos KiB; este tope solo frena un archivo hostil o equivocado.
 pub const MAX_BASELINE_BYTES: u64 = 4 * 1024 * 1024;
@@ -189,7 +187,7 @@ pub fn parse(src: &str) -> Result<Baseline, BaselineError> {
         };
         // Un id con saltos de línea o controles podría fabricar estructura en el reporte; el
         // mensaje no lo repite.
-        if id.len() > MAX_ID_BYTES || id.chars().any(char::is_control) {
+        if id_has_invalid_shape(id) {
             return Err(field(format!(
                 "findings[{i}]: test_id con más de {MAX_ID_BYTES} bytes o con caracteres de control"
             )));
