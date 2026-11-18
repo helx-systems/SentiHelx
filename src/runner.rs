@@ -701,20 +701,17 @@ impl<'a> Ctx<'a> {
         }) {
             missing.push("X-Content-Type-Options: nosniff");
         }
-        if !r.headers_named("referrer-policy").any(|v| {
-            v.split(',')
-                .any(|t| VALID_REFERRER_POLICIES.contains(&t.trim().to_ascii_lowercase().as_str()))
-        }) {
+        // Efectiva = el último token reconocido de todas las cabeceras (así lo aplica el navegador).
+        let referrer = r
+            .headers_named("referrer-policy")
+            .flat_map(|v| v.split(','))
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| t == "unsafe-url" || VALID_REFERRER_POLICIES.contains(&t.as_str()))
+            .last();
+        if !referrer.is_some_and(|t| t != "unsafe-url") {
             missing.push("Referrer-Policy");
         }
-        let framing = r.header("x-frame-options").is_some()
-            || r.headers_named("content-security-policy").any(|p| {
-                p.split(';').any(|d| {
-                    d.split_whitespace()
-                        .next()
-                        .is_some_and(|n| n.eq_ignore_ascii_case("frame-ancestors"))
-                })
-            });
+        let framing = framing_protected(&r);
         if !framing {
             missing.push("X-Frame-Options o frame-ancestors en la CSP");
         }
@@ -764,6 +761,41 @@ impl<'a> Ctx<'a> {
         } else {
             format!("VULNERABLE: {}", found.join("; "))
         })
+    }
+}
+
+/// Anti-framing efectivo. Si alguna CSP trae `frame-ancestors` decide la CSP (el HTML ignora
+/// `X-Frame-Options` entonces): protege si alguna política lo trae sin `*`, `http:` ni `https:`.
+/// Si no, decide `X-Frame-Options`: un token (`deny`/`sameorigin`) protege; con varios, la regla
+/// de conflicto de HTML protege si hay `deny`, `sameorigin` o `allowall`.
+fn framing_protected(r: &Resp) -> bool {
+    let ancestors: Vec<Vec<&str>> = r
+        .headers_named("content-security-policy")
+        .filter_map(|p| csp_directive(p, "frame-ancestors"))
+        .collect();
+    if !ancestors.is_empty() {
+        return ancestors.iter().any(|v| {
+            !v.iter().any(|s| {
+                let s = s.to_ascii_lowercase();
+                s == "*" || s == "http:" || s == "https:"
+            })
+        });
+    }
+    let mut tokens: Vec<String> = Vec::new();
+    for t in r
+        .headers_named("x-frame-options")
+        .flat_map(|v| v.split(','))
+        .map(|t| t.trim().to_ascii_lowercase())
+    {
+        if !tokens.contains(&t) {
+            tokens.push(t);
+        }
+    }
+    let has = |names: &[&str]| tokens.iter().any(|t| names.contains(&t.as_str()));
+    match tokens.len() {
+        0 => false,
+        1 => has(&["deny", "sameorigin"]),
+        _ => has(&["deny", "sameorigin", "allowall"]),
     }
 }
 
@@ -2424,6 +2456,73 @@ mod tests {
                 "{value:?}"
             );
         }
+    }
+
+    /// Evidencia de `security_headers` con nosniff y Referrer-Policy válidos más `extra`.
+    fn framing_evidence(extra: &'static [(&'static str, &'static str)]) -> String {
+        let fx = spawn(move |_| {
+            let mut headers = vec![
+                ("X-Content-Type-Options", "nosniff"),
+                ("Referrer-Policy", "no-referrer"),
+            ];
+            headers.extend_from_slice(extra);
+            reply(200, &headers, "ok")
+        });
+        run_one("security_headers", "GET", "path = \"/\"", &fx, None).evidence
+    }
+
+    const FRAMING_FALTA: &str = "VULNERABLE: faltan X-Frame-Options o frame-ancestors en la CSP";
+
+    #[test]
+    fn runner_anti_framing_solo_cuenta_si_es_efectivo() {
+        let casos: [&'static [(&'static str, &'static str)]; 5] = [
+            &[("X-Frame-Options", "ALLOWALL")],
+            &[("X-Frame-Options", "banana")],
+            &[("Content-Security-Policy", "frame-ancestors *")],
+            &[("Content-Security-Policy", "frame-ancestors https:")],
+            // con frame-ancestors en la CSP el HTML ignora X-Frame-Options
+            &[
+                ("Content-Security-Policy", "frame-ancestors *"),
+                ("X-Frame-Options", "DENY"),
+            ],
+        ];
+        for extra in casos {
+            assert_eq!(framing_evidence(extra), FRAMING_FALTA, "{extra:?}");
+        }
+        let casos: [&'static [(&'static str, &'static str)]; 4] = [
+            &[("X-Frame-Options", "sameorigin")],
+            &[("X-Frame-Options", "DENY")],
+            &[("Content-Security-Policy", "frame-ancestors 'self'")],
+            &[
+                ("Content-Security-Policy", "frame-ancestors *"),
+                ("Content-Security-Policy", "frame-ancestors 'none'"),
+            ],
+        ];
+        for extra in casos {
+            assert!(framing_evidence(extra).starts_with("OK"), "{extra:?}");
+        }
+    }
+
+    #[test]
+    fn runner_referrer_policy_efectiva_es_la_ultima_conocida() {
+        assert_eq!(
+            referrer_evidence("strict-origin, unsafe-url"),
+            "VULNERABLE: faltan Referrer-Policy"
+        );
+        let fx = spawn(|_| {
+            reply(
+                200,
+                &[
+                    ("X-Content-Type-Options", "nosniff"),
+                    ("X-Frame-Options", "DENY"),
+                    ("Referrer-Policy", "no-referrer"),
+                    ("Referrer-Policy", "unsafe-url"),
+                ],
+                "ok",
+            )
+        });
+        let f = run_one("security_headers", "GET", "path = \"/\"", &fx, None);
+        assert_eq!(f.evidence, "VULNERABLE: faltan Referrer-Policy");
     }
 
     #[test]
