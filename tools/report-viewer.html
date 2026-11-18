@@ -30,30 +30,31 @@ CRÍTICA   1) Oscuro + ámbar es "segunda generación": lo distingue el petróle
 /* Tokens. Origen en OKLCH (matiz 215, croma 0.01 a 0.03); el claro solo invierte L. Medidos con la fórmula WCAG. */
 :root{
   color-scheme:dark;
-  --ground:#081113; --surface:#0f1a1d; --press:#19272a;
+  --ground:#081113; --surface:#0f1a1d; --hover:#19272a; --press:#213338; --panel:#0f1a1d;
   --text:#e1eaec; --muted:#97a8ac;
-  --rule:#26373b; --control:#566e74;
-  --signal:#faab3f;
+  --rule:#26373b; --control:#6a838a;
+  --signal:#faab3f; --sevtxt:var(--signal);
   --f-text:"B612",Charter,"Iowan Old Style",Georgia,serif;
   --f-mono:"Spline Sans Mono","Cascadia Mono",ui-monospace,Consolas,monospace;
   --f-display:"Barlow Condensed",Charter,Georgia,serif;
   --r:2px;
   --gut:clamp(16px,5vw,32px);
+  --t-numero:clamp(4rem,12vw + 1rem,6rem);        /* el número del titular */
   --t-titular:clamp(2.5rem,7vw + .5rem,4rem);   /* titular: veredicto, vacío y error */
   --i1:4px; --i2:8px; --i3:12px; --i4:16px;   /* dentro de un componente */
   --entre:24px;                               /* entre componentes */
-  --sec:40px;                                 /* entre secciones (grupos) */
+  --sec:48px;                                 /* entre secciones (grupos): una sola regla */
 }
 @media (prefers-color-scheme:light){
   :root{
     color-scheme:light;
-    --ground:#eee4cf; --surface:#f6efe1; --press:#e8dfca;
+    --ground:#eee4cf; --surface:#f6efe1; --hover:#f6efe1; --press:#e2d8c3; --panel:#d8ceba;
     --text:#1f1a10; --muted:#554c3a;
     --rule:#cdc3af; --control:#74674f;
-    --signal:#9b4b00;
+    --signal:#9b4b00; --sevtxt:var(--text);
   }
 }
-@media (max-width:599px){:root{--sec:32px}}
+@media (max-width:599px){:root{--sec:40px}}
 html[data-type="b"]{
   --t-titular:clamp(2.25rem,6vw + .5rem,3.5rem);
   --f-text:"Source Serif 4",Charter,"Iowan Old Style",Georgia,serif;
@@ -81,8 +82,8 @@ main{padding-bottom:96px}
 
 /* Botones: <label> con <input type=file> encima */
 .btn{position:relative;display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:0 var(--i4);border:1px solid var(--control);border-radius:var(--r);background:transparent;color:var(--text);font:700 1rem/1 var(--f-text);cursor:pointer;transition:background-color 100ms ease-out,border-color 100ms ease-out}
-.btn:hover{background:var(--surface);border-color:var(--muted)}
-.btn:active{background:var(--press);border-color:var(--muted)}
+.btn:hover{background:var(--hover);border-color:var(--text)}
+.btn:active{background:var(--press);border-color:var(--text)}
 .btn:has(:focus-visible){outline:2px solid var(--signal);outline-offset:2px}
 .btn input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}
 .btn[aria-disabled="true"],.btn:has(:disabled){color:var(--muted);border-style:dashed;cursor:not-allowed;background:transparent}
@@ -100,28 +101,33 @@ body[data-arrastrando] .zona{border-style:solid;border-color:var(--signal)}
 .errorbox{padding-top:var(--sec);display:flex;flex-direction:column;align-items:flex-start;gap:var(--i4)}
 .errorbox h1{color:var(--text)}
 .errorbox p{max-width:36em}
+.errorbox .cmd{font:400 .8125rem/1.5 var(--f-mono);overflow-wrap:anywhere;color:var(--text)}
 .errorbox .motivo{font-family:var(--f-mono);font-size:.8125rem;color:var(--signal);overflow-wrap:anywhere}
 
 /* Cabecera: el único protagonista */
 .cab{padding-top:var(--sec)}
 .veredicto{font:600 var(--t-titular)/1.04 var(--f-display);letter-spacing:-.02em;text-wrap:balance}
-.veredicto.calma{font-size:calc(var(--t-titular)*.75)}
-.veredicto .n{color:var(--signal)}
+.veredicto .n{font-size:var(--t-numero);line-height:.8;margin-right:.06em;color:var(--text)}
+.veredicto .n.sig{color:var(--signal)}
+
 html[data-type="b"] .veredicto,html[data-type="b"] .zona h1,html[data-type="b"] .errorbox h1{line-height:1.1;letter-spacing:-.015em}
-.dist{margin-top:var(--i4);display:flex;flex-wrap:wrap;gap:var(--i2) var(--entre)}
-.dist li{display:inline-flex;align-items:center;gap:var(--i2)}
+.dist{margin-top:var(--entre);display:flex;flex-wrap:wrap;gap:var(--i3) var(--entre)}
+.dist li{display:inline-flex;align-items:center;gap:var(--i3)}
 .dist .seg.l{border-color:var(--signal);background:var(--signal)}
-.dist .c{font:400 1rem/1 var(--f-mono);font-variant-numeric:tabular-nums}
+.dist .c{font:700 1.25rem/1 var(--f-text);font-variant-numeric:tabular-nums}
+.dist .frac{font:400 .8125rem/1 var(--f-mono);color:var(--muted)}
 .sub{margin-top:var(--i3);color:var(--muted);max-width:40em}
-.meta{margin-top:var(--entre);display:grid;grid-template-columns:auto 1fr;gap:var(--i1) var(--i4)}
-.meta dt{color:var(--muted);font-size:.8125rem;line-height:1.6;padding-top:2px}
-.meta dd{font:400 .8125rem/1.6 var(--f-mono);font-variant-numeric:tabular-nums;overflow-wrap:anywhere;padding-top:2px}
-.meta dd.txt{font-family:var(--f-text)}
+.meta{margin-top:var(--entre);display:grid;grid-template-columns:1fr;gap:var(--i3)}
+@media (min-width:720px){.meta{grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--entre)}}
+.meta dt{color:var(--muted);font-size:.75rem;line-height:1.4;letter-spacing:.04em}
+.meta dd{margin-top:var(--i1);font:400 .8125rem/1.5 var(--f-mono);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+
 .aviso{margin-top:var(--entre);color:var(--signal);max-width:40em}
 
 /* Franja de baseline: región común sobre el escalón surface */
-.franja{margin-top:var(--entre);padding-top:var(--i4);border-top:1px solid var(--rule)}
-.franja h2{font:700 1rem/1.3 var(--f-text)}
+.franja{margin-top:var(--sec);padding-top:var(--i4);border-top:1px solid var(--rule)}
+.franja h2{font:700 1.125rem/1.3 var(--f-text);color:var(--muted)}
+.leyenda{margin-top:var(--i2);font-size:.75rem;line-height:1.5;color:var(--muted);max-width:44em}
 .franja .f{color:var(--muted);font-size:.8125rem}
 .conteos{display:grid;grid-template-columns:repeat(4,auto);justify-content:start;gap:var(--i2) var(--entre);margin-top:var(--i2)}
 .conteos li{display:flex;align-items:baseline;gap:var(--i2)}
@@ -129,11 +135,11 @@ html[data-type="b"] .veredicto,html[data-type="b"] .zona h1,html[data-type="b"] 
 .conteos .pal{color:var(--muted);font-size:.8125rem}
 @media (max-width:479px){.conteos{grid-template-columns:repeat(2,auto)}}
 .franja details{margin-top:var(--i2)}
-.franja summary{font:700 1rem/1.3 var(--f-text);display:flex;align-items:center;justify-content:space-between;min-height:44px;cursor:pointer;list-style:none;padding-inline:0;border-radius:var(--r)}
+.franja summary{font:700 1rem/1.3 var(--f-text);color:var(--muted);display:flex;align-items:center;justify-content:space-between;min-height:44px;cursor:pointer;list-style:none;padding-inline:0;border-radius:var(--r)}
 .franja summary::-webkit-details-marker{display:none}
 .franja summary::after{content:"+";font:400 1rem/1 var(--f-mono);color:var(--muted)}
 .franja details[open]>summary::after{content:"\2212"}
-.franja summary:hover{background:var(--surface)}
+.franja summary:hover{background:var(--hover)}
 .franja summary:active{background:var(--press)}
 .franja ul{margin-top:var(--i2)}
 .franja li.t{display:flex;justify-content:space-between;gap:var(--i4);padding-block:var(--i1)}
@@ -142,19 +148,21 @@ html[data-type="b"] .veredicto,html[data-type="b"] .zona h1,html[data-type="b"] 
 
 /* Grupos */
 .grupo{margin-top:var(--sec)}
-.cab + .grupo,.franja + .grupo{margin-top:48px}
-.grupo h2,.sinh>summary{font:700 1.25rem/1.3 var(--f-text)}
+.cab + .grupo,.franja + .grupo{margin-top:var(--sec)}
+.grupo h2,.sinh>summary{font:700 1.125rem/1.3 var(--f-text);color:var(--muted)}
+.grupo.accion h2{font:700 1.75rem/1.2 var(--f-text);color:var(--text)}
 .grupo h2 .cuenta,.sinh>summary .cuenta{font:400 .8125rem/1 var(--f-mono);font-variant-numeric:tabular-nums;color:var(--muted);margin-left:var(--i2)}
 .grupo h2{margin-bottom:var(--i1)}
+.grupo.accion h2 .cuenta{color:var(--signal);font-size:1rem}
 .grupo>.nota{margin-bottom:var(--i2);font-size:.8125rem;max-width:44em}
 .grupo>h2 + .filas{margin-top:var(--i2)}
 .filas{border-top:1px solid var(--rule)}
 .filas>li{border-bottom:1px solid var(--rule)}
-.fila>summary{display:grid;grid-template-columns:auto 1fr auto 1rem;grid-template-areas:"sev . base mas" "nom nom nom nom";align-items:center;column-gap:var(--i3);row-gap:var(--i1);min-height:44px;padding:var(--i3) var(--i3);border-radius:var(--r);cursor:pointer;list-style:none}
+.fila>summary{display:grid;grid-template-columns:auto 1fr auto 1rem;grid-template-areas:"sev . base mas" "nom nom nom nom";align-items:center;column-gap:var(--i3);row-gap:var(--i1);min-height:56px;padding:var(--i3);border-radius:var(--r);cursor:pointer;list-style:none}
 .fila>summary::-webkit-details-marker{display:none}
 .fila>summary::after{grid-area:mas;content:"+";font:400 1rem/1 var(--f-mono);color:var(--muted);text-align:center}
 .fila[open]>summary::after{content:"\2212"}
-.fila>summary:hover{background:var(--surface)}
+.fila>summary:hover{background:var(--hover)}
 .fila>summary:active{background:var(--press)}
 .fila>summary:focus-visible{outline-offset:-2px}
 .sev{grid-area:sev;display:inline-flex;align-items:center;gap:var(--i2);font:400 .8125rem/1 var(--f-mono);letter-spacing:.08em;font-variant-numeric:tabular-nums;white-space:nowrap}
@@ -164,39 +172,44 @@ html[data-type="b"] .veredicto,html[data-type="b"] .zona h1,html[data-type="b"] 
 @media (min-width:600px){
   .fila>summary{grid-template-columns:10.5rem 1fr auto 1rem;grid-template-areas:"sev nom base mas"}
 }
-.accion .sev{color:var(--signal)}
+.accion .sev{color:var(--sevtxt)}
 .fp .nom,.fp .sev{color:var(--muted)}
 
 /* Medidor: 4 segmentos iguales; lleno = severidad alcanzada, vacío = contorno */
 .medidor{display:inline-flex;gap:3px}
+.medidor.xl{gap:4px}
+.medidor.xl .seg{width:14px;height:20px}
+.medidor.off .seg{background:transparent;border-color:var(--control)}
+.zona .medidor,.errorbox .medidor{margin-bottom:var(--i2)}
 .seg{width:8px;height:14px;border:1px solid var(--control);border-radius:var(--r)}
 .seg.l{border-color:var(--text);background:var(--text)}
 .accion .seg.l{border-color:var(--signal);background:var(--signal)}
 .fp .seg.l{border-color:var(--muted);background:var(--muted)}
 
 /* Detalle */
-.detalle{padding:var(--i4) var(--i3) var(--entre);background:var(--surface);border-radius:var(--r);animation:abre 120ms ease-out}
+.detalle{padding:var(--i4) var(--i3) var(--entre);background:var(--panel);border-radius:var(--r);animation:abre 120ms ease-out}
 @keyframes abre{from{opacity:0}to{opacity:1}}
 .detalle .v{max-width:44em;white-space:pre-line;overflow-wrap:anywhere}
 .detalle p.v.rv{font:400 .8125rem/1.6 var(--f-mono);font-variant-numeric:tabular-nums}
 .detalle dl{margin-top:var(--i4);display:grid;gap:var(--i3)}
-.detalle dt{color:var(--muted);font-size:.8125rem;line-height:1.4}
+.detalle dt{color:var(--muted);font-size:.75rem;line-height:1.4;letter-spacing:.02em}
 .detalle dd{margin-top:var(--i1);max-width:44em;white-space:pre-line;overflow-wrap:anywhere}
 @media (min-width:720px){
-  .detalle dl>div{display:grid;grid-template-columns:9rem 1fr;gap:var(--i4)}
+  .detalle dl>div{display:grid;grid-template-columns:7rem 1fr;gap:var(--i4)}
   .detalle dd{margin-top:0}
   .detalle dt{padding-top:3px}
 }
 .detalle dd.mono{font-size:.8125rem;white-space:normal}
 .detalle .corregir dt{color:var(--text);font-weight:700}
-.detalle .contradice{margin-top:var(--i4);color:var(--signal)}
+.detalle .corregir dd{font-size:.9375rem}
+.detalle .contradice{margin-top:var(--i4);color:var(--sevtxt)}
 
 /* Sin hallazgo (colapsado) */
 .sinh>summary{display:flex;align-items:center;min-height:44px;cursor:pointer;list-style:none;padding-inline:0;border-radius:var(--r)}
 .sinh>summary::-webkit-details-marker{display:none}
 .sinh>summary::after{content:"+";margin-left:auto;font:400 1rem/1 var(--f-mono);color:var(--muted)}
 .sinh[open]>summary::after{content:"\2212"}
-.sinh>summary:hover{background:var(--surface)}
+.sinh>summary:hover{background:var(--hover)}
 .sinh>summary:active{background:var(--press)}
 .sinh .filas{margin-top:var(--i2)}
 .sinh li{padding-block:var(--i3)}
@@ -207,15 +220,16 @@ html[data-type="b"] .veredicto,html[data-type="b"] .zona h1,html[data-type="b"] 
 .sinh .vv{margin-top:var(--i1);font-size:.8125rem;color:var(--muted);max-width:44em;overflow-wrap:anywhere}
 
 /* Cierre */
-.cierre{margin-top:var(--entre);padding-top:var(--entre);border-top:1px solid var(--rule)}
+.cierre{margin-top:var(--sec);padding-top:var(--entre);border-top:1px solid var(--rule)}
 .cierre .fin{font:700 1.25rem/1.3 var(--f-text)}
 .cierre .umbrales{margin-top:var(--i2);font:400 .8125rem/1.6 var(--f-mono);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.cierre .umbrales .par{white-space:nowrap}
 .cierre .como{margin-top:var(--i2)}
 .cierre .como>summary{display:flex;align-items:center;justify-content:space-between;min-height:44px;cursor:pointer;list-style:none;padding-inline:0;border-radius:var(--r);color:var(--muted);font-size:.8125rem}
 .cierre .como>summary::-webkit-details-marker{display:none}
 .cierre .como>summary::after{content:"+";font:400 1rem/1 var(--f-mono)}
 .cierre .como[open]>summary::after{content:"\2212"}
-.cierre .como>summary:hover{background:var(--surface)}
+.cierre .como>summary:hover{background:var(--hover)}
 .cierre .como>summary:active{background:var(--press)}
 .cierre .como .cola{margin-top:0}
 .cierre .cola{margin-top:var(--i2);font-size:.8125rem;color:var(--muted);max-width:44em}
@@ -235,6 +249,7 @@ html[data-type="b"] .veredicto,html[data-type="b"] .zona h1,html[data-type="b"] 
 <main class="col" id="main">
   <section class="carga" id="vacio" aria-labelledby="t-vacio">
     <div class="zona">
+      <span class="medidor xl off" aria-hidden="true"><span class="seg"></span><span class="seg"></span><span class="seg"></span><span class="seg"></span></span>
       <h1 id="t-vacio">Suelta un reporte.</h1>
       <p>Arrastra aquí el JSON de <span class="mono">centinela scan --format json</span> o elige el archivo.</p>
       <label class="btn" id="elegir">Elegir archivo<input type="file" accept=".json,application/json" aria-label="Elegir reporte JSON"></label>
@@ -263,7 +278,7 @@ const CLASES = ['new', 'fixed', 'persisting', 'not_comparable'];
 const PALABRA_BASE = { new: 'Nuevo', fixed: 'Arreglado', persisting: 'Sigue', not_comparable: 'Sin comparar' };
 const ORDEN_BASE = { new: 0, persisting: 1, not_comparable: 2, fixed: 3 };
 const PALABRA_ESTADO = { not_run: 'No se ejecutó', timed_out: 'Tiempo agotado', degraded: 'Ejecución degradada' };
-const PALABRA_ETIQUETA = { confirmed: 'Confirmada por el LLM', likely_fp: 'Probable falso positivo según el LLM', needs_review: 'El LLM pide revisión humana' };
+const PALABRA_ETIQUETA = { confirmed: 'Confirmada por el LLM', likely_fp: 'Probable falso positivo según el LLM', needs_review: 'El LLM pidió revisión humana' };
 
 // Neutraliza controles y marcas bidi: se muestran como \uXXXX visible en vez de actuar.
 function limpio(valor) {
@@ -359,7 +374,7 @@ function titular(m) {
   if (n > 0) return { senal: true, num: String(n), resto: (n === 1 ? ' exige acción' : ' exigen acción') };
   if (m.g.revisar.length + m.g.fp.length > 0) return { num: '', resto: 'Sin hallazgos que exijan acción' };
   if (conVeredicto === 0) return { num: '', resto: m.g.sinveredicto.length ? 'Ninguna prueba terminó' : 'El reporte no trae pruebas' };
-  return { num: '0 vulnerables', resto: ' en ' + conVeredicto + (conVeredicto === 1 ? ' prueba' : ' pruebas') };
+  return { num: '0', resto: ' vulnerables en ' + conVeredicto + (conVeredicto === 1 ? ' prueba' : ' pruebas') };
 }
 
 function subtitulo(m) {
@@ -375,9 +390,21 @@ function subtitulo(m) {
 function distribucion(porSev) {
   const ul = el('ul', 'dist');
   for (const k of ['critical', 'high', 'medium', 'low']) {
-    if (porSev[k] > 0) ul.append(el('li', null, medidor(SEV[k].n), el('span', 'c', porSev[k]), el('span', null, porSev[k] === 1 ? SEV[k].uno : SEV[k].varias)));
+    if (porSev[k] > 0) ul.append(el('li', null, medidor(SEV[k].n, 'xl'), el('span', 'c', porSev[k]), el('span', null, porSev[k] === 1 ? SEV[k].uno : SEV[k].varias), el('span', 'frac', SEV[k].n + '/4')));
   }
   return ul;
+}
+
+// Variante apagada: sin severidad que medir (limpio, nada que exija acción).
+function distribucionApagada() {
+  return el('ul', 'dist', el('li', null, medidor(0, 'xl'), el('span', 'frac', '0/4'), el('span', null, 'sin gravedad que medir')));
+}
+
+function motivoRevision(f) {
+  if (f.source === 'llm_unavailable') return 'No hubo respuesta del LLM; revísalo a mano.';
+  if (f.source === 'degraded_missing') return 'El triaje no devolvió etiqueta; revísalo a mano.';
+  if (f.source === 'degraded_invalid') return 'El triaje devolvió una etiqueta inválida; revísalo a mano.';
+  return 'El LLM pidió revisión humana.';
 }
 
 function fecha(iso) {
@@ -433,9 +460,15 @@ function autochequeo() {
     const t1 = titular(analizar(doc([con({ severity: 'critical', label: 'confirmed', source: 'llm' }), con({ label: 'confirmed', source: 'llm' })])));
     assert(t1.num === '2' && t1.resto === ' exigen acción' && t1.senal, JSON.stringify(t1));
     const t0 = titular(analizar(doc([con({ vulnerable: false })])));
-    assert(t0.num === '0 vulnerables' && !t0.senal && !/segur/i.test(t0.resto), JSON.stringify(t0));
+    assert(t0.num === '0' && t0.resto.startsWith(' vulnerables') && !t0.senal && !/segur/i.test(t0.resto), JSON.stringify(t0));
     const tv = titular(analizar(doc([con({ status: 'timed_out', vulnerable: false })])));
     assert(tv.resto === 'Ninguna prueba terminó', JSON.stringify(tv));
+  });
+  caso('motivoRevision: texto humano, sin códigos', () => {
+    for (const src of ['degraded_missing', 'degraded_invalid', 'llm_unavailable', 'llm']) {
+      const t = motivoRevision(con({ source: src }));
+      assert(!/degraded|needs_review|llm_unavailable/.test(t) && t.length > 10, src + ': ' + t);
+    }
   });
   caso('validar: esquema distinto y hallazgo sin campo', () => {
     assert(validar({ schema: 'centinela.report/2', findings: [] }).includes('centinela.report/1'), 'esquema');
@@ -471,8 +504,8 @@ function el(tag, cls, ...hijos) {
   return e;
 }
 
-function medidor(n) {
-  const m = el('span', 'medidor');
+function medidor(n, extra) {
+  const m = el('span', 'medidor' + (extra ? ' ' + extra : '') + (n === 0 ? ' off' : ''));
   m.setAttribute('aria-hidden', 'true');
   for (let k = 1; k <= 4; k++) m.append(el('span', k <= n ? 'seg l' : 'seg'));
   return m;
@@ -482,10 +515,10 @@ function fila(x) {
   const { f, e, clase } = x;
   const sev = SEV[f.severity];
   const conMedidor = e.grupo === 'accion' || e.grupo === 'revisar' || e.grupo === 'fp';
-  const sevEl = el('span', 'sev', conMedidor ? medidor(sev.n) : null, conMedidor ? sev.txt + ' ' + sev.n + '/4' : sev.txt);
+  const sevEl = el('span', 'sev', conMedidor ? medidor(sev.n) : medidor(0), conMedidor ? sev.txt + ' ' + sev.n + '/4' : sev.txt);
   let por = null;
   if (e.grupo === 'sinveredicto') por = PALABRA_ESTADO[f.status] + (f.status_reason ? ': ' + f.status_reason : '');
-  else if (e.grupo === 'revisar') por = e.degradado ? 'Sin etiqueta del LLM (' + limpio(f.source) + ')' : PALABRA_ETIQUETA.needs_review;
+  else if (e.grupo === 'revisar') por = motivoRevision(f);
   const nom = el('span', 'nom', f.test_id, por ? el('span', 'por', por) : null);
   const sum = el('summary', null, sevEl, nom, clase ? el('span', 'base', PALABRA_BASE[clase]) : el('span', 'base'));
 
@@ -497,15 +530,16 @@ function fila(x) {
     dl.append(g);
   };
   let etiqueta;
-  if (e.degradado) etiqueta = 'Sin etiqueta del LLM: el origen es ' + limpio(f.source) + (f.label ? '. Etiqueta cruda, no es juicio del LLM: ' + limpio(f.label) : '');
+  if (e.degradado) etiqueta = motivoRevision(f);
   else if (e.etiqueta) etiqueta = PALABRA_ETIQUETA[e.etiqueta];
-  else if (f.status === 'ran' && f.vulnerable) etiqueta = 'Sin etiqueta del LLM';
+  else if (f.status === 'ran' && f.vulnerable) etiqueta = 'Sin etiqueta del LLM.';
+  par('corregir', 'Cómo corregir', f.fix);
   par(null, 'Etiqueta', etiqueta);
   par(null, 'Justificación', f.rationale);
-  par('corregir', 'Cómo corregir', f.fix);
   par(null, 'Referencia', f.reference);
   par(null, 'Estado', f.status === 'ran' ? null : PALABRA_ESTADO[f.status] + (f.status_reason ? ': ' + f.status_reason : ''));
-  par(null, 'Id', f.id + ' · ' + f.category, true);
+  // El código crudo vive solo aquí, en mono.
+  par(null, 'Id y origen', f.id + ' · ' + f.category + (f.source ? ' · origen ' + f.source : '') + (e.degradado && f.label ? ' · etiqueta cruda ' + f.label : ''), true);
 
   const det = el('div', 'detalle', f.verdict ? el('p', 'v rv', f.verdict) : el('p', 'v muted', 'Sin veredicto del runner.'), dl);
   if (clase === 'fixed' && f.vulnerable) det.append(el('p', 'contradice', 'El baseline lo marca como arreglado, pero esta corrida lo reporta vulnerable.'));
@@ -554,6 +588,7 @@ function franja(b, d, m) {
   const ul = el('ul', 'conteos');
   for (const k of ['new', 'fixed', 'persisting', 'not_comparable']) ul.append(el('li', null, el('span', 'num', b.counts[k]), el('span', 'pal', PALABRA_BASE[k])));
   s.append(ul);
+  s.append(el('p', 'leyenda', 'Nuevo: no estaba en el baseline · Sigue: ya estaba · Arreglado: ya no está · Sin comparar: falta el veredicto en una de las dos corridas.'));
   if (!b.fingerprint_matches) {
     s.append(el('p', 'aviso', 'La lista blanca cambió desde el baseline (huella del baseline ', el('span', 'mono', b.fingerprint), ', actual ', el('span', 'mono', d.target.fingerprint), '). Las clases pueden no ser comparables.'));
   }
@@ -569,8 +604,9 @@ function cierre(m) {
   const n = m.g.accion.length;
   const c = el('footer', 'cierre');
   c.append(el('p', 'fin', n === 0 ? 'Fin del reporte. Nada exige acción.' : 'Fin del reporte. ' + n + (n === 1 ? ' exige acción.' : ' exigen acción.')));
-  c.append(el('p', 'umbrales', '--fail-on  critical ' + m.umbral.critical + ' · high ' + m.umbral.high + ' · medium ' + m.umbral.medium + ' · low ' + m.umbral.low));
-  c.append(el('p', 'cola', 'Con --fail-on, el CLI sale con código 4 si el umbral elegido tiene alguna.'));
+  const par = (k) => el('span', 'par', k + ' ' + m.umbral[k]);
+  c.append(el('p', 'umbrales', 'Si usas --fail-on: ', par('critical'), ' · ', par('high'), ' · ', par('medium'), ' · ', par('low')));
+  c.append(el('p', 'cola', 'Si el umbral elegido tiene alguna, el CLI sale con código 4.'));
   c.append(el('details', 'como', el('summary', null, 'Cómo se calcula'),
     el('p', 'cola', 'Cuenta las pruebas que corrieron y salieron vulnerables con severidad igual o mayor al umbral, probables falsos positivos incluidos. Con --trust-llm-fp se descuentan los que el LLM marcó likely_fp. Si ninguna alcanza el umbral pero hay pruebas timed_out o degraded en él, el código es 5. Pruebas timed_out o degraded en este reporte, de cualquier severidad: ' + m.incompletas + '.')));
   return c;
@@ -581,23 +617,21 @@ function pintar(d) {
   const t = titular(m);
   const raiz = document.getElementById('reporte');
   raiz.replaceChildren();
-  const h1 = el('h1', t.senal ? 'veredicto' : 'veredicto calma', t.num ? el('span', t.senal ? 'n' : null, t.num) : null, t.resto);
+  const h1 = el('h1', 'veredicto', t.num ? el('span', t.senal ? 'n sig' : 'n', t.num) : null, t.resto);
   const cab = el('section', 'cab', h1);
-  if (m.g.accion.length > 0) cab.append(distribucion(m.porSev));
+  cab.append(m.g.accion.length > 0 ? distribucion(m.porSev) : distribucionApagada());
   const sub = subtitulo(m);
   if (sub) cab.append(el('p', 'sub', sub));
   if (m.g.accion.length === 0) cab.append(el('p', 'sub', '0 vulnerables no es lo mismo que seguro: el reporte cubre solo las pruebas que se ejecutaron.'));
   const meta = el('dl', 'meta');
-  meta.append(el('dt', null, 'Target'), el('dd', null, d.target.url));
-  meta.append(el('dt', null, 'Generado'), el('dd', 'txt', fecha(d.generated_at)));
-  meta.append(el('dt', null, 'Huella'), el('dd', null, d.target.fingerprint));
+  for (const [r, v] of [['Target', d.target.url], ['Generado', fecha(d.generated_at)], ['Huella', d.target.fingerprint]]) meta.append(el('div', null, el('dt', null, r), el('dd', null, v)));
   cab.append(meta);
   raiz.append(cab);
   if (d.baseline) raiz.append(franja(d.baseline, d, m));
   const partes = [
     grupo('accion', 'Exige acción', null, m.g.accion),
-    grupo('revisar', 'Para revisar', 'El LLM pidió revisión o no hubo etiqueta.', m.g.revisar),
-    grupo('fp', 'Probable falso positivo', 'No cuentan en el titular.', m.g.fp),
+    grupo('revisar', 'Para revisar', 'Revísalas a mano: el LLM no las confirmó.', m.g.revisar),
+    grupo('fp', 'Probable falso positivo', 'No cuentan en el resumen de arriba.', m.g.fp),
     grupo('sinveredicto', 'Sin veredicto', 'No equivale a limpio.', m.g.sinveredicto),
     grupoLimpio(m.g.limpio)
   ];
@@ -611,7 +645,7 @@ function mostrar(que) {
   document.getElementById('vacio').hidden = que !== 'vacio';
   document.getElementById('error').hidden = que !== 'error';
   document.getElementById('reporte').hidden = que !== 'reporte';
-  document.getElementById('otro').hidden = que === 'vacio';
+  document.getElementById('otro').hidden = que === 'vacio' || que === 'error';
   window.scrollTo(0, 0);
 }
 
@@ -625,7 +659,8 @@ function error(titulo, motivo) {
   inp.setAttribute('aria-label', 'Elegir otro reporte JSON');
   otro.append(inp);
   conectar(inp);
-  box.append(el('h1', null, titulo), el('p', 'motivo', motivo), otro);
+  box.append(medidor(0, 'xl'), el('h1', null, titulo), el('p', 'motivo', motivo),
+    el('p', null, 'Genera un reporte válido y suéltalo aquí:'), el('p', 'cmd', 'centinela scan --target URL --format json --report reporte.json'), otro);
   mostrar('error');
 }
 

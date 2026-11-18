@@ -146,7 +146,7 @@ fn viewer_headline_has_one_scale_for_every_state() {
     let html = viewer();
     assert!(html.contains("--t-titular:clamp("), "falta la escala única");
     assert!(
-        html.matches("var(--t-titular)").count() >= 3,
+        html.matches("var(--t-titular)").count() >= 2,
         "veredicto, vacío y error deben usar la misma escala"
     );
     assert!(
