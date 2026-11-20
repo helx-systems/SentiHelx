@@ -790,7 +790,11 @@ impl<'a> Ctx<'a> {
             let distinct = !baseline.is_2xx() || r.body != baseline.body;
             if r.is_2xx() && distinct && has_marker(rel, &r.body) {
                 let marker = if rel == GIT_HEAD && !r.body.trim_start().starts_with("ref: ") {
-                    "40 hex"
+                    if r.body.trim().len() == 64 {
+                        "64 hex"
+                    } else {
+                        "40 hex"
+                    }
                 } else {
                     default_marker
                 };
@@ -2118,6 +2122,7 @@ mod tests {
         let f = exposed(&fx);
         assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
         assert!(f.evidence.contains("/.git/HEAD") && f.evidence.contains("/.git/config"));
+        assert!(f.evidence.contains("'40 hex'"));
 
         // Repositorio sha256 con commit hash de 64 hex:
         let fx_sha256 = spawn(|r| match r.path.as_str() {
@@ -2128,7 +2133,12 @@ mod tests {
             ),
             _ => reply(404, &[], "nada"),
         });
-        assert!(exposed(&fx_sha256).evidence.starts_with("VULNERABLE"));
+        let ev_sha256 = exposed(&fx_sha256).evidence;
+        assert!(ev_sha256.starts_with("VULNERABLE"));
+        assert!(
+            ev_sha256.contains("'64 hex'"),
+            "evidencia esperada con '64 hex', obtenida: {ev_sha256}"
+        );
 
         // Negativos: 38 hex o texto no hexadecimal no se consideran commit hash
         let fx_neg = spawn(|r| match r.path.as_str() {
