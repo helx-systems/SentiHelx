@@ -3,6 +3,7 @@
 use crate::baseline::{display_url, Class, Comparison};
 use crate::redact::strip_ansi;
 use crate::types::{DegradedReason, Finding, Label, Severity, Source, Status, Verdict};
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -81,7 +82,7 @@ fn clean(s: &str) -> String {
 /// Solo para los tests de formato; `scan` usa `render_report_with`.
 #[cfg(test)]
 pub fn render_report(findings: &[Finding], verdicts: &[Verdict]) -> String {
-    render_report_with(findings, verdicts, "2026-01-01T00:00:00Z")
+    render_report_with(findings, verdicts, "2026-01-01T00:00:00Z", &Cwes::new())
 }
 
 /// Sección "Alcance y límites": todo sale de `Finding.status` y de texto fijo, nunca del LLM.
@@ -129,6 +130,7 @@ pub fn render_report_with(
     findings: &[Finding],
     verdicts: &[Verdict],
     generated_at: &str,
+    cwes: &Cwes,
 ) -> String {
     let mut ordered: Vec<&Finding> = findings.iter().collect();
     ordered.sort_by_key(|f| f.order);
@@ -153,6 +155,9 @@ pub fn render_report_with(
         ));
         out.push_str(&format!("- ID: {}\n", clean(&f.id)));
         out.push_str(&format!("- Severidad: {}\n", severity_text(f.severity)));
+        if let Some(cwe) = cwes.get(&f.test_id) {
+            out.push_str(&format!("- CWE: {}\n", clean(cwe)));
+        }
         out.push_str(&format!("- Estado: {}\n", status_text(&f.status)));
         match verdicts.iter().find(|v| v.finding_id == f.id) {
             Some(v) => {
@@ -214,6 +219,9 @@ pub(crate) fn is_vulnerable_ran(f: &Finding) -> bool {
 fn opt_clean(s: &Option<String>) -> Option<String> {
     s.as_deref().map(strip_ansi)
 }
+
+/// `test_id` -> `CWE-<n>`, tomado del catálogo (`Catalog::cwes`).
+pub type Cwes = HashMap<String, String>;
 
 pub(crate) const REPORT_SCHEMA: &str = "centinela.report/1";
 
@@ -298,7 +306,7 @@ fn baseline_state(class: Class) -> Option<&'static str> {
 pub fn render_json(findings: &[Finding], verdicts: &[Verdict]) -> String {
     to_pretty(&serde_json::json!({
         "schema": REPORT_SCHEMA,
-        "findings": json_findings(findings, verdicts),
+        "findings": json_findings(findings, verdicts, &Cwes::new()),
     }))
 }
 
@@ -310,13 +318,14 @@ pub fn render_json_with(
     target_url: &str,
     fingerprint: &str,
     generated_at: &str,
+    cwes: &Cwes,
     comparison: Option<&Comparison>,
 ) -> String {
     let mut doc = serde_json::json!({
         "schema": REPORT_SCHEMA,
         "generated_at": generated_at,
         "target": {"url": display_url(target_url), "fingerprint": fingerprint},
-        "findings": json_findings(findings, verdicts),
+        "findings": json_findings(findings, verdicts, cwes),
     });
     if let Some(c) = comparison {
         doc["baseline"] = comparison_json(c);
@@ -324,7 +333,11 @@ pub fn render_json_with(
     to_pretty(&doc)
 }
 
-fn json_findings(findings: &[Finding], verdicts: &[Verdict]) -> Vec<serde_json::Value> {
+fn json_findings(
+    findings: &[Finding],
+    verdicts: &[Verdict],
+    cwes: &Cwes,
+) -> Vec<serde_json::Value> {
     ordered(findings)
         .into_iter()
         .map(|f| {
@@ -344,6 +357,7 @@ fn json_findings(findings: &[Finding], verdicts: &[Verdict]) -> Vec<serde_json::
                 "rationale": v.map(|v| strip_ansi(&v.rationale)),
                 "fix": opt_clean(&f.fix),
                 "reference": opt_clean(&f.reference),
+                "cwe": cwes.get(&f.test_id).map(|c| strip_ansi(c)),
             })
         })
         .collect()
@@ -352,6 +366,11 @@ fn json_findings(findings: &[Finding], verdicts: &[Verdict]) -> Vec<serde_json::
 fn to_pretty(v: &serde_json::Value) -> String {
     // `Display` alterno de `Value` = pretty, sin camino de error.
     format!("{v:#}\n")
+}
+
+/// Número de un `CWE-<n>` (el catálogo ya lo validó; aquí solo se descarta lo que no encaje).
+fn cwe_number(cwe: &str) -> Option<u32> {
+    strip_ansi(cwe).strip_prefix("CWE-")?.parse().ok()
 }
 
 fn sarif_level(s: Severity) -> &'static str {
@@ -368,7 +387,7 @@ fn sarif_level(s: Severity) -> &'static str {
 /// Solo para los tests de formato; `scan` usa `render_sarif_with`.
 #[cfg(test)]
 pub fn render_sarif(findings: &[Finding], verdicts: &[Verdict], target_url: &str) -> String {
-    render_sarif_with(findings, verdicts, target_url, None)
+    render_sarif_with(findings, verdicts, target_url, &Cwes::new(), None)
 }
 
 /// Con `--baseline`, cada resultado lleva `baselineState` (`new` o `unchanged`).
@@ -376,6 +395,7 @@ pub fn render_sarif_with(
     findings: &[Finding],
     verdicts: &[Verdict],
     target_url: &str,
+    cwes: &Cwes,
     comparison: Option<&Comparison>,
 ) -> String {
     // `[REDACTED]` no es un URI válido (los corchetes literales no van en userinfo, query ni fragmento).
@@ -385,6 +405,7 @@ pub fn render_sarif_with(
 
     let mut rules: Vec<serde_json::Value> = Vec::new();
     let mut seen: Vec<&str> = Vec::new();
+    let mut taxa: BTreeSet<u32> = BTreeSet::new();
     for f in &sorted {
         if seen.contains(&f.test_id.as_str()) {
             continue;
@@ -408,6 +429,14 @@ pub fn render_sarif_with(
         if let Some(r) = reference.filter(|r| r.starts_with("http://") || r.starts_with("https://"))
         {
             rule["helpUri"] = serde_json::Value::String(r);
+        }
+        if let Some(n) = cwes.get(&f.test_id).and_then(|c| cwe_number(c)) {
+            taxa.insert(n);
+            rule["properties"] = serde_json::json!({"tags": [format!("external/cwe/cwe-{n}")]});
+            rule["relationships"] = serde_json::json!([{
+                "target": {"id": n.to_string(), "toolComponent": {"name": "CWE"}},
+                "kinds": ["superset"],
+            }]);
         }
         rules.push(rule);
     }
@@ -455,21 +484,30 @@ pub fn render_sarif_with(
         })
         .collect();
 
+    let mut run = serde_json::json!({
+        "tool": {"driver": {
+            "name": "centinela",
+            "version": env!("CARGO_PKG_VERSION"),
+            "rules": rules,
+        }},
+        "invocations": [{
+            "executionSuccessful": true,
+            "toolExecutionNotifications": notifications,
+        }],
+        "results": results,
+    });
+    if !taxa.is_empty() {
+        run["taxonomies"] = serde_json::json!([{
+            "name": "CWE",
+            "organization": "MITRE",
+            "informationUri": "https://cwe.mitre.org/",
+            "taxa": taxa.iter().map(|n| serde_json::json!({"id": n.to_string()})).collect::<Vec<_>>(),
+        }]);
+    }
     to_pretty(&serde_json::json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
-        "runs": [{
-            "tool": {"driver": {
-                "name": "centinela",
-                "version": env!("CARGO_PKG_VERSION"),
-                "rules": rules,
-            }},
-            "invocations": [{
-                "executionSuccessful": true,
-                "toolExecutionNotifications": notifications,
-            }],
-            "results": results,
-        }],
+        "runs": [run],
     }))
 }
 
@@ -700,7 +738,7 @@ mod tests {
 
     #[test]
     fn render_report_header_carries_utc_date() {
-        let out = render_report_with(&[], &[], "2026-11-16T01:02:03Z");
+        let out = render_report_with(&[], &[], "2026-11-16T01:02:03Z", &Cwes::new());
         assert!(
             out.contains(
                 "Fecha (UTC): 2026-11-16T01:02:03Z
@@ -713,7 +751,7 @@ mod tests {
     #[test]
     fn render_report_scope_separates_completed_from_not_concluded() {
         let (findings, _) = mixed();
-        let out = render_report_with(&findings, &[], "2026-11-16T01:02:03Z");
+        let out = render_report_with(&findings, &[], "2026-11-16T01:02:03Z", &Cwes::new());
         let scope = out
             .split(
                 "## Alcance y límites
@@ -770,7 +808,7 @@ mod tests {
     #[test]
     fn render_report_scope_omits_not_concluded_when_all_ran() {
         let findings = vec![finding(0, "T0#0", Status::Ran)];
-        let out = render_report_with(&findings, &[], "x");
+        let out = render_report_with(&findings, &[], "x", &Cwes::new());
         assert!(
             out.contains(
                 "- Corrieron: 1 de 1 pruebas (T0)
@@ -785,10 +823,113 @@ mod tests {
     fn render_report_scope_escapes_reasons_and_precedes_findings() {
         let reason = "a | b\n# h \u{1b}[31mroj";
         let findings = vec![finding(0, "T0#0", Status::NotRun(reason.into()))];
-        let out = render_report_with(&findings, &[], "x");
+        let out = render_report_with(&findings, &[], "x", &Cwes::new());
         assert!(!out.contains('\u{1b}'), "{out}");
         assert!(out.contains("a \\| b\n\\# h roj"), "{out}");
         assert!(out.find("## Alcance y límites").unwrap() < out.find("## T0 (").unwrap());
+    }
+
+    fn cwes_of(pairs: &[(&str, &str)]) -> Cwes {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn render_report_shows_cwe_only_for_tests_that_declare_it() {
+        let findings = vec![
+            finding(0, "T0#0", Status::Ran),
+            finding(1, "T1#0", Status::Ran),
+        ];
+        let out = render_report_with(&findings, &[], "x", &cwes_of(&[("T1", "CWE-79")]));
+        assert_eq!(out.matches("- CWE: ").count(), 1, "{out}");
+        let t1 = out.split("## T1 (").nth(1).unwrap();
+        assert!(t1.contains("- CWE: CWE-79\n"), "{out}");
+    }
+
+    #[test]
+    fn render_json_with_adds_cwe_per_finding_and_null_otherwise() {
+        let (findings, verdicts) = mixed();
+        let raw = render_json_with(
+            &findings,
+            &verdicts,
+            "http://h.test",
+            "fp",
+            "2026-11-16T01:02:03Z",
+            &cwes_of(&[("T2", "CWE-942")]),
+            None,
+        );
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let by_test = |t: &str| {
+            v["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["test_id"] == t)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(by_test("T2")["cwe"], "CWE-942");
+        assert!(by_test("T0")["cwe"].is_null());
+        assert_eq!(v["schema"], "centinela.report/1");
+    }
+
+    #[test]
+    fn render_sarif_declares_cwe_in_rule_tags_relationships_and_taxonomy() {
+        let (findings, verdicts) = mixed();
+        let raw = render_sarif_with(
+            &findings,
+            &verdicts,
+            "http://h.test",
+            &cwes_of(&[("T2", "CWE-942"), ("T0", "CWE-693")]),
+            None,
+        );
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let run = &v["runs"][0];
+        let rules = run["tool"]["driver"]["rules"].as_array().unwrap();
+        let rule = |id: &str| rules.iter().find(|r| r["id"] == id).unwrap();
+        assert_eq!(
+            rule("T2")["properties"]["tags"],
+            serde_json::json!(["external/cwe/cwe-942"])
+        );
+        assert_eq!(
+            rule("T2")["relationships"],
+            serde_json::json!([{
+                "target": {"id": "942", "toolComponent": {"name": "CWE"}},
+                "kinds": ["superset"],
+            }])
+        );
+        assert!(rule("T1").get("relationships").is_none());
+        assert!(rule("T1").get("properties").is_none());
+        assert_eq!(
+            run["taxonomies"],
+            serde_json::json!([{
+                "name": "CWE",
+                "organization": "MITRE",
+                "informationUri": "https://cwe.mitre.org/",
+                "taxa": [{"id": "693"}, {"id": "942"}],
+            }])
+        );
+    }
+
+    #[test]
+    fn render_sarif_without_cwe_has_no_taxonomies() {
+        let (findings, verdicts) = mixed();
+        let v = sarif_of(&findings, &verdicts, "http://h.test");
+        assert!(v["runs"][0].get("taxonomies").is_none());
+    }
+
+    #[test]
+    fn render_cwe_text_is_cleaned_in_every_format() {
+        let findings = vec![finding(0, "T0#0", Status::Ran)];
+        let bad = cwes_of(&[("T0", "CWE-1\u{1b}[31m")]);
+        let md = render_report_with(&findings, &[], "x", &bad);
+        let json = render_json_with(&findings, &[], "http://h.test", "fp", "x", &bad, None);
+        let sarif = render_sarif_with(&findings, &[], "http://h.test", &bad, None);
+        for out in [md, json, sarif] {
+            assert!(!out.contains('\u{1b}'), "{out}");
+        }
     }
 
     // ---- salida estructurada (#12) ----
@@ -850,20 +991,20 @@ mod tests {
         let expected = serde_json::json!([
             {"id":"T0#0","test_id":"T0","category":"cat","severity":"low","status":"ran",
              "status_reason":null,"vulnerable":false,"verdict":"OK: presente",
-             "label":"likely_fp","source":"llm","rationale":"ruido","fix":"no aplica","reference":null},
+             "label":"likely_fp","source":"llm","rationale":"ruido","fix":"no aplica","reference":null,"cwe":null},
             {"id":"T1#0","test_id":"T1","category":"cat","severity":"medium","status":"not_run",
              "status_reason":"sin identidad","vulnerable":false,"verdict":"evidencia",
-             "label":"needs_review","source":"llm_unavailable","rationale":"","fix":null,"reference":null},
+             "label":"needs_review","source":"llm_unavailable","rationale":"","fix":null,"reference":null,"cwe":null},
             {"id":"T2#0","test_id":"T2","category":"cat","severity":"critical","status":"ran",
              "status_reason":null,"vulnerable":true,"verdict":"VULNERABLE: falta cabecera",
              "label":"confirmed","source":"llm","rationale":"real","fix":"Configurar X",
-             "reference":"https://developer.mozilla.org/ref"},
+             "reference":"https://developer.mozilla.org/ref","cwe":null},
             {"id":"T3#0","test_id":"T3","category":"cat","severity":"high","status":"timed_out",
              "status_reason":"lento","vulnerable":false,"verdict":"evidencia",
-             "label":"needs_review","source":"degraded_missing","rationale":"x","fix":null,"reference":null},
+             "label":"needs_review","source":"degraded_missing","rationale":"x","fix":null,"reference":null,"cwe":null},
             {"id":"T4#0","test_id":"T4","category":"cat","severity":"high","status":"degraded",
              "status_reason":"429","vulnerable":false,"verdict":"evidencia",
-             "label":"needs_review","source":"degraded_invalid","rationale":"y","fix":null,"reference":null}
+             "label":"needs_review","source":"degraded_invalid","rationale":"y","fix":null,"reference":null,"cwe":null}
         ]);
         assert_eq!(v["findings"], expected);
     }
@@ -1101,6 +1242,7 @@ mod tests {
             "http://h.test",
             "0123456789ab",
             "2026-11-16T01:02:03Z",
+            &Cwes::new(),
             None,
         );
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
