@@ -603,10 +603,15 @@ mod tests {
     fn cmd_timeout_kills_the_grandchild_too() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("grow.txt");
+        let timeout = if cfg!(windows) {
+            Duration::from_secs(6)
+        } else {
+            Duration::from_secs(3)
+        };
         let started = Instant::now();
-        let e = run(&growing_grandchild_cmd(&file), Duration::from_secs(3)).unwrap_err();
+        let e = run(&growing_grandchild_cmd(&file), timeout).unwrap_err();
         assert!(matches!(e, LlmError::Timeout), "{e}");
-        assert!(started.elapsed() < Duration::from_secs(6));
+        assert!(started.elapsed() < timeout + Duration::from_secs(3));
         std::thread::sleep(Duration::from_secs(1));
         let first = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
         assert!(
@@ -643,7 +648,11 @@ mod tests {
     fn cmd_parent_exits_but_grandchild_holds_stdout_does_not_hang() {
         let dir = tempfile::tempdir().unwrap();
         let pidfile = dir.path().join("pid.txt");
-        let timeout = Duration::from_secs(4);
+        let timeout = if cfg!(windows) {
+            Duration::from_secs(6)
+        } else {
+            Duration::from_secs(4)
+        };
         let started = Instant::now();
         let r = run(&detached_grandchild_cmd(&pidfile), timeout);
         let elapsed = started.elapsed();

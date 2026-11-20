@@ -178,7 +178,7 @@ pub fn with_path_override<'a>(target: &Target, t: &'a TestDef) -> Cow<'a, TestDe
 /// Formas en que una credencial puede reaparecer en el target: el valor completo, cada par `n=v` de un
 /// valor `a=1; b=2`, cada `v` de 8 o más caracteres y las formas `%`-codificadas de todo eso.
 /// Largo primero, para que un secreto contenido en otro no deje resto. Un `v` corto solo se enmascara como par.
-// ponytail: no cubre base64 ni escapes JSON; mejora = derivar esas formas aquí.
+// ponytail: no cubre base64; escapes JSON y \/ se derivan para evitar fugas si el target los refleja.
 fn secrets(target: &Target) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for value in target
@@ -200,6 +200,16 @@ fn secrets(target: &Target) -> Vec<String> {
             let encoded = percent_encode(&form);
             forms.push(encoded.replace("%20", "+"));
             forms.push(encoded);
+            let j_esc = json_escape(&form);
+            if j_esc != form {
+                forms.push(j_esc.clone());
+            }
+            if form.contains('/') {
+                forms.push(form.replace('/', "\\/"));
+                if j_esc != form {
+                    forms.push(j_esc.replace('/', "\\/"));
+                }
+            }
         }
         out.extend(forms);
     }
@@ -207,6 +217,16 @@ fn secrets(target: &Target) -> Vec<String> {
     out.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     out.dedup();
     out
+}
+
+/// Escapa caracteres especiales según JSON (RFC 8259) sin las comillas envolventes.
+fn json_escape(s: &str) -> String {
+    if let Ok(json) = serde_json::to_string(s) {
+        if json.len() >= 2 && json.starts_with('"') && json.ends_with('"') {
+            return json[1..json.len() - 1].to_owned();
+        }
+    }
+    s.to_owned()
 }
 
 /// `%XX` para todo byte fuera de los no reservados (RFC 3986); el espacio sale como `%20`.
@@ -576,10 +596,14 @@ impl<'a> Ctx<'a> {
                 ("Access-Control-Request-Method".into(), "GET".into()),
             ];
             let r = self.exec(log, &t.method, path, headers)?;
-            let reflected = r.header("access-control-allow-origin") == Some(origin);
+            // El navegador recorta OWS pero compara byte a byte (sin casing) y
+            // rechaza varias ACAO: una sola cabecera cuenta como reflejo.
+            let mut acao = r.headers_named("access-control-allow-origin");
+            let reflected =
+                matches!((acao.next(), acao.next()), (Some(v), None) if v.trim() == origin);
             let creds = r
-                .header("access-control-allow-credentials")
-                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+                .headers_named("access-control-allow-credentials")
+                .any(|v| v.trim() == "true");
             if origin != self.origin && reflected && creds && found.is_none() {
                 found = Some(origin.to_string());
             }
@@ -770,7 +794,11 @@ impl<'a> Ctx<'a> {
             let distinct = !baseline.is_2xx() || r.body != baseline.body;
             if r.is_2xx() && distinct && has_marker(rel, &r.body) {
                 let marker = if rel == GIT_HEAD && !r.body.trim_start().starts_with("ref: ") {
-                    "40 hex"
+                    if r.body.trim().len() == 64 {
+                        "64 hex"
+                    } else {
+                        "40 hex"
+                    }
                 } else {
                     default_marker
                 };
@@ -2098,6 +2126,7 @@ mod tests {
         let f = exposed(&fx);
         assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
         assert!(f.evidence.contains("/.git/HEAD") && f.evidence.contains("/.git/config"));
+        assert!(f.evidence.contains("'40 hex'"));
 
         // Repositorio sha256 con commit hash de 64 hex:
         let fx_sha256 = spawn(|r| match r.path.as_str() {
@@ -2108,7 +2137,12 @@ mod tests {
             ),
             _ => reply(404, &[], "nada"),
         });
-        assert!(exposed(&fx_sha256).evidence.starts_with("VULNERABLE"));
+        let ev_sha256 = exposed(&fx_sha256).evidence;
+        assert!(ev_sha256.starts_with("VULNERABLE"));
+        assert!(
+            ev_sha256.contains("'64 hex'"),
+            "evidencia esperada con '64 hex', obtenida: {ev_sha256}"
+        );
 
         // Negativos: 38 hex o texto no hexadecimal no se consideran commit hash
         let fx_neg = spawn(|r| match r.path.as_str() {
@@ -2402,6 +2436,17 @@ http_requests_total{user=\"u-secreto\"} 7
             scrubbed(&t, "x tok_abcdefgh12345678XYZ y tok_abcdefgh12345678 z"),
             "x [REDACTED] y [REDACTED] z"
         );
+    }
+
+    #[test]
+    fn runner_scrub_enmascara_credencial_con_escapes_json() {
+        let t = auth_of(
+            "session=tok/abc\"123\\XYZ",
+            (IdentityType::Bearer, "tok/abc\"123\\XYZ"),
+        );
+        // Respuesta del servidor serializada con escape JSON estándar y solidus escape \/ (PHP/Laravel).
+        let json_body = r#"{"echo":"tok\/abc\"123\\XYZ"}"#;
+        assert_eq!(scrubbed(&t, json_body), r#"{"echo":"[REDACTED]"}"#);
     }
 
     #[test]
@@ -2816,6 +2861,34 @@ http_requests_total{user=\"u-secreto\"} 7
             f.evidence,
             "VULNERABLE: refleja el origen 'null' con Access-Control-Allow-Credentials: true"
         );
+    }
+
+    fn cors_evidence(acao: &'static [&'static str], acac: &'static str) -> String {
+        let fx = spawn(move |r| match r.h("origin") {
+            Some(EVIL_ORIGIN) => {
+                let mut h: Vec<(&str, &str)> = acao
+                    .iter()
+                    .map(|v| ("Access-Control-Allow-Origin", *v))
+                    .collect();
+                h.push(("Access-Control-Allow-Credentials", acac));
+                reply(204, &h, "")
+            }
+            _ => reply(204, &[], ""),
+        });
+        run_one("cors_matrix", "OPTIONS", "path = \"/api/*\"", &fx, None).evidence
+    }
+
+    #[test]
+    fn runner_cors_tolera_espacios_ows_pero_no_casing() {
+        // Los navegadores recortan OWS pero comparan origen y `true` byte a byte.
+        let ows = cors_evidence(&[" https://evil.example "], " true ");
+        assert!(ows.starts_with("VULNERABLE"), "OWS: {ows}");
+        let origen = cors_evidence(&["HTTPS://EVIL.EXAMPLE"], "true");
+        assert!(origen.starts_with("OK"), "casing origen: {origen}");
+        let creds = cors_evidence(&["https://evil.example"], "TRUE");
+        assert!(creds.starts_with("OK"), "casing creds: {creds}");
+        let dup = cors_evidence(&["https://evil.example", "https://evil.example"], "true");
+        assert!(dup.starts_with("OK"), "ACAO repetida: {dup}");
     }
 
     #[test]
