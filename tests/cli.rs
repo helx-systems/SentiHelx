@@ -210,6 +210,60 @@ fn unauthorized_target_exits_1_without_requests() {
 }
 
 #[test]
+fn terminal_output_redacts_target_credentials() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    // 1. Target no autorizado con userinfo o credencial en URL: no debe fugarse en stderr.
+    let o = env.scan(
+        &format!("http://admin:topsecretpass@127.0.0.1:{}", t.port + 1),
+        &["--yes"],
+        &[],
+    );
+    assert_eq!(code(&o), 1);
+    assert!(err(&o).contains("target no autorizado"));
+    assert!(
+        !err(&o).contains("topsecretpass"),
+        "stderr fuga credencial: {}",
+        err(&o)
+    );
+    assert!(
+        err(&o).contains("[REDACTED]"),
+        "stderr no enmascara: {}",
+        err(&o)
+    );
+
+    // 2. Target autorizado con userinfo: el plan en stdout no debe fugar la credencial.
+    let dir = tempfile::tempdir().unwrap();
+    let url_with_creds = format!("http://operador:claveultrasecreta@127.0.0.1:{}", t.port);
+    std::fs::write(
+        dir.path().join("targets.toml"),
+        format!(
+            "[[target]]\nurl = \"{url_with_creds}\"\nowner = true\nallow_private = true\n\
+             allowed_methods = [\"GET\", \"OPTIONS\"]\n"
+        ),
+    )
+    .unwrap();
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("catalog.toml"),
+        dir.path().join("catalog.toml"),
+    )
+    .unwrap();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_centinela"));
+    let o2 = cmd
+        .current_dir(dir.path())
+        .args(["scan", "--target", &url_with_creds, "--dry-run"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&o2), 0);
+    let plan = out(&o2);
+    assert!(
+        !plan.contains("claveultrasecreta"),
+        "plan fuga credencial: {plan}"
+    );
+    assert!(plan.contains("[REDACTED]"), "plan no enmascara: {plan}");
+}
+
+#[test]
 fn missing_targets_file_exits_1_with_hint() {
     let env = Env::new(1, false);
     std::fs::remove_file(env.dir.path().join("targets.toml")).unwrap();

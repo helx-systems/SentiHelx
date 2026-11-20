@@ -290,7 +290,10 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         .ok_or_else(|| {
             CliError::new(
                 EXIT_CONFIG,
-                format!("target no autorizado en targets.toml: {}", args.target),
+                format!(
+                    "target no autorizado en targets.toml: {}",
+                    redact::redact_urls(&args.target)
+                ),
             )
         })?;
 
@@ -487,7 +490,7 @@ fn run_eval(args: &EvalArgs) -> Result<(), CliError> {
 }
 
 fn print_plan(targets_path: &Path, target: &Target, addr: std::net::SocketAddr, catalog: &Catalog) {
-    println!("Target: {}", target.url);
+    println!("Target: {}", baseline::display_url(&target.url));
     println!(
         "Autorizado por {} (owner = true); IP fijada para toda la corrida: {}",
         targets_path.display(),
