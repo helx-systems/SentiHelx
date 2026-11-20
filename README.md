@@ -163,8 +163,8 @@ centinela eval --llm claude [--expected expected.toml] [--out eval.md]
 | `auth-bypass-admin` | `auth` | Critical | Comparación de ruta `/admin` contra baseline aleatorio sin seguir redirecciones |
 | `idor-second-identity` | `idor` | Critical | Intento de acceso cruzado a recursos privados usando credenciales de otra identidad |
 | `cookies-flags` | `cookies` | Medium | `Set-Cookie` sin flags de protección `HttpOnly` o `Secure` |
-| `headers-security-basic` | `headers` | Low | Falta de `X-Content-Type-Options: nosniff`, `Referrer-Policy` o `X-Frame-Options` |
-| `exposed-files` | `exposure` | High | Exposición pública de archivos sensibles (`/.git/HEAD`, `/.git/config`, `/.env`) |
+| `headers-security-basic` | `headers` | Low | Falta de `X-Content-Type-Options: nosniff`, `Referrer-Policy` o `X-Frame-Options`; en targets https, HSTS ausente o con `max-age` < 15552000 s; `Server` o `X-Powered-By` con número de versión |
+| `exposed-files` | `exposure` | High | Exposición pública de archivos sensibles (`/.git/HEAD`, `/.git/config`, `/.env`, `/.DS_Store`, `/backup.zip`) |
 
 ## Límites conocidos
 

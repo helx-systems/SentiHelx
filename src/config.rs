@@ -144,6 +144,12 @@ pub enum ConfigError {
         identity: &'static str,
         detail: String,
     },
+    /// `resource_id` que, sustituido en `{id}`, no sería un único segmento canónico (#33).
+    InvalidResourceId {
+        url: String,
+        identity: &'static str,
+        detail: String,
+    },
     /// `[target.paths]` nombra un `test_id` que el catálogo no tiene.
     UnknownPathOverrideTest {
         url: String,
@@ -211,6 +217,10 @@ impl fmt::Display for ConfigError {
             } => write!(
                 f,
                 "target {url}: {identity}.expires_at no es una fecha RFC 3339 válida: {detail}"
+            ),
+            Self::InvalidResourceId { url, identity, detail } => write!(
+                f,
+                "target {url}: {identity}.resource_id inválido: {detail}"
             ),
             Self::UnknownPathOverrideTest { url, test_id } => write!(
                 f,
@@ -323,6 +333,13 @@ pub fn load_targets(src: &str) -> Result<Targets, ConfigError> {
                 ("identity_a", &auth.identity_a),
                 ("identity_b", &auth.identity_b),
             ] {
+                if let Some(detail) = resource_id_error(&id.resource_id) {
+                    return Err(ConfigError::InvalidResourceId {
+                        url: t.url.clone(),
+                        identity,
+                        detail,
+                    });
+                }
                 if let Some(v) = &id.expires_at {
                     OffsetDateTime::parse(v, &Rfc3339).map_err(|e| {
                         ConfigError::InvalidExpiresAt {
@@ -340,6 +357,21 @@ pub fn load_targets(src: &str) -> Result<Targets, ConfigError> {
 
 /// Valor neutro (alfanumérico, inmune al parser) que sustituye a `{id}` al comprobar la forma canónica.
 const ID_PROBE: &str = "IDPROBE0";
+
+/// Mensaje de error si `rid`, sustituido en `{id}` (runner `idor`), no llega como un único segmento
+/// canónico: sin query, sin `/` y sin que `Url` lo reescriba (`..`, `#`, espacios, `\`). Misma
+/// normalización que la forma canónica de `[target.paths]` (#33).
+fn resource_id_error(rid: &str) -> Option<String> {
+    let probe = format!("/{ID_PROBE}/{rid}");
+    let sent = Url::parse(&format!("https://x.invalid{probe}"))
+        .ok()
+        .filter(|u| {
+            u.query().is_none() && u.path() == probe && !rid.is_empty() && !rid.contains('/')
+        });
+    sent.is_none().then(|| {
+        "debe ser un solo segmento de ruta no vacío y ya canónico (sin '/', '?', '#', '..', espacios ni '\\'); codifícalo con %XX si lo necesita".into()
+    })
+}
 
 /// Mensaje de error si `origin + path` no es una URL válida o cambia el origen del target; `None` si la
 /// ruta es del mismo origen. Es la comprobación del runner (`exec_with`) y la de `[target.paths]`.
@@ -1408,6 +1440,56 @@ allowed_methods = [\"HEAD\", \"get\"]
             assert!(msg.contains("expires_at"), "{msg}");
             assert!(msg.contains(who), "{msg}");
             assert!(!msg.contains("SECRETO"), "{msg}");
+        }
+    }
+
+    fn targets_con_resource_id(a: &str, b: &str) -> String {
+        format!(
+            "[[target]]
+url = \"https://x.test\"
+owner = true
+             [target.auth.identity_a]
+type = \"bearer\"
+value = \"SECRETO-A\"
+resource_id = \"{a}\"
+             [target.auth.identity_b]
+type = \"bearer\"
+value = \"SECRETO-B\"
+resource_id = \"{b}\"
+"
+        )
+    }
+
+    #[test]
+    fn config_resource_id_que_cambia_la_ruta_falla_al_cargar_en_cualquier_identidad() {
+        for bad in [
+            "../admin", "a/b", "x#y", "p q", "x?y=1", "..", ".", "", r"a\\b",
+        ] {
+            for (a, b, who) in [(bad, "2", "identity_a"), ("1", bad, "identity_b")] {
+                let e = load_targets(&targets_con_resource_id(a, b)).expect_err(bad);
+                let msg = e.to_string();
+                assert!(msg.contains("resource_id"), "{bad:?}: {msg}");
+                assert!(msg.contains(who), "{bad:?}: {msg}");
+                assert!(!msg.contains("SECRETO"), "{bad:?}: {msg}");
+            }
+        }
+    }
+
+    #[test]
+    fn config_resource_id_de_un_solo_segmento_canonico_carga() {
+        for ok in [
+            "1",
+            "42",
+            "r1",
+            "a-b_c.d~e",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "p%20q",
+            "u@x",
+        ] {
+            assert!(
+                load_targets(&targets_con_resource_id(ok, "2")).is_ok(),
+                "{ok}"
+            );
         }
     }
 

@@ -715,10 +715,18 @@ impl<'a> Ctx<'a> {
         if !framing {
             missing.push("X-Frame-Options o frame-ancestors en la CSP");
         }
-        Ok(if missing.is_empty() {
+        let mut issues = Vec::new();
+        if !missing.is_empty() {
+            issues.push(format!("faltan {}", missing.join(", ")));
+        }
+        if self.origin.starts_with("https://") {
+            issues.extend(hsts_issue(&r));
+        }
+        issues.extend(version_disclosure(&r));
+        Ok(if issues.is_empty() {
             "OK: X-Content-Type-Options, Referrer-Policy y protección anti-framing presentes".into()
         } else {
-            format!("VULNERABLE: faltan {}", missing.join(", "))
+            format!("VULNERABLE: {}", issues.join("; "))
         })
     }
 
@@ -737,6 +745,8 @@ impl<'a> Ctx<'a> {
             (GIT_HEAD, "ref: "),
             (GIT_CONFIG, "[core]"),
             ("/.env", "línea KEY="),
+            (DS_STORE, "Bud1"),
+            (BACKUP_ZIP, "PK"),
         ] {
             let r = match self.exec_with(log, &t.method, &format!("{base}{rel}"), vec![], false) {
                 Ok(r) => r,
@@ -767,7 +777,7 @@ impl<'a> Ctx<'a> {
         }
         Ok(if found.is_empty() {
             format!(
-                "OK: sin archivos sensibles expuestos (.git/HEAD, .git/config, .env) (baseline {})",
+                "OK: sin archivos sensibles expuestos (.git/HEAD, .git/config, .env, .DS_Store, backup.zip) (baseline {})",
                 baseline.status
             )
         } else {
@@ -811,8 +821,54 @@ fn framing_protected(r: &Resp) -> bool {
     }
 }
 
+/// `max-age` mínimo de HSTS: 180 días (15552000 s), el piso que usan MDN Observatory y OWASP para "suficiente".
+const HSTS_MIN_MAX_AGE: u64 = 15_552_000;
+
+/// Solo se llama si el target es https. Como el navegador, solo cuenta la primera cabecera
+/// `Strict-Transport-Security`; `includeSubDomains` y `preload` no se exigen (son decisión del operador).
+fn hsts_issue(r: &Resp) -> Option<String> {
+    let Some(v) = r.header("strict-transport-security") else {
+        return Some("falta Strict-Transport-Security".into());
+    };
+    let max_age = v.split(';').find_map(|d| {
+        let (k, val) = d.split_once('=')?;
+        k.trim()
+            .eq_ignore_ascii_case("max-age")
+            .then(|| val.trim().trim_matches('"').parse::<u64>().ok())
+    });
+    match max_age.flatten() {
+        None => Some("Strict-Transport-Security sin max-age válido".into()),
+        Some(n) if n < HSTS_MIN_MAX_AGE => Some(format!(
+            "Strict-Transport-Security débil (max-age={n} s, mínimo {HSTS_MIN_MAX_AGE})"
+        )),
+        Some(_) => None,
+    }
+}
+
+/// Banner con versión en `Server` o `X-Powered-By`. Solo se marca si el valor trae un número `N.N`
+/// (`nginx/1.18.0`); `Server: nginx` o `X-Powered-By: Express` no se marcan (falso positivo bajo).
+fn version_disclosure(r: &Resp) -> Option<String> {
+    let has_version = |v: &str| {
+        v.as_bytes()
+            .windows(3)
+            .any(|w| w[0].is_ascii_digit() && w[1] == b'.' && w[2].is_ascii_digit())
+    };
+    let leaks: Vec<String> = ["Server", "X-Powered-By"]
+        .iter()
+        .flat_map(|name| r.headers_named(name).map(move |v| (*name, v)))
+        .filter(|(_, v)| has_version(v))
+        .map(|(name, v)| {
+            let banner: String = v.chars().take(60).collect();
+            format!("{name}: {banner}")
+        })
+        .collect();
+    (!leaks.is_empty()).then(|| format!("divulga versión en {}", leaks.join(", ")))
+}
+
 const GIT_HEAD: &str = "/.git/HEAD";
 const GIT_CONFIG: &str = "/.git/config";
+const DS_STORE: &str = "/.DS_Store";
+const BACKUP_ZIP: &str = "/backup.zip";
 
 /// Valores de `Referrer-Policy` que limitan la fuga del referrer (`unsafe-url` y los desconocidos no cuentan).
 const VALID_REFERRER_POLICIES: [&str; 7] = [
@@ -825,7 +881,8 @@ const VALID_REFERRER_POLICIES: [&str; 7] = [
     "strict-origin-when-cross-origin",
 ];
 
-/// Marcador esperado según el archivo sondeado.
+/// Marcador esperado según el archivo sondeado (texto o firma binaria; el body ya viene decodificado con pérdida,
+/// y las firmas son ASCII/control, así que sobreviven).
 fn has_marker(rel: &str, body: &str) -> bool {
     let t = body.trim();
     if rel == GIT_HEAD {
@@ -833,6 +890,14 @@ fn has_marker(rel: &str, body: &str) -> bool {
             || (matches!(t.len(), 40 | 64) && t.chars().all(|c| c.is_ascii_hexdigit()))
     } else if rel == GIT_CONFIG {
         t.lines().any(|l| l.trim_start().starts_with("[core]"))
+    } else if rel == DS_STORE {
+        // Firma de archivo `.DS_Store` (alineación 0x00000001 + "Bud1"); sin `trim`, los NUL son parte de la firma.
+        body.starts_with("\0\0\0\u{1}Bud1")
+    } else if rel == BACKUP_ZIP {
+        // Local file header, fin de directorio (zip vacío) o spanned: PK\x03\x04, PK\x05\x06, PK\x07\x08.
+        ["\u{3}\u{4}", "\u{5}\u{6}", "\u{7}\u{8}"]
+            .iter()
+            .any(|sig| body.strip_prefix("PK").is_some_and(|r| r.starts_with(sig)))
     } else {
         has_env_line(body)
     }
@@ -1842,6 +1907,138 @@ mod tests {
         assert!(con_xfo.evidence.starts_with("OK"), "{}", con_xfo.evidence);
     }
 
+    fn resp_with(headers: &[(&str, &str)]) -> Resp {
+        Resp {
+            status: 200,
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            body: String::new(),
+        }
+    }
+
+    #[test]
+    fn runner_hsts_ausente_o_debil_es_hallazgo() {
+        let sin = hsts_issue(&resp_with(&[])).unwrap();
+        assert!(sin.contains("falta Strict-Transport-Security"), "{sin}");
+        for v in [
+            "max-age=0",
+            "max-age=15551999",
+            "max-age=3600; includeSubDomains",
+            "includeSubDomains",
+            "max-age=abc",
+            "max-age=",
+        ] {
+            let m = hsts_issue(&resp_with(&[("Strict-Transport-Security", v)]));
+            assert!(m.is_some(), "{v:?} debió marcarse");
+        }
+        let debil = hsts_issue(&resp_with(&[("strict-transport-security", "max-age=3600")]));
+        let debil = debil.unwrap();
+        assert!(
+            debil.contains("3600") && debil.contains("15552000"),
+            "{debil}"
+        );
+        // el navegador solo mira la primera cabecera
+        assert!(hsts_issue(&resp_with(&[
+            ("Strict-Transport-Security", "max-age=60"),
+            ("Strict-Transport-Security", "max-age=31536000"),
+        ]))
+        .is_some());
+    }
+
+    #[test]
+    fn runner_hsts_suficiente_no_es_hallazgo() {
+        for v in [
+            "max-age=15552000",
+            "max-age=31536000; includeSubDomains; preload",
+            "MAX-AGE=\"31536000\"",
+            "includeSubDomains; max-age=63072000",
+        ] {
+            assert_eq!(
+                hsts_issue(&resp_with(&[("Strict-Transport-Security", v)])),
+                None,
+                "{v:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn runner_hsts_no_se_exige_en_http() {
+        // el fixture es http plano: sin HSTS y con todo lo demás, sigue OK
+        let f = root_with(
+            "security_headers",
+            &[
+                ("X-Content-Type-Options", "nosniff"),
+                ("Referrer-Policy", "no-referrer"),
+                ("X-Frame-Options", "DENY"),
+            ],
+        );
+        assert!(f.evidence.starts_with("OK"), "{}", f.evidence);
+    }
+
+    const HEADERS_OK: [(&str, &str); 3] = [
+        ("X-Content-Type-Options", "nosniff"),
+        ("Referrer-Policy", "no-referrer"),
+        ("X-Frame-Options", "DENY"),
+    ];
+
+    fn banner_evidence(extra: &'static [(&'static str, &'static str)]) -> String {
+        let fx = spawn(move |_| {
+            let mut h = HEADERS_OK.to_vec();
+            h.extend_from_slice(extra);
+            reply(200, &h, "ok")
+        });
+        let f = run_one("security_headers", "GET", "path = \"/\"", &fx, None);
+        assert_eq!(f.status, Status::Ran);
+        assert_eq!(fx.hits(), 1, "sin petición extra");
+        f.evidence
+    }
+
+    #[test]
+    fn runner_version_en_server_o_x_powered_by_es_hallazgo() {
+        let casos: [&'static [(&'static str, &'static str)]; 4] = [
+            &[("Server", "nginx/1.18.0 (Ubuntu)")],
+            &[("Server", "Apache/2.4.41")],
+            &[("X-Powered-By", "PHP/7.4.3")],
+            &[("Server", "nginx"), ("X-Powered-By", "ASP.NET 4.0")],
+        ];
+        for extra in casos {
+            let ev = banner_evidence(extra);
+            assert!(ev.starts_with("VULNERABLE: "), "{extra:?}: {ev}");
+            assert!(ev.contains("versión"), "{ev}");
+        }
+        let ev = banner_evidence(&[("Server", "nginx/1.18.0")]);
+        assert!(ev.contains("Server") && ev.contains("nginx/1.18.0"), "{ev}");
+    }
+
+    #[test]
+    fn runner_banner_sin_numero_de_version_no_es_hallazgo() {
+        let casos: [&'static [(&'static str, &'static str)]; 4] = [
+            &[("Server", "nginx")],
+            &[("Server", "cloudflare")],
+            &[("X-Powered-By", "Express")],
+            &[("Server", "ECS (nyb/1D2A)")],
+        ];
+        for extra in casos {
+            let ev = banner_evidence(extra);
+            assert!(ev.starts_with("OK"), "{extra:?}: {ev}");
+        }
+    }
+
+    #[test]
+    fn runner_version_se_suma_a_las_cabeceras_faltantes() {
+        let ev = root_with("security_headers", &[("Server", "nginx/1.18.0")]).evidence;
+        assert!(ev.contains("faltan") && ev.contains("nginx/1.18.0"), "{ev}");
+    }
+
+    #[test]
+    fn runner_security_headers_429_no_es_ok() {
+        let fx = spawn(|_| reply(429, &[("Server", "nginx/1.18.0")], "x"));
+        let f = run_one("security_headers", "GET", "path = \"/\"", &fx, None);
+        assert!(matches!(f.status, Status::Degraded(_)), "{:?}", f.status);
+    }
+
     fn exposed(fx: &Fixture) -> Finding {
         run_one("exposed_files", "GET", "path = \"/\"", fx, None)
     }
@@ -1949,6 +2146,70 @@ mod tests {
             "{:?}",
             out[0].status
         );
+    }
+
+    const DS_STORE: &str = "\u{0}\u{0}\u{0}\u{1}Bud1\u{0}\u{0}secreto-del-listado";
+    const ZIP: &str = "PK\u{3}\u{4}contenido-privado.sql";
+
+    #[test]
+    fn runner_archivos_expuestos_detecta_ds_store_y_backup_zip_sin_guardar_contenido() {
+        let fx = spawn(|r| match r.path.as_str() {
+            "/.DS_Store" => reply(200, &[], DS_STORE),
+            "/backup.zip" => reply(200, &[], ZIP),
+            _ => reply(404, &[], "nada"),
+        });
+        let f = exposed(&fx);
+        assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
+        assert!(f.evidence.contains("/.DS_Store") && f.evidence.contains("/backup.zip"));
+        let dump = format!("{f:?}");
+        for secreto in ["secreto-del-listado", "contenido-privado"] {
+            assert!(!dump.contains(secreto), "{secreto} en {dump}");
+        }
+        // un zip vacio empieza por la firma de fin de directorio
+        let vacio = spawn(|r| match r.path.as_str() {
+            "/backup.zip" => reply(200, &[], "PK\u{5}\u{6}"),
+            _ => reply(404, &[], "nada"),
+        });
+        assert!(exposed(&vacio).evidence.starts_with("VULNERABLE"));
+    }
+
+    #[test]
+    fn runner_archivos_expuestos_ds_store_y_zip_spa_o_sin_firma_no_son_hallazgo() {
+        // SPA catch-all: todo 200 con el mismo body, aunque ese body traiga la firma
+        let spa = spawn(|_| reply(200, &[], DS_STORE));
+        assert!(exposed(&spa).evidence.starts_with("OK"));
+        let spa_zip = spawn(|_| reply(200, &[], ZIP));
+        assert!(exposed(&spa_zip).evidence.starts_with("OK"));
+        // 200 distinto del baseline pero sin firma (pagina HTML de error)
+        let html = spawn(|r| match r.path.as_str() {
+            "/.DS_Store" | "/backup.zip" => reply(200, &[], "<html>no disponible</html>"),
+            _ => reply(404, &[], "x"),
+        });
+        assert!(exposed(&html).evidence.starts_with("OK"));
+        // firma presente pero 403
+        let prohibido = spawn(|r| match r.path.as_str() {
+            "/.DS_Store" | "/backup.zip" => reply(403, &[], ZIP),
+            _ => reply(404, &[], "x"),
+        });
+        assert!(exposed(&prohibido).evidence.starts_with("OK"));
+    }
+
+    #[test]
+    fn runner_archivos_expuestos_429_en_backup_zip_no_es_ok_y_conserva_lo_hallado() {
+        let solo_429 = spawn(|r| match r.path.as_str() {
+            "/backup.zip" => reply(429, &[], "x"),
+            _ => reply(404, &[], "x"),
+        });
+        assert!(matches!(exposed(&solo_429).status, Status::Degraded(_)));
+        let con_hallazgo = spawn(|r| match r.path.as_str() {
+            "/.DS_Store" => reply(200, &[], DS_STORE),
+            "/backup.zip" => reply(429, &[], "x"),
+            _ => reply(404, &[], "x"),
+        });
+        let f = exposed(&con_hallazgo);
+        assert_eq!(f.status, Status::Ran, "{:?}", f.status);
+        assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
+        assert!(f.evidence.contains("/.DS_Store") && f.evidence.contains("sondas incompletas"));
     }
 
     fn auth_of(a: &str, b: (IdentityType, &str)) -> Target {
