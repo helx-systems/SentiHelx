@@ -1327,8 +1327,16 @@ fn explicit_format_md_equals_default() {
     let env = Env::new(t.port, false);
     let o = env.scan(&env.url(), &["--yes"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
-    // Las rutas canario (`/centinela-<16 alfanuméricos>`) son aleatorias por corrida.
+    // Las rutas canario (`/centinela-<16 alfanuméricos>`) son aleatorias por corrida y la fecha del encabezado cambia.
     let canon = |s: String| {
+        let s = s
+            .lines()
+            .filter(|l| !l.starts_with("Fecha (UTC): "))
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            );
         s.split("/centinela-")
             .enumerate()
             .map(|(i, p)| if i == 0 { p } else { &p[16..] })

@@ -78,11 +78,63 @@ fn clean(s: &str) -> String {
     escape_markdown(&strip_ansi(s))
 }
 
+/// Solo para los tests de formato; `scan` usa `render_report_with`.
+#[cfg(test)]
 pub fn render_report(findings: &[Finding], verdicts: &[Verdict]) -> String {
+    render_report_with(findings, verdicts, "2026-01-01T00:00:00Z")
+}
+
+/// Sección "Alcance y límites": todo sale de `Finding.status` y de texto fijo, nunca del LLM.
+fn render_scope(findings: &[&Finding]) -> String {
+    let ran: Vec<&str> = findings
+        .iter()
+        .filter(|f| f.status == Status::Ran)
+        .map(|f| f.test_id.as_str())
+        .collect();
+    let mut out = String::from("## Alcance y límites\n\n");
+    out.push_str(&format!(
+        "- Corrieron: {} de {} pruebas ({})\n",
+        ran.len(),
+        findings.len(),
+        ran.iter()
+            .map(|id| clean(id))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    let rest: Vec<(&str, &str, &str)> = findings
+        .iter()
+        .filter_map(|f| {
+            let (label, reason) = match &f.status {
+                Status::Ran => return None,
+                Status::NotRun(r) => ("No ejecutada", r),
+                Status::TimedOut(r) => ("Tiempo agotado", r),
+                Status::Degraded(r) => ("Degradada", r),
+            };
+            Some((label, f.test_id.as_str(), reason.as_str()))
+        })
+        .collect();
+    if !rest.is_empty() {
+        out.push_str(&format!("- No concluyeron: {}\n", rest.len()));
+        for (label, id, reason) in rest {
+            out.push_str(&format!("  - {label} {}: {}\n", clean(id), clean(reason)));
+        }
+    }
+    out.push_str(
+        "- Límites: solo pruebas pasivas del catálogo (sin explotación ni fuzzing). Un resultado `OK` cubre únicamente lo que sondea esa prueba y no certifica la seguridad del target. Una prueba degradada (p. ej. 429 del target) nunca cuenta como superada. La severidad sale del catálogo; el LLM solo etiqueta.\n\n",
+    );
+    out
+}
+
+pub fn render_report_with(
+    findings: &[Finding],
+    verdicts: &[Verdict],
+    generated_at: &str,
+) -> String {
     let mut ordered: Vec<&Finding> = findings.iter().collect();
     ordered.sort_by_key(|f| f.order);
 
     let mut out = String::from("# Reporte de centinela\n\n");
+    out.push_str(&format!("Fecha (UTC): {}\n", clean(generated_at)));
     out.push_str(&format!("Hallazgos: {}\n\n", findings.len()));
 
     let non_llm = verdicts.iter().filter(|v| v.source != Source::Llm).count();
@@ -92,6 +144,7 @@ pub fn render_report(findings: &[Finding], verdicts: &[Verdict]) -> String {
         ));
     }
 
+    out.push_str(&render_scope(&ordered));
     for f in ordered {
         out.push_str(&format!(
             "## {} ({})\n\n",
@@ -643,6 +696,99 @@ mod tests {
         assert!(!out.contains("[click]"));
         assert!(out.contains("!\\[leak\\]"));
         assert!(out.contains("\\[click\\]"));
+    }
+
+    #[test]
+    fn render_report_header_carries_utc_date() {
+        let out = render_report_with(&[], &[], "2026-11-16T01:02:03Z");
+        assert!(
+            out.contains(
+                "Fecha (UTC): 2026-11-16T01:02:03Z
+"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn render_report_scope_separates_completed_from_not_concluded() {
+        let (findings, _) = mixed();
+        let out = render_report_with(&findings, &[], "2026-11-16T01:02:03Z");
+        let scope = out
+            .split(
+                "## Alcance y límites
+",
+            )
+            .nth(1)
+            .and_then(|s| {
+                s.split(
+                    "
+## ",
+                )
+                .next()
+            })
+            .unwrap_or_else(|| panic!("falta la sección de alcance: {out}"));
+        assert!(
+            scope.contains(
+                "- Corrieron: 2 de 5 pruebas (T0, T2)
+"
+            ),
+            "{scope}"
+        );
+        assert!(
+            scope.contains(
+                "- No concluyeron: 3
+"
+            ),
+            "{scope}"
+        );
+        assert!(
+            scope.contains(
+                "  - No ejecutada T1: sin identidad
+"
+            ),
+            "{scope}"
+        );
+        assert!(
+            scope.contains(
+                "  - Tiempo agotado T3: lento
+"
+            ),
+            "{scope}"
+        );
+        assert!(
+            scope.contains(
+                "  - Degradada T4: 429
+"
+            ),
+            "{scope}"
+        );
+        assert!(scope.contains("pasivas"), "{scope}");
+        assert!(scope.contains("sin explotación"), "{scope}");
+    }
+
+    #[test]
+    fn render_report_scope_omits_not_concluded_when_all_ran() {
+        let findings = vec![finding(0, "T0#0", Status::Ran)];
+        let out = render_report_with(&findings, &[], "x");
+        assert!(
+            out.contains(
+                "- Corrieron: 1 de 1 pruebas (T0)
+"
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("No concluyeron"), "{out}");
+    }
+
+    #[test]
+    fn render_report_scope_escapes_reasons_and_precedes_findings() {
+        let reason = "a | b\n# h \u{1b}[31mroj";
+        let findings = vec![finding(0, "T0#0", Status::NotRun(reason.into()))];
+        let out = render_report_with(&findings, &[], "x");
+        assert!(!out.contains('\u{1b}'), "{out}");
+        assert!(out.contains("a \\| b\n\\# h roj"), "{out}");
+        assert!(out.find("## Alcance y límites").unwrap() < out.find("## T0 (").unwrap());
     }
 
     // ---- salida estructurada (#12) ----
