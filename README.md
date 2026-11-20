@@ -61,7 +61,7 @@ centinela scan --target http://127.0.0.1:3000 [--dry-run] [--yes]
   auth-bypass-admin = "/panel"
   idor-second-identity = "/v1/orders/{id}"
   ```
-  - Admiten override todas las pruebas con una sola ruta (`path` o `path_template`): `headers-csp-script-unsafe`, `headers-csp-style-unsafe`, `cors-reflected-credentials`, `auth-bypass-admin`, `idor-second-identity`, `cookies-flags` y `headers-security-basic`. `exposed-files` no (usa su `path` como base de tres sondas más un baseline): un override para ella aborta. `auth-bypass-admin` sigue comparando contra su ruta aleatoria en la raíz.
+  - Admiten override todas las pruebas con una sola ruta (`path` o `path_template`): `headers-csp-script-unsafe`, `headers-csp-style-unsafe`, `cors-reflected-credentials`, `auth-bypass-admin`, `idor-second-identity`, `cookies-flags` y `headers-security-basic`. `exposed-files` no (usa su `path` como base de varias sondas más un baseline): un override para ella aborta. `auth-bypass-admin` sigue comparando contra su ruta aleatoria en la raíz.
   - Se valida al cargar, antes de DNS y también con `--dry-run`, con exit 1: la ruta debe empezar con `/`, no contener `//` ni cambiar el origen; si la prueba usa `path_template` el override debe contener `{id}` con las llaves cerradas, y si usa `path` fijo no puede traer placeholders; la ruta va en forma canónica, tal como se enviará: con no ASCII y espacios ya percent-encoded (`/p%C3%A1nel`, `/a%20b`), sin `.` ni `..` como segmentos, `\`, fragmento `#` ni caracteres de control (el error muestra cómo se enviaría para copiarla); un `test_id` que no existe en el catálogo es un error (typos). Un override para una prueba deshabilitada se acepta y no tiene efecto. El override sustituye el campo que lee el check de la prueba (`path_template` solo en `idor_cross_identity`, `path` en los demás); si la prueba habilitada no lo define, se rechaza.
   - El plan que se imprime antes de la confirmación marca cada prueba con override y muestra la ruta efectiva y la del catálogo. Las rutas entran en la huella de la lista blanca (solo si hay overrides: sin ellos la huella no cambia), así que agregarlas a un target con baseline dispara el aviso de que la lista blanca cambió.
 - Sin terminal interactiva y sin `--yes` aborta con exit 2. Salidas: 0 ok (incluso con triaje degradado), 1 config/autorización, 2 rechazo, 3 bug de IDs (sin reporte), 4 hallazgos sobre umbral (`--fail-on`), 5 scan incompleto (`--fail-on`), 130 Ctrl+C.
@@ -164,7 +164,7 @@ centinela eval --llm claude [--expected expected.toml] [--out eval.md]
 | `idor-second-identity` | `idor` | Critical | Intento de acceso cruzado a recursos privados usando credenciales de otra identidad |
 | `cookies-flags` | `cookies` | Medium | `Set-Cookie` sin flags de protección `HttpOnly` o `Secure` |
 | `headers-security-basic` | `headers` | Low | Falta de `X-Content-Type-Options: nosniff`, `Referrer-Policy` o `X-Frame-Options`; en targets https, HSTS ausente o con `max-age` < 15552000 s; `Server` o `X-Powered-By` con número de versión |
-| `exposed-files` | `exposure` | High | Exposición pública de archivos sensibles (`/.git/HEAD`, `/.git/config`, `/.env`, `/.DS_Store`, `/backup.zip`) |
+| `exposed-files` | `exposure` | High | Exposición pública de archivos sensibles (`/.git/HEAD`, `/.git/config`, `/.env`, `/.DS_Store`, `/backup.zip`) y de endpoints de depuración o docs (`/actuator/env`, `/openapi.json`, `/swagger.json`, `/api-docs`, `/metrics`, `/server-status`), solo con marcador de contenido |
 
 ## Límites conocidos
 
