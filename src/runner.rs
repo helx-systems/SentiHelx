@@ -745,6 +745,8 @@ impl<'a> Ctx<'a> {
             (GIT_HEAD, "ref: "),
             (GIT_CONFIG, "[core]"),
             ("/.env", "línea KEY="),
+            (DS_STORE, "Bud1"),
+            (BACKUP_ZIP, "PK"),
         ] {
             let r = match self.exec_with(log, &t.method, &format!("{base}{rel}"), vec![], false) {
                 Ok(r) => r,
@@ -775,7 +777,7 @@ impl<'a> Ctx<'a> {
         }
         Ok(if found.is_empty() {
             format!(
-                "OK: sin archivos sensibles expuestos (.git/HEAD, .git/config, .env) (baseline {})",
+                "OK: sin archivos sensibles expuestos (.git/HEAD, .git/config, .env, .DS_Store, backup.zip) (baseline {})",
                 baseline.status
             )
         } else {
@@ -865,6 +867,8 @@ fn version_disclosure(r: &Resp) -> Option<String> {
 
 const GIT_HEAD: &str = "/.git/HEAD";
 const GIT_CONFIG: &str = "/.git/config";
+const DS_STORE: &str = "/.DS_Store";
+const BACKUP_ZIP: &str = "/backup.zip";
 
 /// Valores de `Referrer-Policy` que limitan la fuga del referrer (`unsafe-url` y los desconocidos no cuentan).
 const VALID_REFERRER_POLICIES: [&str; 7] = [
@@ -877,7 +881,8 @@ const VALID_REFERRER_POLICIES: [&str; 7] = [
     "strict-origin-when-cross-origin",
 ];
 
-/// Marcador esperado según el archivo sondeado.
+/// Marcador esperado según el archivo sondeado (texto o firma binaria; el body ya viene decodificado con pérdida,
+/// y las firmas son ASCII/control, así que sobreviven).
 fn has_marker(rel: &str, body: &str) -> bool {
     let t = body.trim();
     if rel == GIT_HEAD {
@@ -885,6 +890,14 @@ fn has_marker(rel: &str, body: &str) -> bool {
             || (matches!(t.len(), 40 | 64) && t.chars().all(|c| c.is_ascii_hexdigit()))
     } else if rel == GIT_CONFIG {
         t.lines().any(|l| l.trim_start().starts_with("[core]"))
+    } else if rel == DS_STORE {
+        // Firma de archivo `.DS_Store` (alineación 0x00000001 + "Bud1"); sin `trim`, los NUL son parte de la firma.
+        body.starts_with("\0\0\0\u{1}Bud1")
+    } else if rel == BACKUP_ZIP {
+        // Local file header, fin de directorio (zip vacío) o spanned: PK\x03\x04, PK\x05\x06, PK\x07\x08.
+        ["\u{3}\u{4}", "\u{5}\u{6}", "\u{7}\u{8}"]
+            .iter()
+            .any(|sig| body.strip_prefix("PK").is_some_and(|r| r.starts_with(sig)))
     } else {
         has_env_line(body)
     }
@@ -1922,7 +1935,10 @@ mod tests {
         }
         let debil = hsts_issue(&resp_with(&[("strict-transport-security", "max-age=3600")]));
         let debil = debil.unwrap();
-        assert!(debil.contains("3600") && debil.contains("15552000"), "{debil}");
+        assert!(
+            debil.contains("3600") && debil.contains("15552000"),
+            "{debil}"
+        );
         // el navegador solo mira la primera cabecera
         assert!(hsts_issue(&resp_with(&[
             ("Strict-Transport-Security", "max-age=60"),
@@ -2130,6 +2146,70 @@ mod tests {
             "{:?}",
             out[0].status
         );
+    }
+
+    const DS_STORE: &str = "\u{0}\u{0}\u{0}\u{1}Bud1\u{0}\u{0}secreto-del-listado";
+    const ZIP: &str = "PK\u{3}\u{4}contenido-privado.sql";
+
+    #[test]
+    fn runner_archivos_expuestos_detecta_ds_store_y_backup_zip_sin_guardar_contenido() {
+        let fx = spawn(|r| match r.path.as_str() {
+            "/.DS_Store" => reply(200, &[], DS_STORE),
+            "/backup.zip" => reply(200, &[], ZIP),
+            _ => reply(404, &[], "nada"),
+        });
+        let f = exposed(&fx);
+        assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
+        assert!(f.evidence.contains("/.DS_Store") && f.evidence.contains("/backup.zip"));
+        let dump = format!("{f:?}");
+        for secreto in ["secreto-del-listado", "contenido-privado"] {
+            assert!(!dump.contains(secreto), "{secreto} en {dump}");
+        }
+        // un zip vacio empieza por la firma de fin de directorio
+        let vacio = spawn(|r| match r.path.as_str() {
+            "/backup.zip" => reply(200, &[], "PK\u{5}\u{6}"),
+            _ => reply(404, &[], "nada"),
+        });
+        assert!(exposed(&vacio).evidence.starts_with("VULNERABLE"));
+    }
+
+    #[test]
+    fn runner_archivos_expuestos_ds_store_y_zip_spa_o_sin_firma_no_son_hallazgo() {
+        // SPA catch-all: todo 200 con el mismo body, aunque ese body traiga la firma
+        let spa = spawn(|_| reply(200, &[], DS_STORE));
+        assert!(exposed(&spa).evidence.starts_with("OK"));
+        let spa_zip = spawn(|_| reply(200, &[], ZIP));
+        assert!(exposed(&spa_zip).evidence.starts_with("OK"));
+        // 200 distinto del baseline pero sin firma (pagina HTML de error)
+        let html = spawn(|r| match r.path.as_str() {
+            "/.DS_Store" | "/backup.zip" => reply(200, &[], "<html>no disponible</html>"),
+            _ => reply(404, &[], "x"),
+        });
+        assert!(exposed(&html).evidence.starts_with("OK"));
+        // firma presente pero 403
+        let prohibido = spawn(|r| match r.path.as_str() {
+            "/.DS_Store" | "/backup.zip" => reply(403, &[], ZIP),
+            _ => reply(404, &[], "x"),
+        });
+        assert!(exposed(&prohibido).evidence.starts_with("OK"));
+    }
+
+    #[test]
+    fn runner_archivos_expuestos_429_en_backup_zip_no_es_ok_y_conserva_lo_hallado() {
+        let solo_429 = spawn(|r| match r.path.as_str() {
+            "/backup.zip" => reply(429, &[], "x"),
+            _ => reply(404, &[], "x"),
+        });
+        assert!(matches!(exposed(&solo_429).status, Status::Degraded(_)));
+        let con_hallazgo = spawn(|r| match r.path.as_str() {
+            "/.DS_Store" => reply(200, &[], DS_STORE),
+            "/backup.zip" => reply(429, &[], "x"),
+            _ => reply(404, &[], "x"),
+        });
+        let f = exposed(&con_hallazgo);
+        assert_eq!(f.status, Status::Ran, "{:?}", f.status);
+        assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
+        assert!(f.evidence.contains("/.DS_Store") && f.evidence.contains("sondas incompletas"));
     }
 
     fn auth_of(a: &str, b: (IdentityType, &str)) -> Target {
