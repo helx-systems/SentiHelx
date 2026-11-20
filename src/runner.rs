@@ -715,10 +715,17 @@ impl<'a> Ctx<'a> {
         if !framing {
             missing.push("X-Frame-Options o frame-ancestors en la CSP");
         }
-        Ok(if missing.is_empty() {
+        let mut issues = Vec::new();
+        if !missing.is_empty() {
+            issues.push(format!("faltan {}", missing.join(", ")));
+        }
+        if self.origin.starts_with("https://") {
+            issues.extend(hsts_issue(&r));
+        }
+        Ok(if issues.is_empty() {
             "OK: X-Content-Type-Options, Referrer-Policy y protección anti-framing presentes".into()
         } else {
-            format!("VULNERABLE: faltan {}", missing.join(", "))
+            format!("VULNERABLE: {}", issues.join("; "))
         })
     }
 
@@ -808,6 +815,30 @@ fn framing_protected(r: &Resp) -> bool {
         0 => false,
         1 => has(&["deny", "sameorigin"]),
         _ => has(&["deny", "sameorigin", "allowall"]),
+    }
+}
+
+/// `max-age` mínimo de HSTS: 180 días (15552000 s), el piso que usan MDN Observatory y OWASP para "suficiente".
+const HSTS_MIN_MAX_AGE: u64 = 15_552_000;
+
+/// Solo se llama si el target es https. Como el navegador, solo cuenta la primera cabecera
+/// `Strict-Transport-Security`; `includeSubDomains` y `preload` no se exigen (son decisión del operador).
+fn hsts_issue(r: &Resp) -> Option<String> {
+    let Some(v) = r.header("strict-transport-security") else {
+        return Some("falta Strict-Transport-Security".into());
+    };
+    let max_age = v.split(';').find_map(|d| {
+        let (k, val) = d.split_once('=')?;
+        k.trim()
+            .eq_ignore_ascii_case("max-age")
+            .then(|| val.trim().trim_matches('"').parse::<u64>().ok())
+    });
+    match max_age.flatten() {
+        None => Some("Strict-Transport-Security sin max-age válido".into()),
+        Some(n) if n < HSTS_MIN_MAX_AGE => Some(format!(
+            "Strict-Transport-Security débil (max-age={n} s, mínimo {HSTS_MIN_MAX_AGE})"
+        )),
+        Some(_) => None,
     }
 }
 
@@ -1840,6 +1871,73 @@ mod tests {
             ],
         );
         assert!(con_xfo.evidence.starts_with("OK"), "{}", con_xfo.evidence);
+    }
+
+    fn resp_with(headers: &[(&str, &str)]) -> Resp {
+        Resp {
+            status: 200,
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            body: String::new(),
+        }
+    }
+
+    #[test]
+    fn runner_hsts_ausente_o_debil_es_hallazgo() {
+        let sin = hsts_issue(&resp_with(&[])).unwrap();
+        assert!(sin.contains("falta Strict-Transport-Security"), "{sin}");
+        for v in [
+            "max-age=0",
+            "max-age=15551999",
+            "max-age=3600; includeSubDomains",
+            "includeSubDomains",
+            "max-age=abc",
+            "max-age=",
+        ] {
+            let m = hsts_issue(&resp_with(&[("Strict-Transport-Security", v)]));
+            assert!(m.is_some(), "{v:?} debió marcarse");
+        }
+        let debil = hsts_issue(&resp_with(&[("strict-transport-security", "max-age=3600")]));
+        let debil = debil.unwrap();
+        assert!(debil.contains("3600") && debil.contains("15552000"), "{debil}");
+        // el navegador solo mira la primera cabecera
+        assert!(hsts_issue(&resp_with(&[
+            ("Strict-Transport-Security", "max-age=60"),
+            ("Strict-Transport-Security", "max-age=31536000"),
+        ]))
+        .is_some());
+    }
+
+    #[test]
+    fn runner_hsts_suficiente_no_es_hallazgo() {
+        for v in [
+            "max-age=15552000",
+            "max-age=31536000; includeSubDomains; preload",
+            "MAX-AGE=\"31536000\"",
+            "includeSubDomains; max-age=63072000",
+        ] {
+            assert_eq!(
+                hsts_issue(&resp_with(&[("Strict-Transport-Security", v)])),
+                None,
+                "{v:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn runner_hsts_no_se_exige_en_http() {
+        // el fixture es http plano: sin HSTS y con todo lo demás, sigue OK
+        let f = root_with(
+            "security_headers",
+            &[
+                ("X-Content-Type-Options", "nosniff"),
+                ("Referrer-Policy", "no-referrer"),
+                ("X-Frame-Options", "DENY"),
+            ],
+        );
+        assert!(f.evidence.starts_with("OK"), "{}", f.evidence);
     }
 
     fn exposed(fx: &Fixture) -> Finding {

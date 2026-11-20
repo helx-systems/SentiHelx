@@ -78,8 +78,8 @@ category = "headers"
 severity = "low"
 method = "GET"
 path = "/"
-check = "security_headers" # falta nosniff, Referrer-Policy, o X-Frame-Options/frame-ancestors
-fix = "Emitir las cabeceras defensivas básicas: X-Content-Type-Options: nosniff, Referrer-Policy: strict-origin-when-cross-origin, y X-Frame-Options: DENY (o frame-ancestors 'none' en CSP)."
+check = "security_headers" # falta nosniff, Referrer-Policy, o X-Frame-Options/frame-ancestors; en https, HSTS ausente o con max-age < 15552000 (180 d)
+fix = "Emitir las cabeceras defensivas básicas: X-Content-Type-Options: nosniff, Referrer-Policy: strict-origin-when-cross-origin, X-Frame-Options: DENY (o frame-ancestors 'none' en CSP) y, en sitios https, Strict-Transport-Security con max-age de al menos 15552000 segundos."
 reference = "https://owasp.org/www-project-secure-headers/"
 
 [[test]]
