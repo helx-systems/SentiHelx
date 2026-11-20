@@ -747,6 +747,12 @@ impl<'a> Ctx<'a> {
             ("/.env", "línea KEY="),
             (DS_STORE, "Bud1"),
             (BACKUP_ZIP, "PK"),
+            ("/actuator/env", "\"propertySources\""),
+            ("/openapi.json", "\"openapi\""),
+            ("/swagger.json", "\"swagger\""),
+            ("/api-docs", "\"openapi\" o \"swagger\""),
+            ("/metrics", "# HELP"),
+            ("/server-status", "Apache Server Status"),
         ] {
             let r = match self.exec_with(log, &t.method, &format!("{base}{rel}"), vec![], false) {
                 Ok(r) => r,
@@ -777,7 +783,7 @@ impl<'a> Ctx<'a> {
         }
         Ok(if found.is_empty() {
             format!(
-                "OK: sin archivos sensibles expuestos (.git/HEAD, .git/config, .env, .DS_Store, backup.zip) (baseline {})",
+                "OK: sin archivos sensibles expuestos (.git/HEAD, .git/config, .env, .DS_Store, backup.zip, endpoints de depuración y docs) (baseline {})",
                 baseline.status
             )
         } else {
@@ -898,9 +904,31 @@ fn has_marker(rel: &str, body: &str) -> bool {
         ["\u{3}\u{4}", "\u{5}\u{6}", "\u{7}\u{8}"]
             .iter()
             .any(|sig| body.strip_prefix("PK").is_some_and(|r| r.starts_with(sig)))
+    } else if rel == "/actuator/env" {
+        json_has_key(body, "propertySources")
+    } else if rel == "/openapi.json" {
+        json_has_key(body, "openapi")
+    } else if rel == "/swagger.json" {
+        json_has_key(body, "swagger")
+    } else if rel == "/api-docs" {
+        json_has_key(body, "openapi") || json_has_key(body, "swagger")
+    } else if rel == "/metrics" {
+        body.lines().any(|l| l.starts_with("# HELP "))
+    } else if rel == "/server-status" {
+        body.contains("Apache Server Status for")
     } else {
         has_env_line(body)
     }
+}
+
+/// Body JSON objeto con `"key":` como clave (heurística de texto, sin parsear: el contenido no se guarda).
+/// Exige que empiece por `{`, así un HTML o un texto que solo menciona la palabra no cuenta.
+fn json_has_key(body: &str, key: &str) -> bool {
+    let needle = format!("\"{key}\"");
+    body.trim_start().starts_with('{')
+        && body
+            .match_indices(&needle)
+            .any(|(i, _)| body[i + needle.len()..].trim_start().starts_with(':'))
 }
 
 /// Alguna línea `KEY=...` con identificador válido (admite `export`).
@@ -2210,6 +2238,96 @@ mod tests {
         assert_eq!(f.status, Status::Ran, "{:?}", f.status);
         assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
         assert!(f.evidence.contains("/.DS_Store") && f.evidence.contains("sondas incompletas"));
+    }
+
+    const ENV_JSON: &str = r#"{"activeProfiles":[],"propertySources":[{"name":"systemEnvironment","properties":{"DB_PASS":{"value":"clave-secreta-9"}}}]}"#;
+    const OPENAPI_JSON: &str = r#"{"openapi":"3.0.1","info":{"title":"interna-privada"}}"#;
+    const SWAGGER_JSON: &str = r#"{"swagger":"2.0","info":{"title":"interna-privada"}}"#;
+    const METRICS: &str = "# HELP http_requests_total total
+# TYPE http_requests_total counter
+http_requests_total{user=\"u-secreto\"} 7
+";
+    const STATUS: &str = "<html><h1>Apache Server Status for host-interno</h1></html>";
+
+    #[test]
+    fn runner_archivos_expuestos_detecta_endpoints_de_depuracion_y_docs_sin_guardar_contenido() {
+        let fx = spawn(|r| match r.path.as_str() {
+            "/actuator/env" => reply(200, &[], ENV_JSON),
+            "/openapi.json" => reply(200, &[], OPENAPI_JSON),
+            "/swagger.json" => reply(200, &[], SWAGGER_JSON),
+            "/api-docs" => reply(200, &[], OPENAPI_JSON),
+            "/metrics" => reply(200, &[], METRICS),
+            "/server-status" => reply(200, &[], STATUS),
+            _ => reply(404, &[], "nada"),
+        });
+        let f = exposed(&fx);
+        assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
+        for ruta in [
+            "/actuator/env",
+            "/openapi.json",
+            "/swagger.json",
+            "/api-docs",
+            "/metrics",
+            "/server-status",
+        ] {
+            assert!(f.evidence.contains(ruta), "{ruta} en {}", f.evidence);
+        }
+        let dump = format!("{f:?}");
+        for secreto in [
+            "clave-secreta-9",
+            "interna-privada",
+            "u-secreto",
+            "host-interno",
+        ] {
+            assert!(!dump.contains(secreto), "{secreto} en {dump}");
+        }
+    }
+
+    #[test]
+    fn runner_archivos_expuestos_endpoints_spa_o_sin_marcador_no_son_hallazgo() {
+        // SPA catch-all: mismo body en todo, aunque traiga el marcador
+        for body in [ENV_JSON, OPENAPI_JSON, METRICS, STATUS] {
+            let spa = spawn(move |_| reply(200, &[], body));
+            assert!(exposed(&spa).evidence.starts_with("OK"), "{body}");
+        }
+        // 200 distinto del baseline pero sin marcador (HTML, JSON ajeno, texto plano)
+        let sin = spawn(|r| match r.path.as_str() {
+            "/actuator/env" | "/openapi.json" | "/swagger.json" | "/api-docs" => reply(
+                200,
+                &[],
+                r#"{"status":"ok","note":"propertySources openapi"}"#,
+            ),
+            "/metrics" | "/server-status" => reply(200, &[], "<html>panel</html>"),
+            _ => reply(404, &[], "x"),
+        });
+        assert!(
+            exposed(&sin).evidence.starts_with("OK"),
+            "{}",
+            exposed(&sin).evidence
+        );
+        // marcador presente pero 403
+        let prohibido = spawn(|r| match r.path.as_str() {
+            "/actuator/env" | "/openapi.json" | "/metrics" => reply(403, &[], OPENAPI_JSON),
+            _ => reply(404, &[], "x"),
+        });
+        assert!(exposed(&prohibido).evidence.starts_with("OK"));
+    }
+
+    #[test]
+    fn runner_archivos_expuestos_429_en_endpoint_de_depuracion_conserva_lo_hallado() {
+        let solo_429 = spawn(|r| match r.path.as_str() {
+            "/server-status" => reply(429, &[], "x"),
+            _ => reply(404, &[], "x"),
+        });
+        assert!(matches!(exposed(&solo_429).status, Status::Degraded(_)));
+        let con_hallazgo = spawn(|r| match r.path.as_str() {
+            "/actuator/env" => reply(200, &[], ENV_JSON),
+            "/server-status" => reply(429, &[], "x"),
+            _ => reply(404, &[], "x"),
+        });
+        let f = exposed(&con_hallazgo);
+        assert_eq!(f.status, Status::Ran, "{:?}", f.status);
+        assert!(f.evidence.contains("/actuator/env") && f.evidence.contains("sondas incompletas"));
     }
 
     fn auth_of(a: &str, b: (IdentityType, &str)) -> Target {

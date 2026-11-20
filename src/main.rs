@@ -24,7 +24,7 @@ use crate::config::{Catalog, Target};
 use crate::llm::Backend;
 use crate::redact::strip_ansi;
 use crate::report::{
-    render_comparison, render_json_with, render_report, render_sarif_with, severity_text,
+    render_comparison, render_json_with, render_report_with, render_sarif_with, severity_text,
     AtomicFileWriter,
 };
 use crate::triage::LlmFailure;
@@ -364,6 +364,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         println!("anomalía del triaje: {}", strip_ansi(a));
     }
 
+    let cwes = catalog.cwes();
     let writer = AtomicFileWriter {
         path: report_path.clone(),
     };
@@ -372,7 +373,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         &outcome.verdicts,
         || match args.format {
             Format::Md => {
-                let mut md = render_report(&findings, &outcome.verdicts);
+                let mut md = render_report_with(&findings, &outcome.verdicts, &now, &cwes);
                 if let Some(c) = &comparison {
                     md.push_str(&render_comparison(c));
                 }
@@ -384,12 +385,14 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
                 &target.url,
                 &fingerprint,
                 &now,
+                &cwes,
                 comparison.as_ref(),
             ),
             Format::Sarif => render_sarif_with(
                 &findings,
                 &outcome.verdicts,
                 &target.url,
+                &cwes,
                 comparison.as_ref(),
             ),
         },

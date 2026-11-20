@@ -34,6 +34,8 @@ pub struct TestDef {
     pub reason: Option<String>,
     pub fix: Option<String>,
     pub reference: Option<String>,
+    /// `CWE-<n>`, opcional; metadato de reporte fijo del catálogo (nunca del LLM).
+    pub cwe: Option<String>,
 }
 
 fn enabled_default() -> bool {
@@ -124,6 +126,10 @@ pub enum ConfigError {
     DisabledWithoutReason {
         test_id: String,
     },
+    InvalidCwe {
+        test_id: String,
+        value: String,
+    },
     UnknownCheck {
         test_id: String,
         check: String,
@@ -188,6 +194,9 @@ impl fmt::Display for ConfigError {
             ),
             Self::DisabledWithoutReason { test_id } => {
                 write!(f, "prueba '{test_id}' está deshabilitada (enabled = false) sin 'reason'")
+            }
+            Self::InvalidCwe { test_id, value } => {
+                write!(f, "prueba '{test_id}': cwe {value:?} inválido (formato CWE-<número>, p. ej. CWE-79)")
             }
             Self::UnknownCheck { test_id, check } => write!(
                 f,
@@ -286,6 +295,14 @@ pub fn load_catalog(src: &str) -> Result<Catalog, ConfigError> {
                 check: t.check.clone(),
             });
         }
+        if let Some(cwe) = &t.cwe {
+            if !is_valid_cwe(cwe) {
+                return Err(ConfigError::InvalidCwe {
+                    test_id: t.id.clone(),
+                    value: cwe.clone(),
+                });
+            }
+        }
         if !t.enabled && !matches!(t.reason.as_deref(), Some(r) if !r.trim().is_empty()) {
             return Err(ConfigError::DisabledWithoutReason {
                 test_id: t.id.clone(),
@@ -293,6 +310,23 @@ pub fn load_catalog(src: &str) -> Result<Catalog, ConfigError> {
         }
     }
     Ok(catalog)
+}
+
+/// `CWE-<n>` con n de 1 a 7 dígitos ASCII, sin ceros a la izquierda.
+fn is_valid_cwe(s: &str) -> bool {
+    s.strip_prefix("CWE-").is_some_and(|n| {
+        (1..=7).contains(&n.len()) && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+impl Catalog {
+    /// `test_id` -> `CWE-<n>` de las pruebas que lo declaran.
+    pub fn cwes(&self) -> std::collections::HashMap<String, String> {
+        self.tests
+            .iter()
+            .filter_map(|t| Some((t.id.clone(), t.cwe.clone()?)))
+            .collect()
+    }
 }
 
 fn check_template(test_id: &str, tpl: &str) -> Result<(), ConfigError> {
@@ -737,6 +771,60 @@ allowed_methods = ["GET"]
             Err(ConfigError::MissingOwner { .. })
         ));
         assert!(load_targets(TARGETS_OK).is_ok());
+    }
+
+    fn catalog_with_cwe(cwe: &str) -> String {
+        format!(
+            "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"high\"\nmethod = \"GET\"\npath = \"/\"\ncheck = \"cookie_flags\"\ncwe = {cwe:?}\n"
+        )
+    }
+
+    #[test]
+    fn config_cwe_valido_se_carga() {
+        for ok in ["CWE-79", "CWE-1004", "CWE-1234567"] {
+            let cat = load_catalog(&catalog_with_cwe(ok)).unwrap();
+            assert_eq!(cat.tests[0].cwe.as_deref(), Some(ok));
+        }
+    }
+
+    #[test]
+    fn config_cwe_invalido_falla_al_cargar() {
+        for bad in [
+            "",
+            "cwe-79",
+            "CWE-",
+            "CWE-0",
+            "CWE-079",
+            "CWE-79x",
+            "79",
+            "CWE--1",
+            "CWE-12345678",
+            "CWE-79 ",
+            "CWE-\u{661}",
+        ] {
+            assert_eq!(
+                load_catalog(&catalog_with_cwe(bad)).unwrap_err(),
+                ConfigError::InvalidCwe {
+                    test_id: "t".into(),
+                    value: bad.into()
+                },
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_cwe_es_opcional() {
+        let src = catalog_with_cwe("CWE-79").replace("cwe = \"CWE-79\"\n", "");
+        assert_eq!(load_catalog(&src).unwrap().tests[0].cwe, None);
+    }
+
+    #[test]
+    fn config_catalogo_real_declara_cwe_en_toda_prueba_activa() {
+        let cat = load_catalog(CATALOG).unwrap();
+        for t in cat.tests.iter().filter(|t| t.enabled) {
+            assert!(t.cwe.is_some(), "{} sin cwe", t.id);
+        }
     }
 
     #[test]

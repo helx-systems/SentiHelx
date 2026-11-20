@@ -1232,6 +1232,7 @@ fn format_json_writes_reporte_json_by_default_and_no_markdown() {
     assert_eq!(findings[0]["label"], "confirmed");
     assert_eq!(findings[0]["source"], "llm");
     assert_eq!(findings[0]["status"], "ran");
+    assert_eq!(findings[0]["cwe"], "CWE-693");
     assert_eq!(findings[0]["vulnerable"], false);
     assert_eq!(findings[4]["status"], "not_run");
     assert_eq!(findings[4]["source"], "llm_unavailable");
@@ -1256,6 +1257,7 @@ fn format_sarif_writes_reporte_sarif_with_only_vulnerable_results() {
         .map(|r| r["id"].as_str().unwrap())
         .collect();
     assert_eq!(rules, CATALOG_IDS);
+    assert_eq!(run["taxonomies"][0]["name"], "CWE");
     let results = run["results"].as_array().unwrap();
     assert!(!results.is_empty());
     for r in results {
@@ -1327,8 +1329,16 @@ fn explicit_format_md_equals_default() {
     let env = Env::new(t.port, false);
     let o = env.scan(&env.url(), &["--yes"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
-    // Las rutas canario (`/centinela-<16 alfanuméricos>`) son aleatorias por corrida.
+    // Las rutas canario (`/centinela-<16 alfanuméricos>`) son aleatorias por corrida y la fecha del encabezado cambia.
     let canon = |s: String| {
+        let s = s
+            .lines()
+            .filter(|l| !l.starts_with("Fecha (UTC): "))
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            );
         s.split("/centinela-")
             .enumerate()
             .map(|(i, p)| if i == 0 { p } else { &p[16..] })
