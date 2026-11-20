@@ -596,10 +596,12 @@ impl<'a> Ctx<'a> {
                 ("Access-Control-Request-Method".into(), "GET".into()),
             ];
             let r = self.exec(log, &t.method, path, headers)?;
-            let reflected = r.header("access-control-allow-origin") == Some(origin);
+            let reflected = r
+                .headers_named("access-control-allow-origin")
+                .any(|v| v.trim().eq_ignore_ascii_case(origin));
             let creds = r
-                .header("access-control-allow-credentials")
-                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+                .headers_named("access-control-allow-credentials")
+                .any(|v| v.trim().eq_ignore_ascii_case("true"));
             if origin != self.origin && reflected && creds && found.is_none() {
                 found = Some(origin.to_string());
             }
@@ -2856,6 +2858,27 @@ http_requests_total{user=\"u-secreto\"} 7
         assert_eq!(
             f.evidence,
             "VULNERABLE: refleja el origen 'null' con Access-Control-Allow-Credentials: true"
+        );
+    }
+
+    #[test]
+    fn runner_cors_tolera_espacios_ows_y_casing_en_origen_y_credenciales() {
+        let fx = spawn(|r| match r.h("origin") {
+            Some(EVIL_ORIGIN) => reply(
+                204,
+                &[
+                    ("Access-Control-Allow-Origin", " HTTPS://EVIL.EXAMPLE "),
+                    ("Access-Control-Allow-Credentials", " TRUE "),
+                ],
+                "",
+            ),
+            _ => reply(204, &[], ""),
+        });
+        let f = run_one("cors_matrix", "OPTIONS", "path = \"/api/*\"", &fx, None);
+        assert!(
+            f.evidence.starts_with("VULNERABLE"),
+            "esperada VULNERABLE, obtenida: {}",
+            f.evidence
         );
     }
 
