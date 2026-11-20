@@ -178,7 +178,7 @@ pub fn with_path_override<'a>(target: &Target, t: &'a TestDef) -> Cow<'a, TestDe
 /// Formas en que una credencial puede reaparecer en el target: el valor completo, cada par `n=v` de un
 /// valor `a=1; b=2`, cada `v` de 8 o más caracteres y las formas `%`-codificadas de todo eso.
 /// Largo primero, para que un secreto contenido en otro no deje resto. Un `v` corto solo se enmascara como par.
-// ponytail: no cubre base64 ni escapes JSON; mejora = derivar esas formas aquí.
+// ponytail: no cubre base64; escapes JSON y \/ se derivan para evitar fugas si el target los refleja.
 fn secrets(target: &Target) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for value in target
@@ -200,6 +200,16 @@ fn secrets(target: &Target) -> Vec<String> {
             let encoded = percent_encode(&form);
             forms.push(encoded.replace("%20", "+"));
             forms.push(encoded);
+            let j_esc = json_escape(&form);
+            if j_esc != form {
+                forms.push(j_esc.clone());
+            }
+            if form.contains('/') {
+                forms.push(form.replace('/', "\\/"));
+                if j_esc != form {
+                    forms.push(j_esc.replace('/', "\\/"));
+                }
+            }
         }
         out.extend(forms);
     }
@@ -207,6 +217,16 @@ fn secrets(target: &Target) -> Vec<String> {
     out.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     out.dedup();
     out
+}
+
+/// Escapa caracteres especiales según JSON (RFC 8259) sin las comillas envolventes.
+fn json_escape(s: &str) -> String {
+    if let Ok(json) = serde_json::to_string(s) {
+        if json.len() >= 2 && json.starts_with('"') && json.ends_with('"') {
+            return json[1..json.len() - 1].to_owned();
+        }
+    }
+    s.to_owned()
 }
 
 /// `%XX` para todo byte fuera de los no reservados (RFC 3986); el espacio sale como `%20`.
@@ -2402,6 +2422,17 @@ http_requests_total{user=\"u-secreto\"} 7
             scrubbed(&t, "x tok_abcdefgh12345678XYZ y tok_abcdefgh12345678 z"),
             "x [REDACTED] y [REDACTED] z"
         );
+    }
+
+    #[test]
+    fn runner_scrub_enmascara_credencial_con_escapes_json() {
+        let t = auth_of(
+            "session=tok/abc\"123\\XYZ",
+            (IdentityType::Bearer, "tok/abc\"123\\XYZ"),
+        );
+        // Respuesta del servidor serializada con escape JSON estándar y solidus escape \/ (PHP/Laravel).
+        let json_body = r#"{"echo":"tok\/abc\"123\\XYZ"}"#;
+        assert_eq!(scrubbed(&t, json_body), r#"{"echo":"[REDACTED]"}"#);
     }
 
     #[test]
