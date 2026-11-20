@@ -722,6 +722,7 @@ impl<'a> Ctx<'a> {
         if self.origin.starts_with("https://") {
             issues.extend(hsts_issue(&r));
         }
+        issues.extend(version_disclosure(&r));
         Ok(if issues.is_empty() {
             "OK: X-Content-Type-Options, Referrer-Policy y protección anti-framing presentes".into()
         } else {
@@ -840,6 +841,26 @@ fn hsts_issue(r: &Resp) -> Option<String> {
         )),
         Some(_) => None,
     }
+}
+
+/// Banner con versión en `Server` o `X-Powered-By`. Solo se marca si el valor trae un número `N.N`
+/// (`nginx/1.18.0`); `Server: nginx` o `X-Powered-By: Express` no se marcan (falso positivo bajo).
+fn version_disclosure(r: &Resp) -> Option<String> {
+    let has_version = |v: &str| {
+        v.as_bytes()
+            .windows(3)
+            .any(|w| w[0].is_ascii_digit() && w[1] == b'.' && w[2].is_ascii_digit())
+    };
+    let leaks: Vec<String> = ["Server", "X-Powered-By"]
+        .iter()
+        .flat_map(|name| r.headers_named(name).map(move |v| (*name, v)))
+        .filter(|(_, v)| has_version(v))
+        .map(|(name, v)| {
+            let banner: String = v.chars().take(60).collect();
+            format!("{name}: {banner}")
+        })
+        .collect();
+    (!leaks.is_empty()).then(|| format!("divulga versión en {}", leaks.join(", ")))
 }
 
 const GIT_HEAD: &str = "/.git/HEAD";
@@ -1938,6 +1959,68 @@ mod tests {
             ],
         );
         assert!(f.evidence.starts_with("OK"), "{}", f.evidence);
+    }
+
+    const HEADERS_OK: [(&str, &str); 3] = [
+        ("X-Content-Type-Options", "nosniff"),
+        ("Referrer-Policy", "no-referrer"),
+        ("X-Frame-Options", "DENY"),
+    ];
+
+    fn banner_evidence(extra: &'static [(&'static str, &'static str)]) -> String {
+        let fx = spawn(move |_| {
+            let mut h = HEADERS_OK.to_vec();
+            h.extend_from_slice(extra);
+            reply(200, &h, "ok")
+        });
+        let f = run_one("security_headers", "GET", "path = \"/\"", &fx, None);
+        assert_eq!(f.status, Status::Ran);
+        assert_eq!(fx.hits(), 1, "sin petición extra");
+        f.evidence
+    }
+
+    #[test]
+    fn runner_version_en_server_o_x_powered_by_es_hallazgo() {
+        let casos: [&'static [(&'static str, &'static str)]; 4] = [
+            &[("Server", "nginx/1.18.0 (Ubuntu)")],
+            &[("Server", "Apache/2.4.41")],
+            &[("X-Powered-By", "PHP/7.4.3")],
+            &[("Server", "nginx"), ("X-Powered-By", "ASP.NET 4.0")],
+        ];
+        for extra in casos {
+            let ev = banner_evidence(extra);
+            assert!(ev.starts_with("VULNERABLE: "), "{extra:?}: {ev}");
+            assert!(ev.contains("versión"), "{ev}");
+        }
+        let ev = banner_evidence(&[("Server", "nginx/1.18.0")]);
+        assert!(ev.contains("Server") && ev.contains("nginx/1.18.0"), "{ev}");
+    }
+
+    #[test]
+    fn runner_banner_sin_numero_de_version_no_es_hallazgo() {
+        let casos: [&'static [(&'static str, &'static str)]; 4] = [
+            &[("Server", "nginx")],
+            &[("Server", "cloudflare")],
+            &[("X-Powered-By", "Express")],
+            &[("Server", "ECS (nyb/1D2A)")],
+        ];
+        for extra in casos {
+            let ev = banner_evidence(extra);
+            assert!(ev.starts_with("OK"), "{extra:?}: {ev}");
+        }
+    }
+
+    #[test]
+    fn runner_version_se_suma_a_las_cabeceras_faltantes() {
+        let ev = root_with("security_headers", &[("Server", "nginx/1.18.0")]).evidence;
+        assert!(ev.contains("faltan") && ev.contains("nginx/1.18.0"), "{ev}");
+    }
+
+    #[test]
+    fn runner_security_headers_429_no_es_ok() {
+        let fx = spawn(|_| reply(429, &[("Server", "nginx/1.18.0")], "x"));
+        let f = run_one("security_headers", "GET", "path = \"/\"", &fx, None);
+        assert!(matches!(f.status, Status::Degraded(_)), "{:?}", f.status);
     }
 
     fn exposed(fx: &Fixture) -> Finding {
