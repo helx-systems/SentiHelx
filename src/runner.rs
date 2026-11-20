@@ -596,12 +596,14 @@ impl<'a> Ctx<'a> {
                 ("Access-Control-Request-Method".into(), "GET".into()),
             ];
             let r = self.exec(log, &t.method, path, headers)?;
-            let reflected = r
-                .headers_named("access-control-allow-origin")
-                .any(|v| v.trim().eq_ignore_ascii_case(origin));
+            // El navegador recorta OWS pero compara byte a byte (sin casing) y
+            // rechaza varias ACAO: una sola cabecera cuenta como reflejo.
+            let mut acao = r.headers_named("access-control-allow-origin");
+            let reflected =
+                matches!((acao.next(), acao.next()), (Some(v), None) if v.trim() == origin);
             let creds = r
                 .headers_named("access-control-allow-credentials")
-                .any(|v| v.trim().eq_ignore_ascii_case("true"));
+                .any(|v| v.trim() == "true");
             if origin != self.origin && reflected && creds && found.is_none() {
                 found = Some(origin.to_string());
             }
@@ -2861,25 +2863,32 @@ http_requests_total{user=\"u-secreto\"} 7
         );
     }
 
-    #[test]
-    fn runner_cors_tolera_espacios_ows_y_casing_en_origen_y_credenciales() {
-        let fx = spawn(|r| match r.h("origin") {
-            Some(EVIL_ORIGIN) => reply(
-                204,
-                &[
-                    ("Access-Control-Allow-Origin", " HTTPS://EVIL.EXAMPLE "),
-                    ("Access-Control-Allow-Credentials", " TRUE "),
-                ],
-                "",
-            ),
+    fn cors_evidence(acao: &'static [&'static str], acac: &'static str) -> String {
+        let fx = spawn(move |r| match r.h("origin") {
+            Some(EVIL_ORIGIN) => {
+                let mut h: Vec<(&str, &str)> = acao
+                    .iter()
+                    .map(|v| ("Access-Control-Allow-Origin", *v))
+                    .collect();
+                h.push(("Access-Control-Allow-Credentials", acac));
+                reply(204, &h, "")
+            }
             _ => reply(204, &[], ""),
         });
-        let f = run_one("cors_matrix", "OPTIONS", "path = \"/api/*\"", &fx, None);
-        assert!(
-            f.evidence.starts_with("VULNERABLE"),
-            "esperada VULNERABLE, obtenida: {}",
-            f.evidence
-        );
+        run_one("cors_matrix", "OPTIONS", "path = \"/api/*\"", &fx, None).evidence
+    }
+
+    #[test]
+    fn runner_cors_tolera_espacios_ows_pero_no_casing() {
+        // Los navegadores recortan OWS pero comparan origen y `true` byte a byte.
+        let ows = cors_evidence(&[" https://evil.example "], " true ");
+        assert!(ows.starts_with("VULNERABLE"), "OWS: {ows}");
+        let origen = cors_evidence(&["HTTPS://EVIL.EXAMPLE"], "true");
+        assert!(origen.starts_with("OK"), "casing origen: {origen}");
+        let creds = cors_evidence(&["https://evil.example"], "TRUE");
+        assert!(creds.starts_with("OK"), "casing creds: {creds}");
+        let dup = cors_evidence(&["https://evil.example", "https://evil.example"], "true");
+        assert!(dup.starts_with("OK"), "ACAO repetida: {dup}");
     }
 
     #[test]
