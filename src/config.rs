@@ -108,6 +108,11 @@ impl fmt::Debug for Identity {
 pub enum ConfigError {
     Toml(String),
     DuplicateId(String),
+    /// Id de prueba con largo o caracteres que un reporte no puede llevar; no lo repite.
+    InvalidTestId {
+        index: usize,
+        detail: &'static str,
+    },
     PlaceholderUnclosed {
         test_id: String,
         path_template: String,
@@ -163,6 +168,10 @@ impl fmt::Display for ConfigError {
         match self {
             Self::Toml(msg) => write!(f, "TOML inválido: {msg}"),
             Self::DuplicateId(id) => write!(f, "id de prueba duplicado: '{id}'"),
+            // No cita el id: justo el que falla puede traer controles o un secreto.
+            Self::InvalidTestId { index, detail } => {
+                write!(f, "prueba #{index} del catálogo: id inválido ({detail})")
+            }
             Self::PlaceholderUnclosed { test_id, path_template } => write!(
                 f,
                 "prueba '{test_id}': path_template '{path_template}' tiene un placeholder '{{' sin cierre '}}'"
@@ -227,11 +236,33 @@ pub(crate) fn toml_err(e: toml::de::Error) -> ConfigError {
     ConfigError::Toml(format!("{} (bytes {:?})", e.message(), e.span()))
 }
 
+/// Más allá de esto un `test_id` no es un id de catálogo (lo comparte `baseline::parse`).
+pub(crate) const MAX_ID_BYTES: usize = 200;
+
+/// Un id con más de `MAX_ID_BYTES` o con controles no sirve como id de prueba: un salto de línea
+/// podría fabricar estructura en un reporte.
+pub(crate) fn id_has_invalid_shape(id: &str) -> bool {
+    id.len() > MAX_ID_BYTES || id.chars().any(char::is_control)
+}
+
 /// Parsea `catalog.toml` y valida placeholders, ids únicos y pruebas deshabilitadas.
 pub fn load_catalog(src: &str) -> Result<Catalog, ConfigError> {
     let catalog: Catalog = toml::from_str(src).map_err(toml_err)?;
     let mut seen = HashSet::new();
-    for t in &catalog.tests {
+    for (index, t) in catalog.tests.iter().enumerate() {
+        if id_has_invalid_shape(&t.id) {
+            return Err(ConfigError::InvalidTestId {
+                index,
+                detail: "más de 200 bytes o con caracteres de control",
+            });
+        }
+        // Un id que el redactor altera saldría distinto en el reporte y no cerraría con `--baseline`.
+        if crate::redact::redact_body(&t.id) != t.id {
+            return Err(ConfigError::InvalidTestId {
+                index,
+                detail: "contiene texto que el redactor enmascararía",
+            });
+        }
         if !seen.insert(t.id.as_str()) {
             return Err(ConfigError::DuplicateId(t.id.clone()));
         }
@@ -623,6 +654,43 @@ check = "security_headers"
             Err(ConfigError::DuplicateId(_))
         ));
         assert!(matches!(load_catalog("[[test"), Err(ConfigError::Toml(_))));
+    }
+
+    fn catalog_con_id(id: &str) -> String {
+        format!(
+            "[[test]]
+id = \"{id}\"
+category = \"headers\"
+severity = \"low\"
+method = \"GET\"
+path = \"/\"
+check = \"cookie_flags\"
+"
+        )
+    }
+
+    #[test]
+    fn config_id_del_catalogo_con_largo_controles_o_secreto_falla() {
+        let largo = "a".repeat(MAX_ID_BYTES + 1);
+        for (nombre, src) in [
+            ("201 bytes", catalog_con_id(&largo)),
+            ("salto de línea", catalog_con_id("a\\nb")),
+            (
+                "lo que el redactor altera",
+                catalog_con_id("token=abcdefghijklmnop"),
+            ),
+        ] {
+            let err = load_catalog(&src).expect_err(nombre);
+            assert!(
+                matches!(err, ConfigError::InvalidTestId { .. }),
+                "{nombre}: {err}"
+            );
+            assert!(
+                !err.to_string().contains("abcdefghijklmnop") && !err.to_string().contains(&largo),
+                "{nombre}: el mensaje repite el id: {err}"
+            );
+        }
+        assert!(load_catalog(&catalog_con_id(&"a".repeat(MAX_ID_BYTES))).is_ok());
     }
 
     #[test]

@@ -78,7 +78,8 @@ pub fn redact_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
         .iter()
         .map(|(k, v)| {
             let value = if k.eq_ignore_ascii_case("access-control-allow-credentials") {
-                v.clone()
+                // El nombre contiene `credential`: se exime del enmascarado por nombre, no del valor.
+                mask_secrets(v)
             } else if is_sensitive(k) {
                 MASK.to_string()
             } else {
@@ -127,7 +128,11 @@ fn redact_urls_at(text: &str, depth: usize) -> String {
             let seg = &text[i + 1..i + 1 + n];
             if b[i] == b'?' || seg.contains('=') {
                 out.push_str(&text[last..=i]);
-                match seg.split_once('?').filter(|_| b[i] == b'#') {
+                // Un prefijo con `=` no es ruta: son pares (`#code=S1&x=1?y=2`).
+                match seg
+                    .split_once('?')
+                    .filter(|(route, _)| b[i] == b'#' && !route.contains('='))
+                {
                     Some((route, pairs)) => {
                         out.push_str(&format!("{route}?{}", mask_url_pairs(pairs, depth)));
                     }
@@ -152,7 +157,14 @@ fn mask_url_pairs(pairs: &str, depth: usize) -> String {
             match pair.split_once('=') {
                 Some((k, _)) if is_url_sensitive(k) => format!("{k}={MASK}{sep}"),
                 Some((k, v)) if depth < MAX_URL_NESTING => {
-                    format!("{k}={}{sep}", redact_urls_at(v, depth + 1))
+                    // Una URL anidada codificada (`next=https%3A%2F%2F..%3Fcode%3DS`) con un
+                    // secreto adentro: el valor entero sale enmascarado.
+                    let decoded = pct_decode(v);
+                    if decoded != v && redact_urls_at(&decoded, depth + 1) != decoded {
+                        format!("{k}={MASK}{sep}")
+                    } else {
+                        format!("{k}={}{sep}", redact_urls_at(v, depth + 1))
+                    }
                 }
                 _ => piece.to_string(),
             }
@@ -927,6 +939,37 @@ despues de la clave",
             redact_headers(&headers)[0].1,
             format!("https://a.test/#/cb?code={MASK}")
         );
+    }
+
+    #[test]
+    fn redact_urls_masks_pairs_in_hash_prefix_before_question_mark() {
+        let out = redact_urls("https://a.test/#code=S1&x=1?y=2");
+        assert!(!out.contains("S1"), "{out}");
+        assert!(out.contains("x="), "{out}");
+    }
+
+    #[test]
+    fn redact_headers_masks_secret_value_of_allow_credentials() {
+        let headers = vec![
+            (
+                "Access-Control-Allow-Credentials".to_string(),
+                "Bearer abcdefghijklmnop1234".to_string(),
+            ),
+            (
+                "Access-Control-Allow-Credentials".to_string(),
+                "true".to_string(),
+            ),
+        ];
+        let out = redact_headers(&headers);
+        assert!(!out[0].1.contains("abcdefghijklmnop1234"), "{}", out[0].1);
+        assert_eq!(out[1].1, "true");
+    }
+
+    #[test]
+    fn redact_urls_masks_percent_encoded_nested_url_with_secret() {
+        let out = redact_urls("/login?next=https%3A%2F%2Fh.test%2Fcb%3Fcode%3DSECRETO1");
+        assert!(!out.contains("SECRETO1"), "{out}");
+        assert_eq!(redact_urls("/login?next=%2Fhome"), "/login?next=%2Fhome");
     }
 
     #[test]

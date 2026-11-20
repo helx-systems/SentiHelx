@@ -485,8 +485,8 @@ fn hanging_llm_command_times_out_degrades_and_leaves_no_process_alive() {
     let file = env.dir.path().join("grow.txt");
     let hang = if cfg!(windows) {
         format!(
-            "powershell -NoProfile -Command \"for($i=0;$i -lt 150;$i++){{Add-Content {} x; Start-Sleep -Milliseconds 100}}\"",
-            file.display()
+            "powershell -NoProfile -Command \"for($i=0;$i -lt 150;$i++){{Add-Content -LiteralPath '{}' -Value x; Start-Sleep -Milliseconds 100}}\"",
+            file.display().to_string().replace('\'', "''")
         )
     } else {
         format!(
@@ -656,12 +656,55 @@ fn config_file_selects_llm_and_report_path() {
             toml_str(&cmd)
         ),
     );
-    let o = env.scan(&env.url(), &["--yes"], &[]);
+    let o = env.scan(&env.url(), &["--yes", "--config", "centinela.toml"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     assert!(out(&o).contains("3 confirmed, 1 needs_review, 3 likely_fp, 2 NotRun"));
     let report = std::fs::read_to_string(env.dir.path().join("desde-archivo.md")).unwrap();
     assert!(report.contains("llm"));
     assert!(!env.report().exists());
+}
+
+#[test]
+fn implicit_config_with_llm_cmd_aborts_exit_1_without_running_it() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let marker = env.dir.path().join("ejecutado.txt");
+    let cmd = if cfg!(windows) {
+        format!("echo x> \"{}\"", marker.display())
+    } else {
+        format!("touch \"{}\"", marker.display())
+    };
+    write_config(
+        &env,
+        &format!(
+            "[llm]
+cmd = {}
+",
+            toml_str(&cmd)
+        ),
+    );
+    for extra in [&["--yes"][..], &["--yes", "--dry-run"][..]] {
+        let o = env.scan(&env.url(), extra, &[]);
+        assert_eq!(code(&o), 1, "{}{}", out(&o), err(&o));
+        assert!(err(&o).contains("--config"), "{}", err(&o));
+    }
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+    assert!(!marker.exists());
+}
+
+#[test]
+fn implicit_config_without_llm_cmd_still_works() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    write_config(
+        &env,
+        "[paths]
+report = \"implicito.md\"
+",
+    );
+    let o = env.scan(&env.url(), &["--yes"], &[]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    assert!(env.dir.path().join("implicito.md").exists());
 }
 
 #[test]

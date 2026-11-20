@@ -70,10 +70,14 @@ impl LlmFailure {
     }
 }
 
-/// Cualquier `LlmError` es de transporte: la respuesta aún no existe.
+/// `BadOutput` es una respuesta que llegó pero no sirve (`Invalid`); el resto de `LlmError` es de
+/// transporte: la respuesta aún no existe.
 impl From<LlmError> for LlmFailure {
     fn from(e: LlmError) -> Self {
-        Self::Transport(e.to_string())
+        match e {
+            LlmError::BadOutput(_) => Self::Invalid(e.to_string()),
+            _ => Self::Transport(e.to_string()),
+        }
     }
 }
 
@@ -469,6 +473,14 @@ mod tests {
         assert!(matches!(
             LlmFailure::from(LlmError::Timeout),
             LlmFailure::Transport(_)
+        ));
+    }
+
+    #[test]
+    fn triage_llm_bad_output_converts_to_invalid() {
+        assert!(matches!(
+            LlmFailure::from(LlmError::BadOutput("x".into())),
+            LlmFailure::Invalid(_)
         ));
     }
 

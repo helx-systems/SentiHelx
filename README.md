@@ -19,7 +19,7 @@ Escáner de seguridad local para tus propios targets, con triaje por LLM opciona
 
 Prueba el escáner completo localmente en 30 segundos sin configurar staging ni infraestructura:
 
-1. **Inicia el target de prueba vulnerable**:
+1. **Inicia el target de prueba vulnerable** (déjalo corriendo; los pasos siguientes van en otra terminal):
    ```bash
    python scripts/demo_target.py --port 3000
    ```
@@ -31,7 +31,7 @@ Prueba el escáner completo localmente en 30 segundos sin configurar staging ni 
    ```bash
    cargo run --release -- scan --target http://127.0.0.1:3000 --yes
    ```
-4. **Verifica la remediación** (inicia el demo con `--fixed` y re-escanea):
+4. **Verifica la remediación** (detén el servidor vulnerable con Ctrl+C para liberar el puerto 3000, arranca `--fixed` y re-escanea desde la otra terminal):
    ```bash
    python scripts/demo_target.py --port 3000 --fixed
    cargo run --release -- scan --target http://127.0.0.1:3000 --yes
@@ -81,7 +81,8 @@ centinela scan --target http://127.0.0.1:3000 [--dry-run] [--yes]
 - Sin LLM configurado el scan corre igual y todo queda `needs_review` (`llm_unavailable`) con aviso.
 - **Visor de reportes.** `tools/report-viewer.html` es un solo archivo, sin servidor ni red, que muestra un reporte `--format json` agrupado por estado (exige acción, para revisar, probable falso positivo, sin veredicto, sin hallazgo) y su comparación con el baseline.
 - Ábrelo con doble clic y arrastra el JSON a la página (o elige el archivo). Todo se lee en el navegador y el texto del reporte entra como texto, nunca como HTML.
-- `?type=b` cambia el juego tipográfico y `?selftest` corre el autochequeo de la lógica de estados; `cargo test --test viewer` revisa las guardias estáticas del archivo.
+- `?selftest` en la URL corre el autochequeo de la lógica de estados en el navegador.
+- `cargo test --test viewer` ejecuta: las guardias estáticas del archivo (CSP con el script fijado por hash, sin APIs de inyección, fuentes, tamaño), la validez de los fixtures y, si `node` está en el PATH, el script del visor con ese mismo autochequeo y la carga de cada fixture. No ejecuta el render en un navegador ni la interacción (arrastrar, abrir detalles, foco); eso se revisa a mano. Tras editar el script, el test imprime el hash que va en `script-src`.
 
 ## Triaje LLM (cualquier modelo)
 
@@ -178,6 +179,7 @@ centinela no promete cobertura total. Esto es lo que hoy no hace:
 - **`--llm-cmd` recibe evidencia no confiable del target.** Si el CLI tiene herramientas, invócalo en modo solo texto; los presets `--llm` ya lo hacen.
 - **`random_path` del catálogo no tiene efecto:** la comparación contra ruta aleatoria se hace siempre.
 - **TLS inválido sin test real.** El rechazo de un certificado autofirmado o inválido no tiene test: solo se prueba que un fallo de handshake queda como error de la prueba y que `src/` no contiene el flag que desactiva la verificación.
+- **CSP de mejor esfuerzo.** Se evalúan `script-src-elem`, `script-src-attr` y `style-src-elem` con caída a `script-src`, `style-src` y `default-src`; varias cabeceras se intersectan. `style-src-attr` y `Content-Security-Policy-Report-Only` no se evalúan.
 - **Redirects:** nunca se siguen; se anota el `Location` y la prueba evalúa la respuesta 3xx.
 - **Un target por corrida** (#20): `[target.paths]` cubre las rutas por target; `--all`, varios `--target`, un reporte por target y límites de tiempo por target siguen pendientes. Los overrides se validan solo para el target elegido con `--target`, no para los demás `[[target]]` del archivo, y no hay prefijo global de ruta.
 - **`--baseline` compara por id de prueba.** Dos corridas con catálogos distintos solo comparan los ids que comparten; una prueba renombrada cuenta como nueva y su versión anterior como `sin comparar`. Compara solo dos corridas y no mira el contenido del hallazgo: si el mismo id sigue vulnerable por otra causa, sale `sigue`. La URL se compara en su forma redactada, así que dos URL que difieren solo en un secreto de query se consideran el mismo target. Un `--fail-on` que mire solo hallazgos nuevos no existe.
