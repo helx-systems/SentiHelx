@@ -274,6 +274,30 @@ mod tests {
     }
 
     #[test]
+    fn cmd_from_implicit_file_is_refused_but_explicit_file_flag_and_env_pass() {
+        let mut f = file("[llm]
+cmd = \"from-file\"");
+        f.implicit = true;
+        assert_eq!(
+            resolve_llm(&NO_FLAGS, &env_of(&[]), &f).unwrap_err(),
+            SettingsError::ImplicitCmd
+        );
+        let flags = LlmFlags {
+            cmd: Some("from-flag"),
+            ..NO_FLAGS
+        };
+        assert!(resolve_llm(&flags, &env_of(&[]), &f).is_ok());
+        let e = env_of(&[("CENTINELA_LLM_CMD", "from-env")]);
+        assert!(resolve_llm(&NO_FLAGS, &e, &f).is_ok());
+        f.implicit = false;
+        assert!(resolve_llm(&NO_FLAGS, &env_of(&[]), &f).is_ok());
+        let mut p = file("[llm]
+preset = \"claude\"");
+        p.implicit = true;
+        assert!(resolve_llm(&NO_FLAGS, &env_of(&[]), &p).is_ok());
+    }
+
+    #[test]
     fn empty_env_var_counts_as_absent() {
         let e = env_of(&[("CENTINELA_LLM_CMD", "")]);
         let f = file("[llm]\ncmd = \"from-file\"");
