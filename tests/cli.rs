@@ -674,9 +674,15 @@ fn implicit_config_with_llm_cmd_aborts_exit_1_without_running_it() {
     } else {
         format!("touch \"{}\"", marker.display())
     };
-    write_config(&env, &format!("[llm]
+    write_config(
+        &env,
+        &format!(
+            "[llm]
 cmd = {}
-", toml_str(&cmd)));
+",
+            toml_str(&cmd)
+        ),
+    );
     for extra in [&["--yes"][..], &["--yes", "--dry-run"][..]] {
         let o = env.scan(&env.url(), extra, &[]);
         assert_eq!(code(&o), 1, "{}{}", out(&o), err(&o));
@@ -690,9 +696,12 @@ cmd = {}
 fn implicit_config_without_llm_cmd_still_works() {
     let t = target_server();
     let env = Env::new(t.port, false);
-    write_config(&env, "[paths]
+    write_config(
+        &env,
+        "[paths]
 report = \"implicito.md\"
-");
+",
+    );
     let o = env.scan(&env.url(), &["--yes"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     assert!(env.dir.path().join("implicito.md").exists());

@@ -16,6 +16,9 @@ pub const DEFAULT_CONFIG: &str = "centinela.toml";
 pub struct FileConfig {
     pub llm: Option<LlmSection>,
     pub paths: Option<PathsSection>,
+    /// `true` si salió del `centinela.toml` del cwd sin `--config` (no viene del archivo).
+    #[serde(skip)]
+    pub implicit: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -54,6 +57,7 @@ pub enum SettingsError {
     UrlModelPair,
     Conflict,
     EmptyLlmSection,
+    ImplicitCmd,
     Preset(PresetError),
 }
 
@@ -75,6 +79,10 @@ impl fmt::Display for SettingsError {
             Self::EmptyLlmSection => write!(
                 f,
                 "[llm] sin backend: define exactamente uno de preset, cmd, o url + model"
+            ),
+            Self::ImplicitCmd => write!(
+                f,
+                "el [llm] cmd de {DEFAULT_CONFIG} (descubierto en el directorio actual) no se ejecuta sin confirmación explícita: revisa el comando y pasa --config {DEFAULT_CONFIG}, o usa --llm-cmd"
             ),
             Self::Preset(e) => write!(f, "{e}"),
         }
@@ -104,7 +112,11 @@ fn parse(src: &str, path: &str) -> Result<FileConfig, SettingsError> {
 pub fn load(explicit: Option<&Path>) -> Result<FileConfig, SettingsError> {
     let path = explicit.unwrap_or(Path::new(DEFAULT_CONFIG));
     match std::fs::read_to_string(path) {
-        Ok(src) => parse(&src, &path.display().to_string()),
+        Ok(src) => {
+            let mut cfg = parse(&src, &path.display().to_string())?;
+            cfg.implicit = explicit.is_none();
+            Ok(cfg)
+        }
         Err(e) if explicit.is_none() && e.kind() == std::io::ErrorKind::NotFound => {
             Ok(FileConfig::default())
         }
@@ -179,14 +191,15 @@ pub fn resolve_llm(
     }
     match &file.llm {
         None => Ok(None),
-        Some(l) => choose(
+        Some(l) => match choose(
             l.preset.as_deref(),
             l.cmd.as_deref(),
             l.url.as_deref(),
             l.model.as_deref(),
-        )?
-        .map(Some)
-        .ok_or(SettingsError::EmptyLlmSection),
+        )? {
+            Some(LlmChoice::Cmd(_)) if file.implicit => Err(SettingsError::ImplicitCmd),
+            c => c.map(Some).ok_or(SettingsError::EmptyLlmSection),
+        },
     }
 }
 
@@ -275,8 +288,10 @@ mod tests {
 
     #[test]
     fn cmd_from_implicit_file_is_refused_but_explicit_file_flag_and_env_pass() {
-        let mut f = file("[llm]
-cmd = \"from-file\"");
+        let mut f = file(
+            "[llm]
+cmd = \"from-file\"",
+        );
         f.implicit = true;
         assert_eq!(
             resolve_llm(&NO_FLAGS, &env_of(&[]), &f).unwrap_err(),
@@ -291,8 +306,10 @@ cmd = \"from-file\"");
         assert!(resolve_llm(&NO_FLAGS, &e, &f).is_ok());
         f.implicit = false;
         assert!(resolve_llm(&NO_FLAGS, &env_of(&[]), &f).is_ok());
-        let mut p = file("[llm]
-preset = \"claude\"");
+        let mut p = file(
+            "[llm]
+preset = \"claude\"",
+        );
         p.implicit = true;
         assert!(resolve_llm(&NO_FLAGS, &env_of(&[]), &p).is_ok());
     }
