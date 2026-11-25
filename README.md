@@ -4,7 +4,7 @@ Escáner de seguridad local para tus propios targets, con triaje por LLM opciona
 
 ## Instalación y Requisitos
 
-- **Requisitos**: Rust 1.75+ y `cargo`.
+- **Requisitos**: Rust 1.89+ y `cargo` (el mínimo es el `rust-version` de `Cargo.toml`).
 - **Compilación en release**:
   ```bash
   cargo build --release
@@ -31,11 +31,13 @@ Prueba el escáner completo localmente en 30 segundos sin configurar staging ni 
    ```bash
    cargo run --release -- scan --target http://127.0.0.1:3000 --yes
    ```
+   Contra el modo vulnerable las 8 pruebas activas del catálogo salen `VULNERABLE` (8/8).
 4. **Verifica la remediación** (detén el servidor vulnerable con Ctrl+C para liberar el puerto 3000, arranca `--fixed` y re-escanea desde la otra terminal):
    ```bash
    python scripts/demo_target.py --port 3000 --fixed
    cargo run --release -- scan --target http://127.0.0.1:3000 --yes
    ```
+   En modo `--fixed` las 8 pruebas corren y ninguna es vulnerable (0/8). El demo responde `404` fuera de sus rutas y emite `'unsafe-inline'` en `script-src` y `style-src` en `GET /` a propósito; sin `--fixed` es un target deliberadamente inseguro: no lo expongas fuera de `127.0.0.1`.
 
 ## Uso
 
@@ -64,7 +66,7 @@ centinela scan --target http://127.0.0.1:3000 [--dry-run] [--yes]
   - Admiten override todas las pruebas con una sola ruta (`path` o `path_template`): `headers-csp-script-unsafe`, `headers-csp-style-unsafe`, `cors-reflected-credentials`, `auth-bypass-admin`, `idor-second-identity`, `cookies-flags` y `headers-security-basic`. `exposed-files` no (usa su `path` como base de varias sondas más un baseline): un override para ella aborta. `auth-bypass-admin` sigue comparando contra su ruta aleatoria en la raíz.
   - Se valida al cargar, antes de DNS y también con `--dry-run`, con exit 1: la ruta debe empezar con `/`, no contener `//` ni cambiar el origen; si la prueba usa `path_template` el override debe contener `{id}` con las llaves cerradas, y si usa `path` fijo no puede traer placeholders; la ruta va en forma canónica, tal como se enviará: con no ASCII y espacios ya percent-encoded (`/p%C3%A1nel`, `/a%20b`), sin `.` ni `..` como segmentos, `\`, fragmento `#` ni caracteres de control (el error muestra cómo se enviaría para copiarla); un `test_id` que no existe en el catálogo es un error (typos). Un override para una prueba deshabilitada se acepta y no tiene efecto. El override sustituye el campo que lee el check de la prueba (`path_template` solo en `idor_cross_identity`, `path` en los demás); si la prueba habilitada no lo define, se rechaza.
   - El plan que se imprime antes de la confirmación marca cada prueba con override y muestra la ruta efectiva y la del catálogo. Las rutas entran en la huella de la lista blanca (solo si hay overrides: sin ellos la huella no cambia), así que agregarlas a un target con baseline dispara el aviso de que la lista blanca cambió.
-- Sin terminal interactiva y sin `--yes` aborta con exit 2. Salidas: 0 ok (incluso con triaje degradado), 1 config/autorización, 2 rechazo, 3 bug de IDs (sin reporte), 4 hallazgos sobre umbral (`--fail-on`), 5 scan incompleto (`--fail-on`), 130 Ctrl+C.
+- Sin terminal interactiva y sin `--yes` aborta con exit 2. Salidas: 0 ok (incluso con triaje degradado), 1 config/autorización, 2 rechazo, 3 bug de IDs (sin reporte), 4 hallazgos sobre umbral (`--fail-on`), 5 scan incompleto (`--fail-on`), 130 Ctrl+C (cooperativo: el primer Ctrl+C corta sin escribir reporte; el segundo termina de inmediato).
 - `--fail-on <severidad>`: compuerta para CI. Sale con exit 4 si existen vulnerabilidades con severidad $\ge$ umbral (por defecto en CI, `likely_fp` del LLM no anula el exit 4 para evitar bypass por prompt injection indirecto desde el target hostil; usar `--trust-llm-fp` para permitir que el LLM descarte hallazgos); sale con exit 5 si alguna prueba quedó incompleta (`Status::TimedOut` o `Status::Degraded` por 429).
 - `--format <md|json|sarif>` (por defecto `md`): `md` escribe `reporte.md` para humanos; `json` y `sarif` son para CI y escriben `reporte.json` / `reporte.sarif` (o la ruta de `--report`). Mismos invariantes que el Markdown: orden del catálogo, aserción de IDs antes de escribir, escritura atómica y saneo de texto externo. Ninguno incluye petición ni respuesta crudas.
   - `json`: `{"schema": "centinela.report/1", "generated_at", "target": {url, fingerprint}, "findings": [{id, test_id, category, severity, status, status_reason, vulnerable, verdict, label, source, rationale, fix, reference, cwe}]}` (`cwe` es `CWE-<n>` del catálogo o `null`). `target.url` va redactada (sin userinfo ni secretos de query o fragmento) y `target.fingerprint` es la huella de la lista blanca que imprime el plan. `generated_at` es el instante de la corrida (RFC 3339); la siguiente corrida que use este reporte como baseline lo muestra.
@@ -82,7 +84,7 @@ centinela scan --target http://127.0.0.1:3000 [--dry-run] [--yes]
 - **Visor de reportes.** `tools/report-viewer.html` es un solo archivo, sin servidor ni red, que muestra un reporte `--format json` agrupado por estado (exige acción, para revisar, probable falso positivo, sin veredicto, sin hallazgo) y su comparación con el baseline.
 - Ábrelo con doble clic y arrastra el JSON a la página (o elige el archivo). Todo se lee en el navegador y el texto del reporte entra como texto, nunca como HTML.
 - `?selftest` en la URL corre el autochequeo de la lógica de estados en el navegador.
-- `cargo test --test viewer` ejecuta: las guardias estáticas del archivo (CSP con el script fijado por hash, sin APIs de inyección, fuentes, tamaño), la validez de los fixtures y, si `node` está en el PATH, el script del visor con ese mismo autochequeo y la carga de cada fixture. No ejecuta el render en un navegador ni la interacción (arrastrar, abrir detalles, foco); eso se revisa a mano. Tras editar el script, el test imprime el hash que va en `script-src`.
+- `cargo test --test viewer` ejecuta: las guardias estáticas del archivo (CSP con el script y la hoja de estilos fijados por hash, sin `unsafe-inline`, sin APIs de inyección, fuentes, tamaño), la validez de los fixtures y el script del visor con ese mismo autochequeo y la carga de cada fixture bajo `node`. Sin `node` en el PATH esos tests se saltan en local, pero con la variable `CI` definida (como en GitHub Actions) su ausencia es un fallo. No ejecuta el render en un navegador ni la interacción (arrastrar, abrir detalles, foco); eso se revisa a mano. Tras editar el script o la hoja de estilos, el test imprime el hash que va en `script-src` o `style-src`; `.gitattributes` fija LF en el archivo porque el hash depende de los bytes.
 
 ## Triaje LLM (cualquier modelo)
 
@@ -102,7 +104,7 @@ centinela scan --target <url> --llm claude
 centinela scan --target <url> --llm ollama:llama3.1:8b
 ```
 
-**Comando** (`--llm-cmd` o env `CENTINELA_LLM_CMD`): el prompt entra por stdin, la respuesta sale por stdout (50 s máx.).
+**Comando** (`--llm-cmd` o env `CENTINELA_LLM_CMD`): el prompt entra por stdin, la respuesta sale por stdout (50 s máx.). El comando corre con `CENTINELA_LLM_KEY` removida de su entorno: la key del backend HTTP no se hereda a un CLI externo.
 
 ```
 centinela scan --target <url> --llm-cmd "claude -p"
@@ -111,7 +113,7 @@ centinela scan --target <url> --llm-cmd "gemini -p"
 centinela scan --target <url> --llm-cmd "ollama run llama3"
 ```
 
-**HTTP** compatible con OpenAI `/v1/chat/completions` (Ollama, LM Studio, vLLM, OpenRouter). Key opcional en `CENTINELA_LLM_KEY` (Bearer solo si existe).
+**HTTP** compatible con OpenAI `/v1/chat/completions` (Ollama, LM Studio, vLLM, OpenRouter). Key opcional en `CENTINELA_LLM_KEY` (Bearer solo si existe). Con key, un `http://` solo se acepta hacia loopback (`127.0.0.1`, `::1`, `localhost`); hacia cualquier otro host usa `https://` (exit 1 si no).
 
 ```
 centinela scan --target <url> --llm-url http://localhost:11434/v1/chat/completions --llm-model llama3
@@ -139,10 +141,11 @@ report = "reporte.md"
 - Precedencia, nivel por nivel: flag > entorno > archivo > default. Entorno: `CENTINELA_LLM`, `CENTINELA_LLM_CMD`, `CENTINELA_TARGETS`, `CENTINELA_CATALOG`, `CENTINELA_REPORT`. Un nivel que define un backend lo reemplaza entero (no se mezclan campos entre niveles).
 - Campos desconocidos, backends en conflicto, preset inválido o `[llm]` vacío abortan con exit 1 antes de mandar requests.
 - La clave API va solo en `CENTINELA_LLM_KEY`; un campo `key` en el archivo se rechaza.
+- Un `centinela.toml` descubierto solo por estar en el cwd (sin `--config`) no puede elegir `cmd` ni un backend HTTP (`url` + `model`): sale con exit 1 y pide `--config centinela.toml` o el flag equivalente. Así un repositorio clonado no ejecuta comandos ni envía tráfico (ni `CENTINELA_LLM_KEY`) sin que lo confirmes. Los presets sí se aceptan.
 
 ## Evaluación del triaje (`centinela eval`)
 
-Mide precisión y recall del triaje LLM contra un baseline heurístico ("la evidencia contiene `VULNERABLE`") sobre un holdout de verdad conocida. No usa `targets.toml` ni pide confirmación; exige un LLM (mismos flags que `scan`).
+Mide precisión y recall del triaje LLM contra un baseline heurístico ("la evidencia empieza por `VULNERABLE`": una evidencia `OK ... VULNERABLE` no cuenta como confirmada) sobre un holdout de verdad conocida. No usa `targets.toml` ni pide confirmación; exige un LLM (mismos flags que `scan`).
 
 ```
 centinela eval --llm claude [--expected expected.toml] [--out eval.md]
