@@ -9,3 +9,5 @@ centinela.toml
 .aider*
 /eval.md
 /*.eval.md
+reporte.json
+reporte.sarif
