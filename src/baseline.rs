@@ -119,8 +119,8 @@ fn field(msg: impl Into<String>) -> BaselineError {
     BaselineError::Field(msg.into())
 }
 
-/// Lee `path` con tope de tamaño y lo valida.
-pub fn load(path: &Path) -> Result<Baseline, BaselineError> {
+/// Lee `path` con tope `MAX_BASELINE_BYTES` y valida UTF-8.
+pub(crate) fn read_capped(path: &Path) -> Result<String, BaselineError> {
     let shown = path.display().to_string();
     let read_err = |detail: String| BaselineError::Read {
         path: shown.clone(),
@@ -133,7 +133,12 @@ pub fn load(path: &Path) -> Result<Baseline, BaselineError> {
     if buf.len() as u64 > MAX_BASELINE_BYTES {
         return Err(BaselineError::TooLarge { path: shown });
     }
-    let src = String::from_utf8(buf).map_err(|_| read_err("no es UTF-8".into()))?;
+    String::from_utf8(buf).map_err(|_| read_err("no es UTF-8".into()))
+}
+
+/// Lee `path` con tope de tamaño y lo valida.
+pub fn load(path: &Path) -> Result<Baseline, BaselineError> {
+    let src = read_capped(path)?;
     parse(&src)
 }
 

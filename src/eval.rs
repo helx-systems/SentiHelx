@@ -15,8 +15,6 @@ use sha2::{Digest, Sha256};
 use statrs::distribution::{Beta, ContinuousCDF};
 
 use crate::llm::{self, Backend, LlmError};
-use crate::redact::strip_ansi;
-use crate::report::escape_markdown;
 use crate::triage::{self, TriageError};
 use crate::types::{Finding, Label, Severity, Status, Verdict};
 
@@ -92,9 +90,15 @@ impl std::error::Error for EvalError {}
 
 /// Carga y valida (G5.1). Se llama ANTES de tocar el LLM.
 pub fn load(src: &str) -> Result<Fixture, EvalError> {
-    let file: FixtureFile = toml::from_str(src).map_err(|e| EvalError::Parse(e.to_string()))?;
+    let file: FixtureFile = toml::from_str(src)
+        .map_err(|e| EvalError::Parse(crate::config::toml_err(e).to_string()))?;
     let mut seen = HashSet::new();
     for e in &file.entry {
+        if crate::config::id_has_invalid_shape(&e.id) {
+            return Err(EvalError::Invalid(
+                "entrada con id vacío, mayor de 200 bytes o con caracteres de control".into(),
+            ));
+        }
         if !seen.insert(e.id.as_str()) {
             return Err(EvalError::Invalid(format!("id duplicado: {}", e.id)));
         }
@@ -170,9 +174,9 @@ fn synthetic_finding(e: &Entry, order: usize) -> Finding {
     }
 }
 
-/// Baseline heurístico: `confirmed` si la evidencia contiene "VULNERABLE".
+/// Baseline heurístico: `confirmed` si la evidencia empieza por `"VULNERABLE"`.
 fn baseline_confirmed(e: &Entry) -> bool {
-    e.evidence.contains("VULNERABLE")
+    crate::runner::is_vulnerable(&e.evidence)
 }
 
 pub fn prompt_hash() -> String {
@@ -198,7 +202,12 @@ pub fn run(
     let request = triage::build_request(&findings);
     let text = llm::call_triage(backend, &request, timeout).map_err(EvalError::Llm)?;
     let parsed = triage::parse_llm_response(&text).map_err(EvalError::Triage)?;
-    let outcome = triage::merge(&findings, Ok(parsed));
+    #[allow(unused_mut)]
+    let mut outcome = triage::merge(&findings, Ok(parsed));
+    #[cfg(debug_assertions)]
+    if std::env::var("CENTINELA_TEST_FORCE_ID_MISMATCH").as_deref() == Ok("1") {
+        outcome.verdicts.pop();
+    }
     triage::assert_ids(&findings, &outcome.verdicts).map_err(EvalError::Triage)?;
 
     let mut llm_counts = Counts::default();
@@ -282,13 +291,13 @@ pub fn render(ev: &Evaluation) -> Result<String, EvalError> {
         "  - sin etiqueta explícita (needs_review o degradado): {}\n\n",
         ev.llm_no_label
     ));
-    s.push_str("## Baseline heurístico (evidencia contiene \"VULNERABLE\")\n");
+    s.push_str("## Baseline heurístico (evidencia empieza por \"VULNERABLE\")\n");
     s.push_str(&metrics_lines("Baseline", &ev.baseline)?);
     s.push('\n');
     if !ev.anomalies.is_empty() {
         s.push_str("## Anomalías del triaje\n");
         for a in &ev.anomalies {
-            s.push_str(&format!("- {}\n", escape_markdown(&strip_ansi(a))));
+            s.push_str(&format!("- {}\n", crate::report::clean(a)));
         }
         s.push('\n');
     }
@@ -297,7 +306,7 @@ pub fn render(ev: &Evaluation) -> Result<String, EvalError> {
         s.push_str("- (sin entradas)\n");
     }
     for id in &ev.calibration_ids {
-        s.push_str(&format!("- {}\n", escape_markdown(&strip_ansi(id))));
+        s.push_str(&format!("- {}\n", crate::report::clean(id)));
     }
     Ok(s)
 }
@@ -462,5 +471,20 @@ mod tests {
         assert_eq!(r.matches("precisión:").count(), 2);
         assert_eq!(r.matches("recall:").count(), 2);
         assert!(r.contains("NO confirmed"));
+    }
+
+    #[test]
+    fn baseline_does_not_confirm_ok_containing_vulnerable_substring() {
+        let e = Entry {
+            id: "t1".into(),
+            split: Split::Holdout,
+            truth: Truth::LikelyFp,
+            test_id: "t".into(),
+            category: "c".into(),
+            request: "GET /".into(),
+            response: "200".into(),
+            evidence: "OK: cuerpo cita VULNERABLE".into(),
+        };
+        assert!(!baseline_confirmed(&e));
     }
 }

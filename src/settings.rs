@@ -58,6 +58,7 @@ pub enum SettingsError {
     Conflict,
     EmptyLlmSection,
     ImplicitCmd,
+    ImplicitHttp,
     Preset(PresetError),
 }
 
@@ -83,6 +84,10 @@ impl fmt::Display for SettingsError {
             Self::ImplicitCmd => write!(
                 f,
                 "el [llm] cmd de {DEFAULT_CONFIG} (descubierto en el directorio actual) no se ejecuta sin confirmación explícita: revisa el comando y pasa --config {DEFAULT_CONFIG}, o usa --llm-cmd"
+            ),
+            Self::ImplicitHttp => write!(
+                f,
+                "el [llm] url/model de {DEFAULT_CONFIG} (descubierto en el directorio actual) no se usa sin confirmación explícita: revisa el endpoint y pasa --config {DEFAULT_CONFIG}, o usa --llm-url/--llm-model"
             ),
             Self::Preset(e) => write!(f, "{e}"),
         }
@@ -198,6 +203,7 @@ pub fn resolve_llm(
             l.model.as_deref(),
         )? {
             Some(LlmChoice::Cmd(_)) if file.implicit => Err(SettingsError::ImplicitCmd),
+            Some(LlmChoice::Http { .. }) if file.implicit => Err(SettingsError::ImplicitHttp),
             c => c.map(Some).ok_or(SettingsError::EmptyLlmSection),
         },
     }
@@ -406,5 +412,45 @@ preset = \"claude\"",
             load(Some(&missing)),
             Err(SettingsError::Read { .. })
         ));
+    }
+
+    #[test]
+    fn resolve_llm_rechaza_centinela_toml_implicito_con_http() {
+        let file = FileConfig {
+            implicit: true,
+            llm: Some(LlmSection {
+                preset: None,
+                cmd: None,
+                url: Some("http://127.0.0.1:11434/v1".into()),
+                model: Some("llama3".into()),
+                key: None,
+            }),
+            paths: None,
+        };
+        let empty = LlmFlags {
+            preset: None,
+            cmd: None,
+            url: None,
+            model: None,
+        };
+        let err_no_key = resolve_llm(&empty, &|_| None, &file)
+            .expect_err("debía rechazar HTTP implícito sin key");
+        assert!(
+            err_no_key.to_string().contains("implícit")
+                || err_no_key.to_string().contains("--config"),
+            "{err_no_key}"
+        );
+
+        let err_with_key = resolve_llm(
+            &empty,
+            &|k| (k == "CENTINELA_LLM_KEY").then(|| "sk-secret".into()),
+            &file,
+        )
+        .expect_err("debía rechazar HTTP implícito con key");
+        assert!(
+            err_with_key.to_string().contains("implícit")
+                || err_with_key.to_string().contains("--config"),
+            "{err_with_key}"
+        );
     }
 }

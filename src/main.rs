@@ -13,7 +13,18 @@ use std::fmt;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn swap_interrupted() -> bool {
+    INTERRUPTED.swap(true, Ordering::SeqCst)
+}
+
+pub(crate) fn is_interrupted() -> bool {
+    INTERRUPTED.load(Ordering::SeqCst)
+}
 
 use clap::{Args, Parser, Subcommand};
 use time::format_description::well_known::Rfc3339;
@@ -175,6 +186,24 @@ fn env_var(k: &str) -> Option<String> {
     std::env::var(k).ok()
 }
 
+fn check_env_vars() -> Result<(), CliError> {
+    for k in [
+        "CENTINELA_LLM",
+        "CENTINELA_LLM_CMD",
+        "CENTINELA_LLM_KEY",
+        "CENTINELA_TARGETS",
+        "CENTINELA_CATALOG",
+        "CENTINELA_REPORT",
+    ] {
+        if let Err(std::env::VarError::NotUnicode(_)) = std::env::var(k) {
+            return Err(config_err(format!(
+                "la variable de entorno {k} no contiene UTF-8 válido"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn config_err(e: impl fmt::Display) -> CliError {
     CliError::new(EXIT_CONFIG, e)
 }
@@ -189,14 +218,17 @@ impl LlmArgs {
             model: self.llm_model.as_deref(),
         };
         let choice = settings::resolve_llm(&flags, &env_var, file).map_err(config_err)?;
-        Ok(choice.map(|c| match c {
+        let Some(c) = choice else {
+            return Ok(None);
+        };
+        Ok(Some(match c {
             settings::LlmChoice::Preset(cmd) => Backend::Preset(cmd),
             settings::LlmChoice::Cmd(cmd) => Backend::Cmd(cmd),
-            settings::LlmChoice::Http { url, model } => Backend::Http {
-                url,
-                model,
-                key: env_var("CENTINELA_LLM_KEY").filter(|k| !k.is_empty()),
-            },
+            settings::LlmChoice::Http { url, model } => {
+                let key = env_var("CENTINELA_LLM_KEY").filter(|k| !k.is_empty());
+                llm::validate_http_url_policy(&url, key.is_some()).map_err(config_err)?;
+                Backend::Http { url, model, key }
+            }
         }))
     }
 }
@@ -218,7 +250,11 @@ impl CliError {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    if let Err(e) = ctrlc::set_handler(|| std::process::exit(EXIT_INTERRUPTED)) {
+    if let Err(e) = ctrlc::set_handler(|| {
+        if swap_interrupted() {
+            std::process::exit(EXIT_INTERRUPTED);
+        }
+    }) {
         eprintln!("error: no se pudo instalar el manejador de Ctrl+C: {e}");
         return ExitCode::from(EXIT_CONFIG);
     }
@@ -229,7 +265,11 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {}", e.msg);
+            if e.code == EXIT_INTERRUPTED as u8 {
+                eprintln!("{}", e.msg);
+            } else {
+                eprintln!("error: {}", e.msg);
+            }
             ExitCode::from(e.code)
         }
     }
@@ -237,6 +277,7 @@ fn main() -> ExitCode {
 
 fn scan(args: &ScanArgs) -> Result<(), CliError> {
     // La configuración se resuelve entera antes de tocar nada: un error aquí es exit 1 sin requests.
+    check_env_vars()?;
     let file = settings::load(args.llm.config.as_deref()).map_err(config_err)?;
     let backend = args.llm.backend(&file)?;
     let from_file = file.paths.as_ref();
@@ -325,7 +366,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
 
     let addr = runner::resolve_target(target).map_err(|e| CliError::new(EXIT_CONFIG, e))?;
 
-    print_plan(&targets_path, target, addr, &catalog);
+    print_plan(&targets_path, target, addr, &catalog, backend.as_ref());
     if let (Some(path), Some(b)) = (&args.baseline, &baseline) {
         print_baseline(path, b, &fingerprint);
     }
@@ -343,6 +384,12 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     let findings = runner::run(&catalog, target, addr, &now, &mut |f| {
         print_progress(f, total);
     });
+    if is_interrupted() {
+        return Err(CliError::new(
+            EXIT_INTERRUPTED as u8,
+            "Interrumpido por Ctrl+C",
+        ));
+    }
 
     if matches!(backend, Some(Backend::Preset(_))) {
         println!(
@@ -354,6 +401,12 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         .map(|b| b.compare(&findings, &fingerprint));
     #[allow(unused_mut)] // solo se muta en debug (hook de test)
     let (mut outcome, llm_failure) = triage_findings(&findings, backend.as_ref());
+    if is_interrupted() {
+        return Err(CliError::new(
+            EXIT_INTERRUPTED as u8,
+            "Interrumpido por Ctrl+C",
+        ));
+    }
     #[cfg(debug_assertions)]
     if std::env::var("CENTINELA_TEST_FORCE_ID_MISMATCH").as_deref() == Ok("1") {
         outcome.verdicts.pop(); // simula un bug de merge: solo para el test de exit 3
@@ -456,11 +509,20 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
 }
 
 fn run_eval(args: &EvalArgs) -> Result<(), CliError> {
-    let src = std::fs::read_to_string(&args.expected).map_err(|e| {
-        CliError::new(
-            EXIT_CONFIG,
-            format!("no se pudo leer {}: {e}", args.expected.display()),
-        )
+    check_env_vars()?;
+    // read_capped's messages say "baseline"; expected.toml needs its own wording.
+    let src = baseline::read_capped(&args.expected).map_err(|e| {
+        let msg = match e {
+            baseline::BaselineError::Read { path, detail } => {
+                format!("no se pudo leer {path}: {detail}")
+            }
+            baseline::BaselineError::TooLarge { path } => format!(
+                "{path} excede el tope de {} MiB",
+                baseline::MAX_BASELINE_BYTES / (1024 * 1024)
+            ),
+            other => other.to_string(),
+        };
+        CliError::new(EXIT_CONFIG, msg)
     })?;
     let fixture = eval::load(&src)
         .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", args.expected.display())))?;
@@ -471,9 +533,15 @@ fn run_eval(args: &EvalArgs) -> Result<(), CliError> {
             "eval requiere un LLM: usa --llm, --llm-cmd o --llm-url con --llm-model (o [llm] en centinela.toml)",
         )
     })?;
+    println!("LLM: {}", backend.describe());
     println!("Evaluando el holdout con 1 llamada al LLM...");
-    let evaluation = eval::run(&fixture, Some(&backend), llm_timeout())
-        .map_err(|e| CliError::new(EXIT_CONFIG, e))?;
+    let evaluation = eval::run(&fixture, Some(&backend), llm_timeout()).map_err(|e| match e {
+        eval::EvalError::Llm(llm::LlmError::Interrupted) => {
+            CliError::new(EXIT_INTERRUPTED as u8, "Interrumpido por Ctrl+C")
+        }
+        eval::EvalError::Triage(te) => CliError::new(te.exit_code() as u8, te),
+        other => CliError::new(EXIT_CONFIG, other),
+    })?;
     let report = eval::render(&evaluation).map_err(|e| CliError::new(EXIT_CONFIG, e))?;
     if let Some(path) = &args.out {
         AtomicFileWriter { path: path.clone() }
@@ -489,16 +557,26 @@ fn run_eval(args: &EvalArgs) -> Result<(), CliError> {
     Ok(())
 }
 
-fn print_plan(targets_path: &Path, target: &Target, addr: std::net::SocketAddr, catalog: &Catalog) {
+fn print_plan(
+    targets_path: &Path,
+    target: &Target,
+    addr: std::net::SocketAddr,
+    catalog: &Catalog,
+    backend: Option<&Backend>,
+) {
     println!("Target: {}", baseline::display_url(&target.url));
     println!(
         "Autorizado por {} (owner = true); IP fijada para toda la corrida: {}",
-        targets_path.display(),
+        strip_ansi(&targets_path.display().to_string()),
         addr.ip()
     );
     println!(
         "Huella de la lista blanca: {}",
         config::target_fingerprint(target)
+    );
+    println!(
+        "LLM: {}",
+        backend.map_or_else(|| "ninguno".to_string(), Backend::describe)
     );
     println!("Pruebas:");
     for (i, t) in catalog.tests.iter().enumerate() {
@@ -509,10 +587,10 @@ fn print_plan(targets_path: &Path, target: &Target, addr: std::net::SocketAddr, 
                 .unwrap_or("-")
                 .to_string()
         };
-        let path = shown(&runner::with_path_override(target, t));
+        let path = strip_ansi(&shown(&runner::with_path_override(target, t)));
         let note = if t.enabled { "" } else { " [deshabilitada]" };
         let over = if target.paths.contains_key(&t.id) {
-            format!(" [override de ruta; catálogo: {}]", shown(t))
+            format!(" [override de ruta; catálogo: {}]", strip_ansi(&shown(t)))
         } else {
             String::new()
         };
@@ -520,8 +598,8 @@ fn print_plan(targets_path: &Path, target: &Target, addr: std::net::SocketAddr, 
             "  [{}/{}] {} ({} {}){over}{note}",
             i + 1,
             catalog.tests.len(),
-            t.id,
-            t.method,
+            strip_ansi(&t.id),
+            strip_ansi(&t.method),
             path
         );
     }

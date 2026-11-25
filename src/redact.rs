@@ -77,13 +77,15 @@ pub fn redact_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
     headers
         .iter()
         .map(|(k, v)| {
-            let value = if k.eq_ignore_ascii_case("access-control-allow-credentials") {
+            let k_clean = strip_ansi_keeping_cr(k);
+            let v_clean = strip_ansi_keeping_cr(v);
+            let value = if k_clean.eq_ignore_ascii_case("access-control-allow-credentials") {
                 // El nombre contiene `credential`: se exime del enmascarado por nombre, no del valor.
-                mask_secrets(v)
-            } else if is_sensitive(k) {
+                mask_secrets(&v_clean)
+            } else if is_sensitive(&k_clean) {
                 MASK.to_string()
             } else {
-                mask_secrets(v)
+                mask_secrets(&v_clean)
             };
             (k.clone(), value)
         })
@@ -103,7 +105,8 @@ const MAX_URL_NESTING: usize = 3;
 /// pares de cada fragmento (`#`, solo si tiene `=`), también dentro del valor de un par. Una ruta
 /// que no es URL queda intacta.
 pub fn redact_urls(text: &str) -> String {
-    redact_urls_at(text, 0)
+    let clean = strip_ansi_keeping_cr(text);
+    redact_urls_at(&clean, 0)
 }
 
 fn redact_urls_at(text: &str, depth: usize) -> String {
@@ -112,7 +115,10 @@ fn redact_urls_at(text: &str, depth: usize) -> String {
     let (mut i, mut last) = (0, 0);
     while i < b.len() {
         let url_start = b[i..].starts_with(b"//")
-            && (i == 0 || b[i - 1] == b':' || is_url_end(b[i - 1]) || b[i - 1] == b'(');
+            && (i == 0
+                || b[i - 1] == b':'
+                || is_url_end(b[i - 1])
+                || matches!(b[i - 1], b'(' | b'=' | b'<'));
         if url_start {
             let auth = &b[i + 2..];
             let n = run(auth, |c| !is_url_end(c) && !b"/?#".contains(&c));
@@ -157,10 +163,13 @@ fn mask_url_pairs(pairs: &str, depth: usize) -> String {
             match pair.split_once('=') {
                 Some((k, _)) if is_url_sensitive(k) => format!("{k}={MASK}{sep}"),
                 Some((k, v)) if depth < MAX_URL_NESTING => {
-                    // Una URL anidada codificada (`next=https%3A%2F%2F..%3Fcode%3DS`) con un
-                    // secreto adentro: el valor entero sale enmascarado.
+                    // Una URL anidada codificada (`next=https%3A%2F%2F..%3Fcode%3DS`) o un secreto
+                    // codificado dentro del valor: el valor entero sale enmascarado.
                     let decoded = pct_decode(v);
-                    if decoded != v && redact_urls_at(&decoded, depth + 1) != decoded {
+                    if decoded != v
+                        && (redact_urls_at(&decoded, depth + 1) != decoded
+                            || scan_secrets(&decoded) != decoded)
+                    {
                         format!("{k}={MASK}{sep}")
                     } else {
                         format!("{k}={}{sep}", redact_urls_at(v, depth + 1))
@@ -205,13 +214,19 @@ fn looks_form_encoded(body: &str) -> bool {
 /// sensibles de `PATTERNS`; un secreto emitido por el target con otro formato (HTML con una
 /// cookie reflejada, token opaco sin prefijo, hex/base64 suelto) pasa intacto.
 pub fn redact_body(body: &str) -> String {
-    match serde_json::from_str::<Value>(body) {
-        Ok(mut value) => {
-            mask_json(&mut value);
-            value.to_string()
-        }
-        Err(_) if looks_form_encoded(body) => mask_secrets(&mask_pairs(body.trim())),
-        Err(_) => mask_secrets(body),
+    if let Ok(mut value) = serde_json::from_str::<Value>(body) {
+        mask_json(&mut value);
+        return value.to_string();
+    }
+    let clean = strip_ansi_keeping_cr(body);
+    if let Ok(mut value) = serde_json::from_str::<Value>(&clean) {
+        mask_json(&mut value);
+        return value.to_string();
+    }
+    if looks_form_encoded(&clean) {
+        mask_secrets(&mask_pairs(clean.trim()))
+    } else {
+        mask_secrets(&clean)
     }
 }
 
@@ -252,17 +267,18 @@ fn b64_decode(s: &[u8]) -> Option<Vec<u8>> {
 /// `Basic <b64>`: base64 de >= 8 caracteres, múltiplo de 4, que decodifica a UTF-8 sin controles
 /// con `:` (usuario:clave). Devuelve el largo de `Basic ` + el tramo.
 fn basic_len(b: &[u8]) -> Option<usize> {
-    if b.len() < 6 || !b[..6].eq_ignore_ascii_case(b"basic ") {
+    if b.len() < 6 || !b[..5].eq_ignore_ascii_case(b"basic") || !matches!(b[5], b' ' | b'\t') {
         return None;
     }
-    let rest = &b[6..];
+    let ws = 5 + run(&b[5..], |c| c == b' ' || c == b'\t');
+    let rest = &b[ws..];
     let n = run(rest, |c| b64_val(c).is_some());
     let pad = run(&rest[n..], |c| c == b'=').min(2);
     let total = n + pad;
     let dec = b64_decode(&rest[..total]).filter(|_| total >= 8 && total % 4 == 0)?;
     let ok = std::str::from_utf8(&dec)
         .is_ok_and(|t| t.contains(':') && !t.chars().any(char::is_control));
-    ok.then_some(6 + total)
+    ok.then_some(ws + total)
 }
 
 /// Solo las dos claves de RFC 1421, no un `Clave: valor` genérico (evita tragarse cabeceras HTTP o prosa).
@@ -309,9 +325,10 @@ fn secret_len(b: &[u8]) -> Option<usize> {
     if let Some(n) = basic_len(b) {
         return Some(n);
     }
-    if b.len() >= 7 && b[..6].eq_ignore_ascii_case(b"bearer") && b[6] == b' ' {
-        let n = run(&b[7..], |c| is_b64url(c) || b"._~+/=".contains(&c));
-        return (n >= 8).then_some(7 + n);
+    if b.len() >= 7 && b[..6].eq_ignore_ascii_case(b"bearer") && matches!(b[6], b' ' | b'\t') {
+        let ws = 6 + run(&b[6..], |c| c == b' ' || c == b'\t');
+        let n = run(&b[ws..], |c| is_b64url(c) || b"._~+/=".contains(&c));
+        return (n >= 8).then_some(ws + n);
     }
     if b.starts_with(b"eyJ") {
         let head = run(&b[3..], is_b64url);
@@ -450,7 +467,7 @@ fn labeled(b: &[u8], before: &[u8]) -> Option<(usize, usize)> {
             if c == b'\n' || c == b'\r' {
                 break;
             }
-            if c == b'\\' && idx + 1 < rest.len() {
+            if c == b'\\' && idx + 1 < rest.len() && !matches!(rest[idx + 1], b'\n' | b'\r') {
                 idx += 2;
                 continue;
             }
@@ -479,8 +496,13 @@ fn labeled(b: &[u8], before: &[u8]) -> Option<(usize, usize)> {
 /// Reemplaza por `[REDACTED]` `Bearer <token>`, `Basic <b64>`, JWT (`eyJ..`), `AKIA` + 16 y
 /// bloques `-----BEGIN ... PRIVATE KEY-----`; y el valor de `cookie:` y de `clave=valor`
 /// (lista `KV_KEYS`). Matchers manuales, sin la crate `regex`.
-fn mask_secrets(text: &str) -> String {
-    let text = &redact_urls(text);
+pub(crate) fn mask_secrets(text: &str) -> String {
+    scan_secrets(&redact_urls(text))
+}
+
+/// `mask_secrets` without the URL pass: `mask_url_pairs` already ran it inside its own nesting
+/// budget, and restarting it there made nested `next=` values cost 2^depth.
+fn scan_secrets(text: &str) -> String {
     let b = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let (mut i, mut last) = (0, 0);
@@ -510,7 +532,8 @@ fn mask_json(value: &mut Value) {
     match value {
         Value::Object(map) => {
             for (key, val) in map.iter_mut() {
-                if is_sensitive(key) {
+                let clean_key = strip_ansi_keeping_cr(key);
+                if is_sensitive(&clean_key) {
                     *val = Value::String(MASK.to_string());
                 } else {
                     mask_json(val);
@@ -518,12 +541,23 @@ fn mask_json(value: &mut Value) {
             }
         }
         Value::Array(items) => items.iter_mut().for_each(mask_json),
-        Value::String(text) => *text = mask_secrets(text),
+        Value::String(text) => {
+            let clean = strip_ansi_keeping_cr(text);
+            *text = mask_secrets(&clean);
+        }
         _ => {}
     }
 }
 
 pub fn strip_ansi(s: &str) -> String {
+    strip_ansi_inner(s, false)
+}
+
+fn strip_ansi_keeping_cr(s: &str) -> String {
+    strip_ansi_inner(s, true)
+}
+
+fn strip_ansi_inner(s: &str, keep_cr: bool) -> String {
     let mut out = String::with_capacity(s.len());
     let mut it = s.chars().peekable();
     while let Some(c) = it.next() {
@@ -531,6 +565,7 @@ pub fn strip_ansi(s: &str) -> String {
             '\u{1b}' => skip_escape(&mut it),
             '\u{9b}' => skip_csi(&mut it),
             '\n' | '\t' => out.push(c),
+            '\r' if keep_cr => out.push(c),
             c if c.is_control() => {}
             c => out.push(c),
         }
@@ -990,6 +1025,35 @@ despues de la clave",
             let text = unit.repeat(65536);
             assert_eq!(within(move || redact_body(&text)), unit.repeat(65536));
         }
+    }
+
+    #[test]
+    fn redact_urls_nested_harmless_next_stays_bounded() {
+        // Each layer percent-encodes the previous one; mask_secrets used to restart the URL
+        // nesting budget at 0, so the work doubled per layer.
+        let enc = |s: &str| -> String {
+            s.bytes()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        (c as char).to_string()
+                    } else {
+                        format!("%{c:02X}")
+                    }
+                })
+                .collect()
+        };
+        let mut v = "home".to_string();
+        for _ in 0..22 {
+            v = format!("/p?next={}", enc(&v));
+        }
+        let start = std::time::Instant::now();
+        let out = redact_urls(&v);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(out, v);
     }
 
     #[test]
@@ -1527,5 +1591,61 @@ resto"
         assert_eq!(strip_ansi("a\u{1b}[1;31mb"), "ab");
         // Cadena sin terminador: se descarta hasta el final.
         assert_eq!(strip_ansi("a\u{1b}Pxyz"), "a");
+    }
+
+    #[test]
+    fn redact_body_handles_ansi_and_c1_inside_json_keys_and_values() {
+        let c1_key = "{\"api\u{009b}31m_key\":\"mi_secreto_json\"}";
+        let out_key = redact_body(c1_key);
+        assert!(!out_key.contains("mi_secreto_json"), "{out_key}");
+        assert!(out_key.contains(MASK), "{out_key}");
+
+        let ansi_val = "{\"msg\":\"Bearer \\u001b[31mabcdefgh123456\"}";
+        let out_val = redact_body(ansi_val);
+        assert!(!out_val.contains("abcdefgh123456"), "{out_val}");
+
+        let prefixed = "\u{1b}[31m{\"api_key\":\"prefijo_secreto\"}\u{1b}[0m";
+        let out_prefixed = redact_body(prefixed);
+        assert!(!out_prefixed.contains("prefijo_secreto"), "{out_prefixed}");
+    }
+
+    #[test]
+    fn redact_urls_and_headers_strip_ansi_before_masking() {
+        let url_out =
+            redact_urls("https://u\u{1b}[31mser:mi_pass\u{1b}[0m@t.test/p?to\u{1b}[31mken=mi_tok");
+        assert!(!url_out.contains("mi_pass"), "{url_out}");
+        assert!(!url_out.contains("mi_tok"), "{url_out}");
+
+        let hdr_out = redact_headers(&[(
+            "Au\u{1b}[31mthorization".into(),
+            "Be\u{1b}[31marer abcdefgh1234".into(),
+        )]);
+        assert_eq!(hdr_out[0].1, MASK);
+    }
+
+    #[test]
+    fn redact_body_masks_multiple_spaces_and_tabs_after_basic_and_bearer() {
+        assert!(!redact_body("Authorization: Basic  dXNlcjpwYXNz").contains("dXNlcjpwYXNz"));
+        assert!(!redact_body("Bearer  abcdefgh1234").contains("abcdefgh1234"));
+        assert!(!redact_body("Bearer\tabcdefgh1234").contains("abcdefgh1234"));
+    }
+
+    #[test]
+    fn redact_urls_supports_equals_and_angle_bracket_boundaries() {
+        assert!(!redact_urls("src=//u:secreto@host/p").contains("secreto"));
+        assert!(!redact_urls("<//u:secreto@host/p>").contains("secreto"));
+    }
+
+    #[test]
+    fn redact_urls_masks_decoded_secret_inside_query_value() {
+        let out = redact_urls("https://a.test/?next=Bearer%20abcdefgh1234");
+        assert!(!out.contains("abcdefgh1234"), "{out}");
+    }
+
+    #[test]
+    fn redact_body_labeled_stops_at_backslash_before_newline() {
+        let out = redact_body("password=\"secreto123\\\npublic=libre");
+        assert!(!out.contains("secreto123"), "{out}");
+        assert!(out.contains("public=libre"), "{out}");
     }
 }
