@@ -13,12 +13,14 @@ use time::OffsetDateTime;
 use crate::types::Severity;
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Catalog {
     #[serde(rename = "test")]
     pub tests: Vec<TestDef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TestDef {
     pub id: String,
     pub category: String,
@@ -173,10 +175,18 @@ pub enum ConfigError {
         path: String,
         detail: String,
     },
+    InvalidTargetUrl {
+        url: String,
+        detail: String,
+    },
+    DuplicateTarget {
+        url: String,
+    },
 }
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use crate::redact::redact_urls;
         match self {
             Self::Toml(msg) => write!(f, "TOML inválido: {msg}"),
             Self::DuplicateId(id) => write!(f, "id de prueba duplicado: '{id}'"),
@@ -205,11 +215,13 @@ impl fmt::Display for ConfigError {
             ),
             Self::MissingOwner { url } => write!(
                 f,
-                "target '{url}' no tiene owner = true; se aborta antes de cualquier request"
+                "target '{}' no tiene owner = true; se aborta antes de cualquier request",
+                redact_urls(url)
             ),
             Self::FollowRedirectsNotAllowed { url } => write!(
                 f,
-                "target {url}: follow_redirects = true no está permitido en V0.1 (los redirects nunca se siguen)"
+                "target {}: follow_redirects = true no está permitido en V0.1 (los redirects nunca se siguen)",
+                redact_urls(url)
             ),
             Self::PrivateAddress(ip) => write!(
                 f,
@@ -225,23 +237,40 @@ impl fmt::Display for ConfigError {
                 detail,
             } => write!(
                 f,
-                "target {url}: {identity}.expires_at no es una fecha RFC 3339 válida: {detail}"
+                "target {}: {identity}.expires_at no es una fecha RFC 3339 válida: {detail}",
+                redact_urls(url)
             ),
             Self::InvalidResourceId { url, identity, detail } => write!(
                 f,
-                "target {url}: {identity}.resource_id inválido: {detail}"
+                "target {}: {identity}.resource_id inválido: {detail}",
+                redact_urls(url)
             ),
             Self::UnknownPathOverrideTest { url, test_id } => write!(
                 f,
-                "target {url}: [target.paths] nombra la prueba '{test_id}', que no existe en el catálogo"
+                "target {}: [target.paths] nombra la prueba '{test_id}', que no existe en el catálogo",
+                redact_urls(url)
             ),
             Self::PathOverrideUnsupported { url, test_id, check } => write!(
                 f,
-                "target {url}: la prueba '{test_id}' (check '{check}') no admite override de ruta: sondea varias rutas a partir de la base"
+                "target {}: la prueba '{test_id}' (check '{check}') no admite override de ruta: sondea varias rutas a partir de la base",
+                redact_urls(url)
             ),
             Self::InvalidPathOverride { url, test_id, path, detail } => write!(
                 f,
-                "target {url}: override de '{test_id}' con ruta '{path}' inválido: {detail}"
+                "target {}: override de '{test_id}' con ruta '{}' inválido: {}",
+                redact_urls(url),
+                redact_urls(path),
+                redact_urls(detail)
+            ),
+            Self::InvalidTargetUrl { url, detail } => write!(
+                f,
+                "target {}: URL inválida: {detail}",
+                redact_urls(url)
+            ),
+            Self::DuplicateTarget { url } => write!(
+                f,
+                "target duplicado en targets.toml: {}",
+                redact_urls(url)
             ),
         }
     }
@@ -261,7 +290,7 @@ pub(crate) const MAX_ID_BYTES: usize = 200;
 /// Un id con más de `MAX_ID_BYTES` o con controles no sirve como id de prueba: un salto de línea
 /// podría fabricar estructura en un reporte.
 pub(crate) fn id_has_invalid_shape(id: &str) -> bool {
-    id.len() > MAX_ID_BYTES || id.chars().any(char::is_control)
+    id.trim().is_empty() || id.len() > MAX_ID_BYTES || id.chars().any(char::is_control)
 }
 
 /// Parsea `catalog.toml` y valida placeholders, ids únicos y pruebas deshabilitadas.
@@ -272,7 +301,7 @@ pub fn load_catalog(src: &str) -> Result<Catalog, ConfigError> {
         if id_has_invalid_shape(&t.id) {
             return Err(ConfigError::InvalidTestId {
                 index,
-                detail: "más de 200 bytes o con caracteres de control",
+                detail: "vacío, más de 200 bytes o con caracteres de control",
             });
         }
         // Un id que el redactor altera saldría distinto en el reporte y no cerraría con `--baseline`.
@@ -355,7 +384,26 @@ fn check_template(test_id: &str, tpl: &str) -> Result<(), ConfigError> {
 /// Parsea `targets.toml`. Falla si algún `expires_at` no es RFC 3339 o si algún target no declara `owner = true`; un `type` fuera de cookie/bearer lo rechaza serde.
 pub fn load_targets(src: &str) -> Result<Targets, ConfigError> {
     let targets: Targets = toml::from_str(src).map_err(toml_err)?;
+    let mut seen_urls = HashSet::new();
     for t in &targets.targets {
+        let parsed = Url::parse(&t.url).map_err(|e| ConfigError::InvalidTargetUrl {
+            url: t.url.clone(),
+            detail: e.to_string(),
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err(ConfigError::InvalidTargetUrl {
+                url: t.url.clone(),
+                detail: "se requiere esquema http/https y un host válido".into(),
+            });
+        }
+        let canon = (
+            parsed.origin().ascii_serialization(),
+            parsed.path().trim_end_matches('/').to_string(),
+            parsed.query().unwrap_or("").to_string(),
+        );
+        if !seen_urls.insert(canon) {
+            return Err(ConfigError::DuplicateTarget { url: t.url.clone() });
+        }
         if !t.owner {
             return Err(ConfigError::MissingOwner { url: t.url.clone() });
         }
@@ -1233,6 +1281,14 @@ idor-second-identity = \"/v1/orders/{id}\""
         ));
     }
 
+    #[test]
+    fn config_paths_error_redacts_secret_in_canonical_suggestion() {
+        let msg = override_of("auth-bypass-admin", "/a/../p?token=pathsec")
+            .unwrap_err()
+            .to_string();
+        assert!(!msg.contains("pathsec"), "{msg}");
+    }
+
     fn override_of(test_id: &str, path: &str) -> Result<(), ConfigError> {
         let mut t = load_targets(TARGETS_OK).unwrap().targets.remove(0);
         t.paths.insert(test_id.into(), path.into());
@@ -1620,5 +1676,83 @@ resource_id = \"{b}\"
     fn config_tabla_raiz_desconocida_falla_al_cargar() {
         let src = "[[target]]\nurl = \"https://x.test\"\nowner = true\n[[targets]]\nurl = \"https://y.test\"\n";
         assert!(matches!(load_targets(src), Err(ConfigError::Toml(_))));
+    }
+
+    #[test]
+    fn config_catalogo_rechaza_campos_desconocidos() {
+        let root_extra = format!("{CATALOG}\nextra = 1\n");
+        assert!(matches!(
+            load_catalog(&root_extra),
+            Err(ConfigError::Toml(_))
+        ));
+        let test_extra = "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"high\"\nmethod = \"GET\"\npath = \"/\"\ncheck = \"csp_script_unsafe_inline\"\ndespiste = true\n";
+        assert!(matches!(
+            load_catalog(test_extra),
+            Err(ConfigError::Toml(_))
+        ));
+    }
+
+    #[test]
+    fn config_id_vacio_o_solo_espacios_falla() {
+        for bad_id in ["", "   ", "\t"] {
+            let src = format!(
+                "[[test]]\nid = \"{bad_id}\"\ncategory = \"c\"\nseverity = \"high\"\nmethod = \"GET\"\npath = \"/\"\ncheck = \"csp_script_unsafe_inline\"\n"
+            );
+            assert!(
+                matches!(load_catalog(&src), Err(ConfigError::InvalidTestId { .. })),
+                "{bad_id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_targets_rechaza_url_invalida_esquema_o_duplicada() {
+        let bad_scheme = "[[target]]\nurl = \"ftp://a.test\"\nowner = true\n";
+        assert!(load_targets(bad_scheme).is_err());
+        let invalid = "[[target]]\nurl = \"no_es_url\"\nowner = true\n";
+        assert!(load_targets(invalid).is_err());
+        let dup = "[[target]]\nurl = \"https://a.test\"\nowner = true\n[[target]]\nurl = \"https://a.test:443/\"\nowner = true\n";
+        assert!(load_targets(dup).is_err());
+    }
+
+    #[test]
+    fn config_errores_redactan_credenciales_y_queries_en_url_y_path() {
+        let url = "https://u:sec123@t.test/p?token=tok999".to_string();
+        let path = "/p?token=pathsec".to_string();
+        let errs = [
+            ConfigError::MissingOwner { url: url.clone() },
+            ConfigError::FollowRedirectsNotAllowed { url: url.clone() },
+            ConfigError::InvalidExpiresAt {
+                url: url.clone(),
+                identity: "identity_a",
+                detail: "bad".into(),
+            },
+            ConfigError::InvalidResourceId {
+                url: url.clone(),
+                identity: "identity_a",
+                detail: "bad".into(),
+            },
+            ConfigError::UnknownPathOverrideTest {
+                url: url.clone(),
+                test_id: "t".into(),
+            },
+            ConfigError::PathOverrideUnsupported {
+                url: url.clone(),
+                test_id: "t".into(),
+                check: "c".into(),
+            },
+            ConfigError::InvalidPathOverride {
+                url,
+                test_id: "t".into(),
+                path,
+                detail: "bad".into(),
+            },
+        ];
+        for e in errs {
+            let msg = e.to_string();
+            assert!(!msg.contains("sec123"), "{msg}");
+            assert!(!msg.contains("tok999"), "{msg}");
+            assert!(!msg.contains("pathsec"), "{msg}");
+        }
     }
 }

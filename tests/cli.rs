@@ -863,7 +863,12 @@ fn forced_id_mismatch_exits_3_and_writes_no_report() {
     );
     assert_eq!(code(&o), 3, "{}{}", out(&o), err(&o));
     assert!(!env.report().exists());
-    assert!(!env.dir.path().join("reporte.md.tmp").exists());
+    let leftovers: Vec<_> = std::fs::read_dir(env.dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "quedaron temporales: {leftovers:?}");
 }
 
 #[test]
@@ -1374,7 +1379,12 @@ fn forced_id_mismatch_with_json_writes_no_file() {
     );
     assert_eq!(code(&o), 3, "{}{}", out(&o), err(&o));
     assert!(!env.dir.path().join("reporte.json").exists());
-    assert!(!env.dir.path().join("reporte.json.tmp").exists());
+    let leftovers: Vec<_> = std::fs::read_dir(env.dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "quedaron temporales: {leftovers:?}");
 }
 
 #[test]
@@ -1950,7 +1960,12 @@ fn baseline_and_output_in_the_same_path_work_and_stay_atomic() {
     bl_ok(&bl_scan(&env, "json", "r.json", &["--baseline", p]));
     let v = read_json(&env.dir.path().join("r.json"));
     assert!(bl_classes(&v).contains(&pair("headers-security-basic", "fixed")));
-    assert!(!env.dir.path().join("r.json.tmp").exists());
+    let leftovers: Vec<_> = std::fs::read_dir(env.dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "quedaron temporales: {leftovers:?}");
 }
 
 #[test]
@@ -2254,4 +2269,108 @@ fn override_on_a_test_with_both_path_and_path_template_prints_what_the_check_rea
     assert!(out(&o).contains("t (GET /new) [override"), "{}", out(&o));
     let lines = request_lines(&t);
     assert_eq!(lines, vec!["GET /new HTTP/1.1".to_string()], "{lines:?}");
+}
+
+#[test]
+fn implicit_config_with_llm_url_aborts_exit_1_with_and_without_key() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    std::fs::write(
+        env.dir.path().join("centinela.toml"),
+        "[llm]\nurl = \"http://127.0.0.1:9999/v1\"\nmodel = \"llama3\"\n",
+    )
+    .unwrap();
+    for envs in [&[][..], &[("CENTINELA_LLM_KEY", "sk-secret-implicit")][..]] {
+        let o = env.scan(&env.url(), &["--yes"], envs);
+        assert_eq!(code(&o), 1, "{}{}", out(&o), err(&o));
+        assert!(!err(&o).contains("sk-secret-implicit"), "{}", err(&o));
+        assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn config_error_never_leaks_target_credentials() {
+    let env = Env::new(9, false);
+    std::fs::write(
+        env.dir.path().join("targets.toml"),
+        "[[target]]\nurl = \"https://u:clave_config@127.0.0.1:9/?token=tok_config\"\nowner = true\nfollow_redirects = true\n",
+    )
+    .unwrap();
+    let o = env.scan(
+        "https://u:clave_config@127.0.0.1:9/?token=tok_config",
+        &["--yes"],
+        &[],
+    );
+    assert_eq!(code(&o), 1, "{}{}", out(&o), err(&o));
+    assert!(!err(&o).contains("clave_config"), "{}", err(&o));
+    assert!(!err(&o).contains("tok_config"), "{}", err(&o));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn eval_forced_id_mismatch_exits_3_and_writes_no_out() {
+    let env = EvalEnv::new(|_| true);
+    let cmd = env.cmd_printing(&eval_llm_response());
+    let outp = env.dir.path().join("eval.md");
+    let o = Command::new(env!("CARGO_BIN_EXE_centinela"))
+        .current_dir(env.dir.path())
+        .args(["eval", "--llm-cmd", &cmd, "--out", outp.to_str().unwrap()])
+        .env_remove("CENTINELA_LLM_CMD")
+        .env_remove("CENTINELA_LLM_KEY")
+        .env_remove("CENTINELA_LLM")
+        .env("CENTINELA_TEST_FORCE_ID_MISMATCH", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 3, "{}{}", out(&o), err(&o));
+    assert!(!outp.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn llm_cmd_never_receives_centinela_llm_key_env() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let leak_file = env.dir.path().join("seen_key.txt");
+    let script = env.dir.path().join("check_env.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s' \"$CENTINELA_LLM_KEY\" > \"{}\"\nprintf '{{\"verdicts\":[]}}'\n",
+            leak_file.display()
+        ),
+    )
+    .unwrap();
+    let cmd = format!("sh \"{}\"", script.display());
+    let o = env.scan(
+        &env.url(),
+        &["--yes", "--llm-cmd", &cmd],
+        &[("CENTINELA_LLM_KEY", "clave_privada_999")],
+    );
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    assert_eq!(std::fs::read_to_string(&leak_file).unwrap(), "");
+}
+
+#[test]
+fn plan_prints_redacted_llm_backend_and_strips_ansi() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let o = env.scan(
+        &env.url(),
+        &[
+            "--dry-run",
+            "--llm-url",
+            "https://u:clave_llm@127.0.0.1:9999/v1?api_key=secreto_q",
+            "--llm-model",
+            "gpt\u{1b}[31m-x",
+        ],
+        &[("CENTINELA_LLM_KEY", "sk-no-imprimir")],
+    );
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    let s = out(&o);
+    assert!(s.contains("LLM:"), "{s}");
+    assert!(!s.contains("clave_llm"), "{s}");
+    assert!(!s.contains("secreto_q"), "{s}");
+    assert!(!s.contains("sk-no-imprimir"), "{s}");
+    assert!(!s.contains('\u{1b}'), "{s}");
 }

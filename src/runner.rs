@@ -59,7 +59,11 @@ impl fmt::Display for RunnerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidUrl { url, detail } => {
-                write!(f, "URL de target inválida '{url}': {detail}")
+                write!(
+                    f,
+                    "URL de target inválida '{}': {detail}",
+                    redact::redact_urls(url)
+                )
             }
             Self::Resolve { host, detail } => write!(f, "no se pudo resolver '{host}': {detail}"),
             Self::NoAddress(host) => write!(f, "'{host}' no resolvió a ninguna IP"),
@@ -92,14 +96,18 @@ pub fn resolve_target(target: &Target) -> Result<SocketAddr, RunnerError> {
             url: target.url.clone(),
             detail: "sin puerto conocido".into(),
         })?;
-    let addr = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| RunnerError::Resolve {
-            host: host.to_string(),
-            detail: e.to_string(),
-        })?
-        .next()
-        .ok_or_else(|| RunnerError::NoAddress(host.to_string()))?;
+    let addr = if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        SocketAddr::new(ip, port)
+    } else {
+        (host, port)
+            .to_socket_addrs()
+            .map_err(|e| RunnerError::Resolve {
+                host: host.to_string(),
+                detail: e.to_string(),
+            })?
+            .next()
+            .ok_or_else(|| RunnerError::NoAddress(host.to_string()))?
+    };
     config::check_target_ip(addr.ip(), target.allow_private)?;
     Ok(addr)
 }
@@ -143,7 +151,9 @@ fn run_with_timeout(
         .enumerate()
         .map(|(order, t)| {
             let mut log = Log::default();
-            let result = if !t.enabled {
+            let result = if crate::is_interrupted() {
+                Err(Stop::NotRun("interrumpido por Ctrl+C".into()))
+            } else if !t.enabled {
                 Err(Stop::NotRun(t.reason.clone().unwrap_or_default()))
             } else if !config::method_allowed(target, &t.method) {
                 Err(Stop::NotRun("método no permitido".into()))
@@ -473,6 +483,10 @@ impl<'a> Ctx<'a> {
         show_body: bool,
     ) -> Result<Resp, Stop> {
         let url = format!("{}{}", self.origin, path);
+        // Per-request too: a multi-probe check must not keep sending after the first Ctrl+C.
+        if crate::is_interrupted() {
+            return Err(Stop::NotRun("interrumpido por Ctrl+C".into()));
+        }
         if let Some(msg) = config::path_origin_error(&self.origin, path) {
             return Err(Stop::NotRun(msg));
         }
@@ -500,7 +514,7 @@ impl<'a> Ctx<'a> {
             log.notes.push(format!(
                 "redirect {} no seguido, Location: {}",
                 resp.status,
-                redact::redact_urls(loc)
+                redact::redact_urls(&redact::strip_ansi(loc))
             ));
         }
         if resp.status == 429 {
@@ -530,7 +544,10 @@ impl<'a> Ctx<'a> {
     // ponytail: dos GET / por corrida (script y style); techo: 1 request de más. Mejora: cachear Resp en Ctx.
     fn csp(&self, t: &TestDef, log: &mut Log, script: bool) -> Result<String, Stop> {
         let r = self.exec(log, &t.method, path_of(t)?, vec![])?;
-        let policies: Vec<&str> = r.headers_named("content-security-policy").collect();
+        let policies: Vec<&str> = r
+            .headers_named("content-security-policy")
+            .flat_map(|v| v.split(','))
+            .collect();
         if policies.is_empty() {
             return Ok(if script {
                 "VULNERABLE: falta el header Content-Security-Policy".into()
@@ -601,9 +618,8 @@ impl<'a> Ctx<'a> {
             let mut acao = r.headers_named("access-control-allow-origin");
             let reflected =
                 matches!((acao.next(), acao.next()), (Some(v), None) if v.trim() == origin);
-            let creds = r
-                .headers_named("access-control-allow-credentials")
-                .any(|v| v.trim() == "true");
+            let mut acac = r.headers_named("access-control-allow-credentials");
+            let creds = matches!((acac.next(), acac.next()), (Some(v), None) if v.trim() == "true");
             if origin != self.origin && reflected && creds && found.is_none() {
                 found = Some(origin.to_string());
             }
@@ -827,6 +843,7 @@ impl<'a> Ctx<'a> {
 fn framing_protected(r: &Resp) -> bool {
     let ancestors: Vec<Vec<&str>> = r
         .headers_named("content-security-policy")
+        .flat_map(|v| v.split(','))
         .filter_map(|p| csp_directive(p, "frame-ancestors"))
         .collect();
     if !ancestors.is_empty() {
@@ -892,7 +909,8 @@ fn version_disclosure(r: &Resp) -> Option<String> {
         .flat_map(|name| r.headers_named(name).map(move |v| (*name, v)))
         .filter(|(_, v)| has_version(v))
         .map(|(name, v)| {
-            let banner: String = v.chars().take(60).collect();
+            let masked = redact::mask_secrets(v);
+            let banner: String = masked.chars().take(60).collect();
             format!("{name}: {banner}")
         })
         .collect();
@@ -1058,7 +1076,14 @@ mod tests {
 
     /// Servidor mínimo: `None` del handler = no responder (mantiene la conexión abierta).
     fn spawn(handler: impl Fn(&Req) -> Option<Reply> + Send + Sync + 'static) -> Fixture {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        spawn_at("127.0.0.1:0", handler)
+    }
+
+    fn spawn_at(
+        bind: &str,
+        handler: impl Fn(&Req) -> Option<Reply> + Send + Sync + 'static,
+    ) -> Fixture {
+        let listener = TcpListener::bind(bind).unwrap();
         let addr = listener.local_addr().unwrap();
         let hits = Arc::new(AtomicUsize::new(0));
         let handler = Arc::new(handler);
@@ -3127,5 +3152,140 @@ path_template = \"/r/{id}\"",
                 "{check}"
             );
         }
+    }
+
+    #[test]
+    fn runner_soporta_ipv6_literal_y_rechaza_privado_sin_allow_private() {
+        for priv_url in [
+            "http://[::1]:8080",
+            "http://[fc00::1]:8080",
+            "http://[fe80::1]:8080",
+        ] {
+            let mut t = target(priv_url.into(), None);
+            t.allow_private = false;
+            assert!(
+                matches!(
+                    resolve_target(&t),
+                    Err(RunnerError::Config(
+                        crate::config::ConfigError::PrivateAddress(_)
+                    ))
+                ),
+                "{priv_url}"
+            );
+        }
+        let fx = spawn_at("[::1]:0", |_| {
+            reply(
+                200,
+                &[("Content-Security-Policy", "default-src 'self'")],
+                "ok",
+            )
+        });
+        let url = format!("http://[::1]:{}", fx.addr.port());
+        let t = target(url, None);
+        let resolved = resolve_target(&t).expect("debe resolver literal IPv6");
+        let f = run(
+            &catalog("csp_script_unsafe_inline", "GET", "path = \"/\""),
+            &t,
+            resolved,
+            NOW,
+            &mut |_| {},
+        )
+        .remove(0);
+        assert_eq!(f.status, Status::Ran);
+        assert!(f.evidence.starts_with("OK"), "{}", f.evidence);
+    }
+
+    #[test]
+    fn runner_error_invalid_url_redacts_url() {
+        let msg = RunnerError::InvalidUrl {
+            url: "ftp://u:mi_clave@h.test/?token=mi_tok".into(),
+            detail: "bad".into(),
+        }
+        .to_string();
+        assert!(!msg.contains("mi_clave"), "{msg}");
+        assert!(!msg.contains("mi_tok"), "{msg}");
+    }
+
+    #[test]
+    fn runner_csp_divide_politicas_separadas_por_coma() {
+        let f_script = csp_with(
+            "csp_script_unsafe_inline",
+            Some("script-src 'unsafe-inline', script-src 'self'"),
+        );
+        assert!(f_script.evidence.starts_with("OK"), "{}", f_script.evidence);
+
+        let fx = spawn(|_| {
+            reply(
+                200,
+                &[
+                    (
+                        "Content-Security-Policy",
+                        "frame-ancestors *, frame-ancestors 'none'",
+                    ),
+                    ("X-Content-Type-Options", "nosniff"),
+                    ("Referrer-Policy", "no-referrer"),
+                ],
+                "ok",
+            )
+        });
+        let f_hdr = run_one("security_headers", "GET", "path = \"/\"", &fx, None);
+        assert!(f_hdr.evidence.starts_with("OK"), "{}", f_hdr.evidence);
+    }
+
+    #[test]
+    fn runner_cors_rechaza_multiples_cabeceras_allow_credentials() {
+        let fx = spawn(|_| {
+            reply(
+                200,
+                &[
+                    ("Access-Control-Allow-Origin", "https://evil.example"),
+                    ("Access-Control-Allow-Credentials", "true"),
+                    ("Access-Control-Allow-Credentials", "true"),
+                ],
+                "ok",
+            )
+        });
+        let f = run_one("cors_matrix", "GET", "path = \"/\"", &fx, None);
+        assert!(f.evidence.starts_with("OK"), "{}", f.evidence);
+    }
+
+    #[test]
+    fn runner_version_disclosure_enmascara_secretos_en_server() {
+        let fx = spawn(|_| {
+            reply(
+                200,
+                &[
+                    ("Content-Security-Policy", "frame-ancestors 'none'"),
+                    ("X-Content-Type-Options", "nosniff"),
+                    ("Server", "nginx/1.25 Bearer abcdefgh12345678"),
+                ],
+                "ok",
+            )
+        });
+        let f = run_one("security_headers", "GET", "path = \"/\"", &fx, None);
+        assert!(!f.evidence.contains("abcdefgh12345678"), "{}", f.evidence);
+    }
+
+    #[test]
+    fn runner_exec_with_limpia_ansi_de_location_antes_de_redactar() {
+        let fx = spawn(|_| {
+            reply(
+                302,
+                &[(
+                    "Location",
+                    "https://u:sec\u{1b}[31mret@evil.test/?tok\u{1b}[31men=mi_val",
+                )],
+                "",
+            )
+        });
+        let f = run_one(
+            "auth_bypass_baseline",
+            "GET",
+            "path = \"/admin\"",
+            &fx,
+            None,
+        );
+        assert!(!f.evidence.contains("mi_val"), "{}", f.evidence);
+        assert!(!f.evidence.contains('\u{1b}'), "{}", f.evidence);
     }
 }

@@ -19,10 +19,18 @@ pub fn escape_markdown(s: &str) -> String {
         let trimmed = line.trim_start();
         let indent = &line[..line.len() - trimmed.len()];
         out.push_str(indent);
-        if trimmed.starts_with('#') {
+        if trimmed.starts_with(['#', '-', '=', '*', '+']) {
             out.push('\\');
         }
-        for c in trimmed.chars() {
+        let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+        let dot_pos = (digits > 0 && trimmed.as_bytes().get(digits) == Some(&b'.'))
+            .then_some(digits)
+            .filter(|&d| matches!(trimmed.as_bytes().get(d + 1), None | Some(b' ' | b'\t')));
+        for (idx, c) in trimmed.char_indices() {
+            if dot_pos == Some(idx) {
+                out.push_str("\\.");
+                continue;
+            }
             match c {
                 '\\' => out.push_str("\\\\"),
                 '`' => out.push_str("\\`"),
@@ -75,7 +83,7 @@ fn source_text(s: &Source) -> &'static str {
 }
 
 /// Texto del target o del LLM: sin ANSI/control, luego escapado para Markdown.
-fn clean(s: &str) -> String {
+pub(crate) fn clean(s: &str) -> String {
     escape_markdown(&strip_ansi(s))
 }
 
@@ -173,7 +181,7 @@ pub fn render_report_with(
         out.push_str(&format!("- Petición: {}\n", clean(&f.request)));
         out.push_str(&format!("- Respuesta: {}\n", clean(&f.response)));
         out.push_str(&format!("- Evidencia: {}\n", clean(&f.evidence)));
-        if crate::runner::is_vulnerable(&f.evidence) {
+        if is_vulnerable_ran(f) {
             if let Some(fix) = &f.fix {
                 out.push_str(&format!("- Remediación sugerida: {}\n", clean(fix)));
             }
@@ -209,7 +217,7 @@ fn source_code(s: &Source) -> &'static str {
     }
 }
 
-fn ordered(findings: &[Finding]) -> Vec<&Finding> {
+pub(crate) fn ordered(findings: &[Finding]) -> Vec<&Finding> {
     let mut v: Vec<&Finding> = findings.iter().collect();
     v.sort_by_key(|f| f.order);
     v
@@ -403,7 +411,7 @@ pub fn render_sarif_with(
     comparison: Option<&Comparison>,
 ) -> String {
     // `[REDACTED]` no es un URI válido (los corchetes literales no van en userinfo, query ni fragmento).
-    let uri = strip_ansi(&crate::redact::redact_urls(target_url))
+    let uri = crate::redact::redact_urls(&strip_ansi(target_url))
         .replace(crate::redact::MASK, "REDACTED");
     let sorted = ordered(findings);
 
@@ -520,26 +528,77 @@ pub struct AtomicFileWriter {
 }
 
 impl AtomicFileWriter {
-    /// Escribe a `<path>.tmp` (mismo directorio), fuerza a disco y renombra.
-    /// En Windows, `fs::rename` usa MOVEFILE_REPLACE_EXISTING, así que reemplaza el destino.
+    /// Escribe a `<path>.<pid>.tmp` (mismo directorio), fuerza a disco y renombra.
+    /// No borra temporales ajenos si ya existe; en Windows reintenta brevemente locks transitorios.
     pub fn write_report(&self, content: &str) -> io::Result<()> {
         let mut tmp_name = self.path.as_os_str().to_owned();
-        tmp_name.push(".tmp");
+        tmp_name.push(format!(".{}.tmp", std::process::id()));
         let tmp = PathBuf::from(tmp_name);
 
-        if let Err(e) = write_synced(&tmp, content).and_then(|()| fs::rename(&tmp, &self.path)) {
-            // Limpieza tras un error: el error original es el que importa.
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        let guard = TempGuard::new(&tmp);
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        rename_replacing(&tmp, &self.path)?;
+        guard.disarm();
+        sync_parent_dir(&self.path);
         Ok(())
     }
 }
 
-fn write_synced(path: &Path, content: &str) -> io::Result<()> {
-    let mut file = File::create(path)?;
-    file.write_all(content.as_bytes())?;
-    file.sync_all()
+struct TempGuard<'a> {
+    path: Option<&'a Path>,
+}
+
+impl<'a> TempGuard<'a> {
+    fn new(path: &'a Path) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(p) = self.path {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn rename_replacing(tmp: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        for delay_ms in [50, 100, 200] {
+            match fs::rename(tmp, dst) {
+                Ok(()) => return Ok(()),
+                Err(e) if matches!(e.raw_os_error(), Some(32 | 5)) => {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    fs::rename(tmp, dst)
+}
+
+fn sync_parent_dir(dst: &Path) {
+    #[cfg(unix)]
+    {
+        let dir = match dst.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let _ = File::open(dir).and_then(|d| d.sync_all());
+    }
+    #[cfg(not(unix))]
+    let _ = dst;
 }
 
 #[cfg(test)]
@@ -672,6 +731,15 @@ mod tests {
         assert!(out.contains("Veredicto: ausente"));
     }
 
+    fn assert_no_tmp(dir: &Path) {
+        let leftovers: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "quedaron temporales: {leftovers:?}");
+    }
+
     #[test]
     fn atomic_writer_writes_final_file_and_no_tmp() {
         let dir = tempfile::tempdir().unwrap();
@@ -679,7 +747,7 @@ mod tests {
         let writer = AtomicFileWriter { path: path.clone() };
         writer.write_report("# hola\n").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "# hola\n");
-        assert!(!dir.path().join("reporte.md.tmp").exists());
+        assert_no_tmp(dir.path());
     }
 
     #[test]
@@ -690,7 +758,7 @@ mod tests {
         let writer = AtomicFileWriter { path: path.clone() };
         writer.write_report("nuevo").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "nuevo");
-        assert!(!dir.path().join("reporte.md.tmp").exists());
+        assert_no_tmp(dir.path());
     }
 
     #[test]
@@ -1292,5 +1360,58 @@ mod tests {
         );
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["generated_at"], "2026-11-16T01:02:03Z");
+    }
+
+    #[test]
+    fn escape_markdown_escapes_setext_headings_lists_and_keeps_ips_and_versions() {
+        let escaped =
+            escape_markdown("- uno\n= dos\n* tres\n+ cuatro\n1. cinco\n1.\n1.2.3.4\nv2.0.1");
+        assert!(escaped.contains("\\- uno"), "{escaped}");
+        assert!(escaped.contains("\\= dos"), "{escaped}");
+        assert!(escaped.contains("\\* tres"), "{escaped}");
+        assert!(escaped.contains("\\+ cuatro"), "{escaped}");
+        assert!(escaped.contains("1\\. cinco"), "{escaped}");
+        assert!(escaped.contains("1\\."), "{escaped}");
+        assert!(escaped.contains("1.2.3.4"), "{escaped}");
+        assert!(escaped.contains("v2.0.1"), "{escaped}");
+    }
+
+    #[test]
+    fn render_report_with_skips_remediation_and_reverify_for_non_ran_status() {
+        let mut f = finding(0, "T0#0", Status::TimedOut("lento".into()));
+        f.evidence = "VULNERABLE: spoofed".into();
+        f.fix = Some("poner cabecera".into());
+        let out = render_report_with(&[f], &[], "x", &Cwes::new());
+        assert!(!out.contains("Reverificar:"), "{out}");
+        assert!(!out.contains("Remediación sugerida:"), "{out}");
+    }
+
+    #[test]
+    fn render_sarif_with_strips_ansi_before_redacting_target_url() {
+        let mut f = finding(0, "T0#0", Status::Ran);
+        f.evidence = "VULNERABLE: x".into();
+        let v = sarif_of(
+            &[f],
+            &[],
+            "https://u:mi_\u{1b}[31mpass@t.test/?tok\u{1b}[31men=sec",
+        );
+        let s = v.to_string();
+        assert!(!s.contains("mi_"), "{s}");
+        assert!(!s.contains("sec"), "{s}");
+        assert!(!s.contains('\u{1b}'), "{s}");
+    }
+
+    #[test]
+    fn atomic_writer_refuses_to_clobber_existing_pid_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reporte.md");
+        let existing_tmp = dir
+            .path()
+            .join(format!("reporte.md.{}.tmp", std::process::id()));
+        fs::write(&existing_tmp, "ajeno").unwrap();
+        let writer = AtomicFileWriter { path: path.clone() };
+        assert!(writer.write_report("nuevo").is_err());
+        assert_eq!(fs::read_to_string(&existing_tmp).unwrap(), "ajeno");
+        assert!(!path.exists());
     }
 }

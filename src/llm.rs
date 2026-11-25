@@ -50,14 +50,39 @@ pub enum Backend {
     },
 }
 
+impl Backend {
+    fn safe_cmd_bin(c: &str) -> &str {
+        let bin = c.split_whitespace().next().unwrap_or(c);
+        if bin.contains('=') {
+            "[REDACTED]"
+        } else {
+            bin
+        }
+    }
+
+    pub(crate) fn describe(&self) -> String {
+        use crate::redact::{redact_urls, strip_ansi};
+        match self {
+            Self::Cmd(c) => format!("cmd ({})", strip_ansi(Self::safe_cmd_bin(c))),
+            Self::Preset(p) => format!("preset ({})", strip_ansi(p)),
+            Self::Http { url, model, key } => format!(
+                "http {} model={} key={}",
+                redact_urls(&strip_ansi(url)),
+                strip_ansi(model),
+                if key.as_deref().is_some_and(|k| !k.is_empty()) {
+                    "sí"
+                } else {
+                    "no"
+                }
+            ),
+        }
+    }
+}
+
 impl fmt::Debug for Backend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Cmd(c) => {
-                let bin = c.split_whitespace().next().unwrap_or(c.as_str());
-                let safe_bin = if bin.contains('=') { "[REDACTED]" } else { bin };
-                f.debug_tuple("Cmd").field(&safe_bin).finish()
-            }
+            Self::Cmd(c) => f.debug_tuple("Cmd").field(&Self::safe_cmd_bin(c)).finish(),
             Self::Preset(p) => f.debug_tuple("Preset").field(p).finish(),
             Self::Http { url, model, key } => f
                 .debug_struct("Http")
@@ -85,6 +110,8 @@ pub enum LlmError {
     Status(u16),
     /// Cuerpo de transporte inválido o salida sin JSON.
     BadOutput(String),
+    /// El usuario pulsó Ctrl+C antes o durante la llamada al LLM.
+    Interrupted,
 }
 
 impl fmt::Display for LlmError {
@@ -102,8 +129,34 @@ impl fmt::Display for LlmError {
             Self::Transport(e) => write!(f, "fallo de red con el LLM: {e}"),
             Self::Status(s) => write!(f, "el endpoint del LLM respondió HTTP {s}"),
             Self::BadOutput(e) => write!(f, "salida inválida del LLM: {e}"),
+            Self::Interrupted => write!(f, "interrumpido por Ctrl+C"),
         }
     }
+}
+
+pub(crate) fn validate_http_url_policy(url: &str, has_key: bool) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("URL de LLM inválida: {e}"))?;
+    if has_key && parsed.scheme().eq_ignore_ascii_case("http") {
+        let host = parsed.host_str().unwrap_or("");
+        let is_loopback = if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>()
+        {
+            match ip {
+                std::net::IpAddr::V4(v4) => v4.is_loopback(),
+                std::net::IpAddr::V6(v6) => {
+                    v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+                }
+            }
+        } else {
+            host.eq_ignore_ascii_case("localhost")
+        };
+        if !is_loopback {
+            return Err(
+                "el endpoint LLM usa http:// sin TLS con CENTINELA_LLM_KEY fuera de loopback; usa https://"
+                    .into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 impl std::error::Error for LlmError {}
@@ -185,6 +238,20 @@ fn prompt(request_json: &str) -> String {
 
 /// Desde el primer `{` hasta el último `}`: tolera fences y texto alrededor. El parseo estricto es de `triage`.
 fn extract_json(raw: &str) -> Result<&str, LlmError> {
+    let mut first_obj: Option<&str> = None;
+    for (idx, _) in raw.match_indices('{') {
+        let mut de = serde_json::Deserializer::from_str(&raw[idx..]).into_iter::<Value>();
+        if let Some(Ok(Value::Object(map))) = de.next() {
+            let slice = &raw[idx..idx + de.byte_offset()];
+            if map.contains_key("verdicts") {
+                return Ok(slice);
+            }
+            first_obj.get_or_insert(slice);
+        }
+    }
+    if let Some(obj) = first_obj {
+        return Ok(obj);
+    }
     match (raw.find('{'), raw.rfind('}')) {
         (Some(a), Some(b)) if a < b => Ok(&raw[a..=b]),
         _ => Err(LlmError::BadOutput(
@@ -198,8 +265,9 @@ fn shell(cmd: &str) -> Command {
     {
         use std::os::windows::process::CommandExt;
         let mut c = Command::new("cmd");
-        // raw_arg: el escapado de comillas de std rompe el parseo propio de cmd.exe.
-        c.arg("/C").raw_arg(cmd);
+        // /S /C + comillas externas: preserva ejecutables con espacios que llevan argumentos entrecomillados.
+        c.args(["/S", "/C"]).raw_arg(format!("\"{cmd}\""));
+        c.env_remove("CENTINELA_LLM_KEY");
         c
     }
     #[cfg(not(windows))]
@@ -207,22 +275,33 @@ fn shell(cmd: &str) -> Command {
         let mut c = Command::new("sh");
         use std::os::unix::process::CommandExt;
         c.args(["-c", cmd]);
+        c.env_remove("CENTINELA_LLM_KEY");
         // Grupo propio: `kill` alcanza al hijo y a sus descendientes con `-<pid>`.
         c.process_group(0);
         c
     }
 }
 
-/// Lee hasta `MAX_OUTPUT` bytes; el segundo valor indica que había más (no se drena el resto).
-fn read_capped(r: impl Read) -> io::Result<(Vec<u8>, bool)> {
+/// Lee hasta `MAX_OUTPUT` bytes; si `drain` es verdadero consume el excedente hacia `sink` sin cerrar el pipe.
+fn read_bounded(mut r: impl Read, drain: bool) -> io::Result<(Vec<u8>, bool)> {
     let mut buf = Vec::new();
-    r.take(MAX_OUTPUT + 1).read_to_end(&mut buf)?;
+    r.by_ref().take(MAX_OUTPUT + 1).read_to_end(&mut buf)?;
     let exceeded = buf.len() as u64 > MAX_OUTPUT;
     buf.truncate(MAX_OUTPUT as usize);
+    if drain && exceeded {
+        let _ = io::copy(&mut r, &mut io::sink());
+    }
     Ok((buf, exceeded))
 }
 
+fn read_capped(r: impl Read) -> io::Result<(Vec<u8>, bool)> {
+    read_bounded(r, false)
+}
+
 fn run_cmd(cmd: &str, prompt: &str, timeout: Duration) -> Result<String, LlmError> {
+    if crate::is_interrupted() {
+        return Err(LlmError::Interrupted);
+    }
     let deadline = Instant::now() + timeout;
     let mut child = shell(cmd)
         .stdin(Stdio::piped())
@@ -248,13 +327,30 @@ fn run_cmd(cmd: &str, prompt: &str, timeout: Duration) -> Result<String, LlmErro
     let (etx, erx) = mpsc::channel();
     if let Some(err) = child.stderr.take() {
         std::thread::spawn(move || {
-            let _ = etx.send(read_capped(err));
+            let _ = etx.send(read_bounded(err, true));
         });
     }
 
-    let Ok(stdout) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
-        kill(&mut child)?;
-        return Err(LlmError::Timeout);
+    let stdout = loop {
+        if crate::is_interrupted() {
+            let _ = kill(&mut child);
+            return Err(LlmError::Interrupted);
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            kill(&mut child)?;
+            return Err(LlmError::Timeout);
+        }
+        match rx.recv_timeout(rem.min(Duration::from_millis(50))) {
+            Ok(res) => break res,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                kill(&mut child)?;
+                return Err(LlmError::BadOutput(
+                    "no se pudo leer stdout: canal cerrado".into(),
+                ));
+            }
+        }
     };
     let (stdout, exceeded) = match stdout {
         Ok(read) => read,
@@ -270,6 +366,10 @@ fn run_cmd(cmd: &str, prompt: &str, timeout: Duration) -> Result<String, LlmErro
         )));
     }
     let status = loop {
+        if crate::is_interrupted() {
+            let _ = kill(&mut child);
+            return Err(LlmError::Interrupted);
+        }
         match child.try_wait() {
             Ok(Some(s)) => break s,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
@@ -277,16 +377,21 @@ fn run_cmd(cmd: &str, prompt: &str, timeout: Duration) -> Result<String, LlmErro
                 kill(&mut child)?;
                 return Err(LlmError::Timeout);
             }
-            Err(e) => return Err(LlmError::Spawn(e.to_string())),
+            Err(e) => {
+                let _ = kill(&mut child);
+                return Err(LlmError::Spawn(e.to_string()));
+            }
         }
     };
     if !status.success() {
-        let stderr = erx
-            .recv_timeout(Duration::from_millis(200))
-            .ok()
-            .and_then(Result::ok)
-            .map(|(bytes, _)| bytes)
-            .unwrap_or_default();
+        let stderr = match erx.recv_timeout(Duration::from_millis(200)) {
+            Ok(Ok((bytes, _))) => bytes,
+            Ok(Err(_)) => Vec::new(),
+            Err(_) => {
+                let _ = kill(&mut child);
+                Vec::new()
+            }
+        };
         return Err(LlmError::CmdFailed {
             code: status.code(),
             stderr: snippet(&String::from_utf8_lossy(&stderr)),
@@ -343,7 +448,53 @@ fn call_http(
     request_json: &str,
     timeout: Duration,
 ) -> Result<String, LlmError> {
+    if crate::is_interrupted() {
+        return Err(LlmError::Interrupted);
+    }
+    let key = key.filter(|k| !k.is_empty());
+    validate_http_url_policy(url, key.is_some()).map_err(LlmError::Transport)?;
+    let deadline = Instant::now() + timeout;
+    let url = url.to_owned();
+    let model = model.to_owned();
+    let key = key.map(str::to_owned);
+    let request_json = request_json.to_owned();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(call_http_blocking(
+            &url,
+            &model,
+            key.as_deref(),
+            &request_json,
+            timeout,
+        ));
+    });
+    loop {
+        if crate::is_interrupted() {
+            return Err(LlmError::Interrupted);
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(LlmError::Transport("timeout HTTP del LLM".into()));
+        }
+        match rx.recv_timeout(rem.min(Duration::from_millis(50))) {
+            Ok(res) => return res,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(LlmError::Transport("hilo HTTP del LLM abortado".into()));
+            }
+        }
+    }
+}
+
+fn call_http_blocking(
+    url: &str,
+    model: &str,
+    key: Option<&str>,
+    request_json: &str,
+    timeout: Duration,
+) -> Result<String, LlmError> {
     let client = Client::builder()
+        .connect_timeout(timeout)
         .timeout(timeout)
         .redirect(redirect::Policy::none())
         .no_proxy()
@@ -361,7 +512,7 @@ fn call_http(
         .post(url)
         .header("content-type", "application/json")
         .body(body.to_string());
-    if let Some(k) = key.filter(|k| !k.is_empty()) {
+    if let Some(k) = key {
         rb = rb.bearer_auth(k);
     }
     let resp = rb
@@ -677,9 +828,10 @@ mod tests {
             "cat"
         };
         let out = run(echo, Duration::from_secs(10)).unwrap();
-        // Recortado al primer `{` (forma de respuesta del prompt) y al último `}` (el request).
+        // `extract_json` extrae el objeto JSON completo del ejemplo en SYSTEM_PROMPT (`{"verdicts":...}`),
+        // ignorando llaves previas o fragmentos sueltos.
         assert!(out.contains("\"verdicts\""));
-        assert!(out.ends_with("{\"findings\":[]}"));
+        assert!(out.starts_with('{') && out.ends_with('}'));
         // Lo que recibe el comando es el prompt completo, con la advertencia de dato no confiable.
         let raw = run_cmd(echo, &prompt("{\"findings\":[]}"), Duration::from_secs(10)).unwrap();
         assert_eq!(raw.replace("\r\n", "\n"), prompt("{\"findings\":[]}"));
@@ -851,5 +1003,74 @@ mod tests {
         let cmd_env = Backend::Cmd("OPENAI_API_KEY=sk-x llm -m gpt".into());
         let cmd_env_debug = format!("{cmd_env:?}");
         assert_eq!(cmd_env_debug, "Cmd(\"[REDACTED]\")");
+    }
+
+    #[test]
+    fn http_trickling_body_respects_total_timeout() {
+        use std::io::Write;
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut s = accept_within(&l, Duration::from_secs(2));
+            let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
+            );
+            let _ = s.flush();
+            for _ in 0..15 {
+                std::thread::sleep(Duration::from_millis(120));
+                if s.write_all(b"1\r\na\r\n").is_err() || s.flush().is_err() {
+                    break;
+                }
+            }
+            let _ = s.write_all(b"0\r\n\r\n");
+        });
+        let url = format!("http://{addr}/v1/chat/completions");
+        let start = Instant::now();
+        let res = call_http(&url, "gpt", None, "{}", Duration::from_millis(350));
+        let elapsed = start.elapsed();
+        let _ = server.join();
+        assert!(matches!(res, Err(LlmError::Transport(_))), "{res:?}");
+        assert!(elapsed < Duration::from_millis(1200), "tardó {elapsed:?}");
+    }
+
+    #[test]
+    fn http_rejects_cleartext_non_loopback_with_key() {
+        let err = call_http(
+            "http://192.0.2.1:8080/v1/chat/completions",
+            "gpt",
+            Some("sk-secret"),
+            "{}",
+            Duration::from_millis(50),
+        )
+        .expect_err("debía rechazar http plano con key fuera de loopback");
+        assert!(err.to_string().contains("https://"), "{err}");
+        assert!(validate_http_url_policy("https://api.example.com/v1", true).is_ok());
+        assert!(validate_http_url_policy("http://127.0.0.1:11434/v1", true).is_ok());
+        assert!(validate_http_url_policy("http://[::1]:11434/v1", true).is_ok());
+        assert!(validate_http_url_policy("http://localhost:11434/v1", true).is_ok());
+        assert!(validate_http_url_policy("http://[::ffff:127.0.0.1]:11434/v1", true).is_ok());
+        assert!(validate_http_url_policy("http://192.0.2.1:8080/v1", false).is_ok());
+    }
+
+    #[test]
+    fn extract_json_picks_verdicts_object_after_prior_braces_in_prose() {
+        let raw = "Pensamiento {x:1} previo:\n{\"verdicts\":[{\"finding_id\":\"a#1\",\"label\":\"confirmed\",\"rationale\":\"ok\"}]}";
+        assert_eq!(
+            extract_json(raw).unwrap(),
+            "{\"verdicts\":[{\"finding_id\":\"a#1\",\"label\":\"confirmed\",\"rationale\":\"ok\"}]}"
+        );
+        let invalid = "solo texto {no valido} sin json";
+        assert_eq!(extract_json(invalid).unwrap(), "{no valido}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_cmd_drains_stderr_over_1mib_without_failing() {
+        let cmd = r#"awk 'BEGIN{for(i=0;i<30000;i++)print "123456789012345678901234567890123456789012345" > "/dev/stderr"; print "{\"verdicts\":[]}"}'"#;
+        let out = run_cmd(cmd, "{}", Duration::from_secs(5)).unwrap();
+        assert!(out.contains("\"verdicts\":[]"), "{out}");
     }
 }
