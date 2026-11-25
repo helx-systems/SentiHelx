@@ -4,7 +4,7 @@ use crate::baseline::{display_url, Class, Comparison};
 use crate::redact::strip_ansi;
 use crate::types::{DegradedReason, Finding, Label, Severity, Source, Status, Verdict};
 use std::collections::{BTreeSet, HashMap};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -595,7 +595,7 @@ fn sync_parent_dir(dst: &Path) {
             Some(p) if !p.as_os_str().is_empty() => p,
             _ => Path::new("."),
         };
-        let _ = File::open(dir).and_then(|d| d.sync_all());
+        let _ = fs::File::open(dir).and_then(|d| d.sync_all());
     }
     #[cfg(not(unix))]
     let _ = dst;
