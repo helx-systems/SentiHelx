@@ -331,6 +331,54 @@ fn viewer_csp_pins_the_script_by_hash_and_drops_unsafe_inline_for_scripts() {
     assert!(!csp.contains("img-src"), "no hay imágenes: sin img-src");
 }
 
+/// Contenido exacto del único elemento style, con saltos normalizados como hace el parser HTML.
+fn style_body(html: &str) -> String {
+    let html = html.replace("\r\n", "\n");
+    let start = html.find("<style>").expect("falta el style") + "<style>".len();
+    let end = html[start..].find("</style>").expect("falta </style>") + start;
+    html[start..end].to_string()
+}
+
+#[test]
+fn viewer_csp_pins_the_style_by_hash_and_drops_unsafe_inline_for_styles() {
+    use sha2::{Digest, Sha256};
+    let html = viewer().replace("\r\n", "\n");
+    assert_eq!(
+        html.matches("<style").count(),
+        1,
+        "debe haber un solo <style>"
+    );
+    let expected = base64(&Sha256::digest(style_body(&html).as_bytes()));
+    let meta_start = html.find("Content-Security-Policy").unwrap();
+    let meta_end = html[meta_start..].find('>').unwrap() + meta_start;
+    let csp = &html[meta_start..meta_end];
+    assert!(
+        !csp.contains("unsafe-inline"),
+        "la CSP no admite unsafe-inline; style-src debe ser 'sha256-{expected}'"
+    );
+    let marker = "style-src 'sha256-";
+    let at = csp.find(marker).unwrap_or_else(|| {
+        panic!("style-src debe fijar la hoja por hash; hash esperado: sha256-{expected}")
+    });
+    let rest = &csp[at + marker.len()..];
+    let got = &rest[..rest.find('\'').unwrap()];
+    assert_eq!(
+        got, expected,
+        "hash desactualizado tras editar el style; pon style-src 'sha256-{expected}'"
+    );
+    // Sin estilos en línea ni escritos por script: el hash de la hoja basta.
+    for needle in ["style=", "setAttribute('style'", ".style."] {
+        assert!(!html.contains(needle), "no se admite {needle}");
+    }
+}
+
+#[test]
+fn viewer_shows_optional_cwe_and_has_forced_colors_rules() {
+    let html = viewer();
+    assert!(html.contains("par(null, 'CWE', f.cwe, true)"));
+    assert!(html.contains("@media (forced-colors:active)"));
+}
+
 #[test]
 fn viewer_blocks_dom_injection_and_navigation_apis() {
     let html = viewer();
@@ -424,6 +472,10 @@ fn viewer_script_runs_selftest_and_loads_every_fixture_under_node() {
     {
         Ok(o) => o,
         Err(e) => {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "en CI `node` es obligatorio y no está en el PATH ({e}); el JS del visor no se ejecutó"
+            );
             eprintln!("se salta: no hay `node` en el PATH ({e}); el JS del visor no se ejecutó");
             return;
         }
@@ -557,11 +609,11 @@ const ctx = { console: { log() {}, error() {} }, location: { search: '' } };
 vm.createContext(ctx);
 const api = vm.runInContext(m[1] + '\n;({ validar })', ctx);
 const bad = [{ toString: null }, { valueOf: null, toString: null }, [], 5, null, true, {}];
-const base = (o) => Object.assign({ id: 'a#1', test_id: 'a', category: 'c', severity: 'high', status: 'ran', status_reason: null, vulnerable: true, verdict: 'v', label: null, source: null, rationale: null, fix: null, reference: null }, o);
+const base = (o) => Object.assign({ id: 'a#1', test_id: 'a', category: 'c', severity: 'high', status: 'ran', status_reason: null, vulnerable: true, verdict: 'v', label: null, source: null, rationale: null, fix: null, reference: null, cwe: null }, o);
 const doc = (f) => ({ schema: 'centinela.report/1', generated_at: 'x', target: { url: 'u', fingerprint: 'f' }, findings: [f] });
 const counts = { fixed: 0, new: 0, persisting: 0, not_comparable: 0, clean: 0, no_verdict: 0 };
 const withBase = (t) => Object.assign(doc(base({})), { baseline: { generated_at: null, fingerprint: 'f', fingerprint_matches: true, counts, tests: [t] } });
-const optional = ['label', 'source', 'status_reason', 'rationale', 'fix', 'reference'];
+const optional = ['label', 'source', 'status_reason', 'rationale', 'fix', 'reference', 'cwe'];
 let n = 0;
 const fails = [];
 const probe = (nombre, d) => {
@@ -633,6 +685,10 @@ fn run_node(harness: &str, extra: &[PathBuf]) -> Option<String> {
     {
         Ok(o) => o,
         Err(e) => {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "en CI `node` es obligatorio y no está en el PATH ({e})"
+            );
             eprintln!("se salta: no hay `node` en el PATH ({e})");
             return None;
         }

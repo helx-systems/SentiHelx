@@ -15,8 +15,8 @@ CRÍTICA   1) Oscuro + ámbar es "segunda generación": lo distingue el petróle
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-F5AqlUiAf4HfsYIQpUOqaGL+ku18j3museHqjWEgmwQ='; style-src 'unsafe-inline'; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
-<!-- CSP: el script va fijado por hash. Tras editar el script, cargo test --test viewer imprime el hash esperado; ponlo en script-src. style-src conserva unsafe-inline: las hojas son propias y ningún dato del reporte llega a un atributo style ni a HTML. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-T14N88dWwiXeUZmwrhGEDjmJc2yEcukcqigxPa8coQA='; style-src 'sha256-LFfnqrK6ATBW9azRgu2j0Uh7gVqx0LDQg7urSgUtjUw='; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<!-- CSP: script y hoja van fijados por hash. Tras editar el script o la hoja de estilos, cargo test --test viewer imprime el hash esperado; ponlo en script-src o style-src. Sin unsafe-inline: no hay atributos style ni estilos escritos por script, y ningún dato del reporte llega a HTML. .gitattributes fuerza LF para que el hash no cambie con CRLF. -->
 <meta name="color-scheme" content="dark light">
 <title>centinela, visor de reportes</title>
 <style>
@@ -234,6 +234,14 @@ body[data-arrastrando] .zona{border-style:solid;border-color:var(--signal)}
 
 #selftest{margin:var(--sec) 0 0;padding:var(--i4);background:var(--surface);border-radius:var(--r);font:400 .8125rem/1.6 var(--f-mono);white-space:pre-wrap;overflow-wrap:anywhere}
 
+@media (forced-colors:active){
+  .seg{border-color:CanvasText}
+  .seg.l,.accion .seg.l,.fp .seg.l{border-color:CanvasText;background:CanvasText}
+  .btn{border-color:ButtonText;color:ButtonText}
+  .btn:hover,.btn:active{border-color:Highlight}
+  .btn[aria-disabled="true"],.btn:has(:disabled){color:GrayText;border-color:GrayText}
+  :focus-visible,.btn:has(:focus-visible){outline:2px solid Highlight}
+}
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation:none!important;transition:none!important}
 }
@@ -332,7 +340,7 @@ function validar(d) {
       : !(cad(f.severity) && Object.hasOwn(SEV, f.severity)) ? 'severity' : !ESTADOS.includes(f.status) ? 'status'
       : typeof f.vulnerable !== 'boolean' ? 'vulnerable' : !cad(f.verdict) ? 'verdict'
       : !(f.label === null || f.label === undefined || ETIQUETAS.includes(f.label)) ? 'label'
-      : !['source', 'rationale', 'fix', 'reference', 'status_reason'].every((k) => f[k] === undefined || cadONull(f[k])) ? 'texto opcional'
+      : !['source', 'rationale', 'fix', 'reference', 'status_reason', 'cwe'].every((k) => f[k] === undefined || cadONull(f[k])) ? 'texto opcional'
       : null;
     if (malo) return 'El hallazgo ' + (i + 1) + ' no cumple el contrato (campo ' + malo + ').';
   }
@@ -515,6 +523,22 @@ function autochequeo() {
     assert(validar(ok) === null, 'valido');
     assert(validar(Object.assign({}, ok, { findings: [con({ severity: 'meh' })] })).includes('severity'), 'severity');
   });
+  caso('validar: cwe es opcional y solo texto o null', () => {
+    const ok = { schema: ESQUEMA, generated_at: 'x', target: { url: 'u', fingerprint: 'f' } };
+    for (const v of [undefined, null, 'CWE-200']) assert(validar(Object.assign({}, ok, { findings: [con({ cwe: v })] })) === null, 'cwe ' + v);
+    for (const v of [5, true, [], {}]) {
+      const r = validar(Object.assign({}, ok, { findings: [con({ cwe: v })] }));
+      assert(typeof r === 'string' && r.includes('texto opcional'), JSON.stringify(v) + ': ' + r);
+    }
+  });
+  caso('avisoCero: solo con 0 vulnerables, no con falsos positivos ni reporte vacío', () => {
+    const doc = (fs) => ({ findings: fs, baseline: null });
+    const aviso = (fs) => avisoCero(titular(analizar(doc(fs))));
+    assert(aviso([con({ vulnerable: false })]).startsWith('0 vulnerables'), 'cero');
+    assert(aviso([con({ label: 'likely_fp', source: 'llm' })]) === null, 'solo falsos positivos');
+    assert(aviso([]) === null, 'vacío');
+    assert(aviso([con({})]) === null, 'con acción');
+  });
   const lineas = [];
   let fallos = 0;
   for (const [nombre, fn] of casos) {
@@ -577,6 +601,7 @@ function fila(x) {
   // Sin LLM el CLI rellena `rationale` con su propio aviso: no se repite.
   par(null, 'Justificación', e.degradado ? null : f.rationale);
   par(null, 'Referencia', f.reference);
+  par(null, 'CWE', f.cwe, true);
   // El código crudo vive solo aquí, en mono.
   par(null, 'Id y origen', f.id + ' · ' + f.category + (f.source ? ' · origen ' + f.source : '') + (e.degradado && f.label ? ' · etiqueta cruda ' + f.label : ''), true);
 
@@ -673,6 +698,11 @@ function cierre(m) {
   return c;
 }
 
+// Solo el titular "0 vulnerables" necesita la advertencia; los demás estados ya dicen qué pasó.
+function avisoCero(t) {
+  return t.num === '0' ? '0 vulnerables no es lo mismo que seguro: el reporte cubre solo las pruebas que se ejecutaron.' : null;
+}
+
 function pintar(d) {
   const m = analizar(d);
   const t = titular(m);
@@ -683,7 +713,8 @@ function pintar(d) {
   cab.append(m.g.accion.length > 0 ? distribucion(m.porSev) : t.rev ? distribucion(m.porSevRev, 'rev') : distribucionApagada());
   const sub = subtitulo(m, t.rev);
   if (sub) cab.append(el('p', 'sub', sub));
-  if (m.g.accion.length === 0 && !t.rev) cab.append(el('p', 'sub', '0 vulnerables no es lo mismo que seguro: el reporte cubre solo las pruebas que se ejecutaron.'));
+  const aviso = avisoCero(t);
+  if (aviso) cab.append(el('p', 'sub', aviso));
   const meta = el('dl', 'meta');
   for (const [r, v] of [['Target', d.target.url], ['Generado', fecha(d.generated_at)], ['Huella', d.target.fingerprint]]) meta.append(el('div', null, el('dt', null, r), el('dd', null, v)));
   cab.append(meta);

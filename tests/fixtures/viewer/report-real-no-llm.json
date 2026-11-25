@@ -2,6 +2,7 @@
   "findings": [
     {
       "category": "headers",
+      "cwe": "CWE-693",
       "fix": "Definir Content-Security-Policy sin 'unsafe-inline' ni 'unsafe-eval' en script-src o default-src. Utilizar hashes SHA-256 o nonces para scripts embebidos legítimos.",
       "id": "headers-csp-script-unsafe#1",
       "label": "needs_review",
@@ -17,6 +18,7 @@
     },
     {
       "category": "headers",
+      "cwe": "CWE-693",
       "fix": "Restringir style-src o default-src eliminando 'unsafe-inline'. Migrar estilos en línea a hojas de estilo externas o emplear hashes de contenido.",
       "id": "headers-csp-style-unsafe#1",
       "label": "needs_review",
@@ -32,6 +34,7 @@
     },
     {
       "category": "cors",
+      "cwe": "CWE-942",
       "fix": "Configurar una lista blanca explícita de dominios confiables para Access-Control-Allow-Origin en vez de reflejar el header Origin, y evitar combinar comodines o null con Access-Control-Allow-Credentials: true.",
       "id": "cors-reflected-credentials#1",
       "label": "needs_review",
@@ -47,6 +50,7 @@
     },
     {
       "category": "auth",
+      "cwe": "CWE-306",
       "fix": "Asegurar que las rutas de administración validen sesión y rol en un middleware o filtro del lado del servidor antes de despachar respuestas 200, retornando 401 o 403 ante accesos no autorizados.",
       "id": "auth-bypass-admin#1",
       "label": "needs_review",
@@ -62,6 +66,7 @@
     },
     {
       "category": "idor",
+      "cwe": "CWE-639",
       "fix": "Validar la propiedad o autorización del recurso solicitado contra el identificador del usuario autenticado en la consulta a la base de datos o capa de servicio, nunca confiando ciegamente en IDs de la URL.",
       "id": "idor-second-identity#1",
       "label": "needs_review",
@@ -77,6 +82,7 @@
     },
     {
       "category": "headers",
+      "cwe": null,
       "fix": null,
       "id": "legacy-probe-disabled#1",
       "label": "needs_review",
@@ -92,6 +98,7 @@
     },
     {
       "category": "cookies",
+      "cwe": "CWE-1004",
       "fix": "Añadir las banderas HttpOnly (para prevenir acceso vía JavaScript) y Secure (para forzar transmisión solo sobre HTTPS) en toda cookie sensible de sesión o autenticación.",
       "id": "cookies-flags#1",
       "label": "needs_review",
@@ -107,6 +114,7 @@
     },
     {
       "category": "headers",
+      "cwe": "CWE-693",
       "fix": "Emitir las cabeceras defensivas básicas: X-Content-Type-Options: nosniff, Referrer-Policy: strict-origin-when-cross-origin, y X-Frame-Options: DENY (o frame-ancestors 'none' en CSP).",
       "id": "headers-security-basic#1",
       "label": "needs_review",
@@ -122,6 +130,7 @@
     },
     {
       "category": "exposure",
+      "cwe": "CWE-538",
       "fix": "Configurar el servidor web o proxy inverso para denegar explícitamente el acceso a archivos y carpetas ocultas que comiencen con punto (ej. /.git, /.env), retornando 404 Not Found.",
       "id": "exposed-files#1",
       "label": "needs_review",

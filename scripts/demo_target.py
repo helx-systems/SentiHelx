@@ -9,16 +9,24 @@ Uso:
 """
 import argparse
 import http.server
-import socketserver
 import sys
+
+class DemoServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
 
 def make_handler(fixed: bool):
     class DemoHandler(http.server.BaseHTTPRequestHandler):
+        # Sin número de versión en `Server` (headers-security-basic lo marcaría en modo --fixed)
+        server_version = "demo"
+        sys_version = ""
+
         def log_message(self, fmt, *args):
             # Salida limpia en terminal
             sys.stderr.write(f"[demo_target] {self.command} {self.path} -> {args[1]}\n")
 
-        def send_security_headers(self, is_style_vuln=False):
+        def send_security_headers(self):
             if fixed:
                 self.send_header(
                     "Content-Security-Policy",
@@ -28,18 +36,12 @@ def make_handler(fixed: bool):
                 self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
                 self.send_header("X-Frame-Options", "DENY")
             else:
-                # Vulnerable: falta nosniff, frame-ancestors, o CSP con unsafe-inline
-                if is_style_vuln:
-                    self.send_header(
-                        "Content-Security-Policy",
-                        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'",
-                    )
-                else:
-                    # Falta CSP por completo o script con unsafe-inline
-                    self.send_header(
-                        "Content-Security-Policy",
-                        "default-src 'self'; script-src 'self' 'unsafe-inline'",
-                    )
+                # Vulnerable: CSP con 'unsafe-inline' en script-src y style-src; sin nosniff,
+                # Referrer-Policy ni X-Frame-Options
+                self.send_header(
+                    "Content-Security-Policy",
+                    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'",
+                )
 
         def do_OPTIONS(self):
             origin = self.headers.get("Origin", "")
@@ -87,13 +89,6 @@ def make_handler(fixed: bool):
                     self.wfile.write(b"<h1>Panel de Administracion Abierto</h1>")
                 return
 
-            # Rutas aleatorias de baseline para auth_bypass / exposed_files
-            if path.startswith("/centinela-"):
-                self.send_response(404)
-                self.end_headers()
-                self.wfile.write(b"Not Found")
-                return
-
             # 3. IDOR entre identidades (idor-second-identity)
             if path.startswith("/api/resource/"):
                 resource_id = path.replace("/api/resource/", "")
@@ -126,7 +121,14 @@ def make_handler(fixed: bool):
                     )
                 return
 
-            # 4. Raíz / endpoints estándar: headers, cookies, CSP
+            # 4. Raíz: headers, cookies, CSP. Cualquier otra ruta (baselines aleatorios,
+            # sondas de exposed-files) cae en el 404 por defecto.
+            if path != "/":
+                self.send_response(404)
+                self.end_headers()
+                self.wfile.write(b"Not Found")
+                return
+
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_security_headers()
@@ -154,7 +156,7 @@ def main():
     print("[demo_target] Presiona Ctrl+C para detener.")
 
     handler = make_handler(args.fixed)
-    with socketserver.TCPServer(("127.0.0.1", args.port), handler) as httpd:
+    with DemoServer(("127.0.0.1", args.port), handler) as httpd:
         try:
             httpd.serve_forever()
         except KeyboardInterrupt:
