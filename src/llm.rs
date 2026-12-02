@@ -735,13 +735,12 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(4));
     }
 
-    /// Comando que lanza un nieto (acotado a ~10 s) que agrega una línea a `file` cada 100 ms.
+    /// Comando que lanza un nieto acotado que agrega líneas a `file` (Windows: `ping`, una por segundo
+    /// durante ~100 s; Unix: una cada 100 ms durante ~10 s). Sin PowerShell: su arranque en frío en el
+    /// runner de Windows superaba el plazo y el nieto no llegaba a existir (#32).
     fn growing_grandchild_cmd(file: &std::path::Path) -> String {
         if cfg!(windows) {
-            format!(
-                "powershell -NoProfile -Command \"for($i=0;$i -lt 100;$i++){{Add-Content {} x; Start-Sleep -Milliseconds 100}}\"",
-                file.display()
-            )
+            format!("ping -n 100 127.0.0.1 >>{}", file.display())
         } else {
             format!(
                 "sh -c 'i=0; while [ $i -lt 100 ]; do echo x >> \"{}\"; sleep 0.1; i=$((i+1)); done'",
@@ -769,51 +768,52 @@ mod tests {
             first > 0,
             "el nieto nunca escribió: la prueba no ejerce nada"
         );
-        std::thread::sleep(Duration::from_millis(500));
+        // Ventana mayor que el período de escritura del nieto: si sobrevive, alcanza a escribir.
+        std::thread::sleep(if cfg!(windows) {
+            Duration::from_millis(2500)
+        } else {
+            Duration::from_millis(500)
+        });
         let second = std::fs::metadata(&file).unwrap().len();
         assert_eq!(second, first, "el nieto siguió escribiendo tras el timeout");
     }
 
-    /// Padre que sale enseguida y deja un nieto con la tubería de stdout abierta, dormido ~30 s.
-    /// Devuelve el comando; el pid del nieto queda en `pidfile`.
-    fn detached_grandchild_cmd(pidfile: &std::path::Path) -> String {
+    /// Padre que sale enseguida y deja un nieto con la tubería de stdout abierta. Al arrancar, el nieto
+    /// escribe en `marker` su pid (Unix, dormido ~30 s) o `ok` (Windows: `cmd` sin PowerShell, #32, que
+    /// retiene stdout ~12 s y termina solo, porque `cmd` no expone el pid del nieto).
+    fn detached_grandchild_cmd(marker: &std::path::Path) -> String {
         if cfg!(windows) {
             format!(
-                "powershell -NoProfile -Command \"$p=Start-Process -FilePath ping -ArgumentList '-n','31','127.0.0.1' -NoNewWindow -PassThru; $p.Id | Out-File -Encoding ascii {}\"",
-                pidfile.display()
+                "start /b cmd /c \"echo ok>{}& ping -n 13 127.0.0.1 >nul\"",
+                marker.display()
             )
         } else {
-            format!("sleep 30 & echo $! > \"{}\"", pidfile.display())
-        }
-    }
-
-    fn kill_pid(pid: &str) {
-        if cfg!(windows) {
-            let _ = Command::new("taskkill").args(["/F", "/PID", pid]).output();
-        } else {
-            let _ = Command::new("kill").args(["-s", "KILL", pid]).output();
+            format!("sleep 30 & echo $! > \"{}\"", marker.display())
         }
     }
 
     #[test]
     fn cmd_parent_exits_but_grandchild_holds_stdout_does_not_hang() {
         let dir = tempfile::tempdir().unwrap();
-        let pidfile = dir.path().join("pid.txt");
+        let marker = dir.path().join("started.txt");
         let timeout = if cfg!(windows) {
             Duration::from_secs(6)
         } else {
             Duration::from_secs(4)
         };
         let started = Instant::now();
-        let r = run(&detached_grandchild_cmd(&pidfile), timeout);
+        let r = run(&detached_grandchild_cmd(&marker), timeout);
         let elapsed = started.elapsed();
-        // Limpieza del nieto antes de afirmar, para no dejarlo vivo si la aserción falla.
-        let pid = std::fs::read_to_string(&pidfile)
+        let mark = std::fs::read_to_string(&marker)
             .unwrap_or_default()
-            .trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+            .trim()
             .to_owned();
-        kill_pid(&pid);
-        assert!(!pid.is_empty(), "el nieto no registró su pid: {r:?}");
+        // Unix: limpieza del nieto antes de afirmar, para no dejarlo vivo si la aserción falla.
+        #[cfg(unix)]
+        let _ = Command::new("kill")
+            .args(["-s", "KILL", mark.as_str()])
+            .output();
+        assert!(!mark.is_empty(), "el nieto no arrancó: {r:?}");
         assert!(elapsed < timeout + Duration::from_secs(3), "{elapsed:?}");
         // El nieto retiene stdout: el lector no ve EOF y run_cmd espera todo el plazo, ni más ni menos.
         assert!(matches!(r, Err(LlmError::Timeout)), "{r:?}");

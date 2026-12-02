@@ -536,13 +536,11 @@ fn failing_llm_command_degrades_with_warning_and_exit_0() {
 fn hanging_llm_command_times_out_degrades_and_leaves_no_process_alive() {
     let t = target_server();
     let env = Env::new(t.port, false);
-    // El comando lanza un nieto (acotado a ~10 s) que agrega una línea a un archivo cada 100 ms.
+    // El comando lanza un nieto acotado que agrega líneas a un archivo (Windows: `ping`, una por segundo;
+    // Unix: una cada 100 ms). Sin PowerShell: su arranque en frío en el runner superaba el plazo (#32).
     let file = env.dir.path().join("grow.txt");
     let hang = if cfg!(windows) {
-        format!(
-            "powershell -NoProfile -Command \"for($i=0;$i -lt 150;$i++){{Add-Content -LiteralPath '{}' -Value x; Start-Sleep -Milliseconds 100}}\"",
-            file.display().to_string().replace('\'', "''")
-        )
+        format!("ping -n 150 127.0.0.1 >>\"{}\"", file.display())
     } else {
         format!(
             "sh -c 'i=0; while [ $i -lt 150 ]; do echo x >> \"{}\"; sleep 0.1; i=$((i+1)); done'",
@@ -572,7 +570,12 @@ fn hanging_llm_command_times_out_degrades_and_leaves_no_process_alive() {
         first > 0,
         "el comando nunca escribió: la prueba no ejerce nada"
     );
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    // Ventana mayor que el período de escritura del nieto: si sobrevive, alcanza a escribir.
+    std::thread::sleep(std::time::Duration::from_millis(if cfg!(windows) {
+        2500
+    } else {
+        500
+    }));
     assert_eq!(
         std::fs::metadata(&file).unwrap().len(),
         first,
