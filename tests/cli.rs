@@ -1,5 +1,6 @@
 //! G4.1: el binario real contra un target fixture (std, 127.0.0.1) y un LLM fixture (comando o HTTP).
-//! Ctrl+C real no se simula (no hay forma portable de mandar CTRL_C_EVENT a un hijo); ver el reporte de la tarea.
+//! Ctrl+C real: solo en Unix (SIGINT con `kill -s INT`); en Windows mandar CTRL_C_EVENT a un hijo exige
+//! Win32 (`GenerateConsoleCtrlEvent`) y un crate o `unsafe`, fuera de alcance (#7).
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -2373,4 +2374,91 @@ fn plan_prints_redacted_llm_backend_and_strips_ansi() {
     assert!(!s.contains("secreto_q"), "{s}");
     assert!(!s.contains("sk-no-imprimir"), "{s}");
     assert!(!s.contains('\u{1b}'), "{s}");
+}
+
+/// Target que avisa por `rx` al recibir la primera petición y la retiene sin responder: el scan queda
+/// en vuelo con el manejador de Ctrl+C ya instalado (se instala al entrar a `main`).
+#[cfg(unix)]
+fn holding_target_server() -> (Server, std::sync::mpsc::Receiver<()>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tx = Mutex::new(tx);
+    let s = serve(move |_| {
+        let _ = tx.lock().unwrap().send(());
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        http("200 OK", "", "tarde")
+    });
+    (s, rx)
+}
+
+/// Lanza el scan contra el target que retiene, espera la primera petición y le manda `sigints` SIGINT
+/// reales (`kill -s INT`, sin crates). Devuelve el entorno, la salida, el tiempo desde la primera
+/// señal y las peticiones que recibió el target.
+#[cfg(unix)]
+fn scan_interrupted(sigints: usize) -> (Env, Output, std::time::Duration, usize) {
+    let (t, rx) = holding_target_server();
+    let env = Env::new(t.port, false);
+    let child = Command::new(env!("CARGO_BIN_EXE_centinela"))
+        .current_dir(env.dir.path())
+        .args(["scan", "--target", &env.url(), "--yes"])
+        .env_remove("CENTINELA_LLM_CMD")
+        .env_remove("CENTINELA_LLM")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id().to_string();
+    rx.recv_timeout(std::time::Duration::from_secs(20))
+        .expect("el scan nunca pidió nada al target");
+    let sent = std::time::Instant::now();
+    for i in 0..sigints {
+        if i > 0 {
+            // Separadas: dos SIGINT pendientes a la vez se fusionan en una sola entrega.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        let k = Command::new("kill")
+            .args(["-s", "INT", &pid])
+            .status()
+            .unwrap();
+        assert!(k.success(), "kill -s INT {pid} falló");
+    }
+    let o = child.wait_with_output().unwrap();
+    (env, o, sent.elapsed(), t.hits.load(Ordering::SeqCst))
+}
+
+/// Sin reporte ni temporales: la escritura atómica nunca empezó.
+#[cfg(unix)]
+fn assert_no_report_left(env: &Env) {
+    assert!(!env.report().exists(), "quedó un reporte tras Ctrl+C");
+    let tmps: Vec<_> = std::fs::read_dir(env.dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(tmps.is_empty(), "temporales tras Ctrl+C: {tmps:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn first_real_sigint_stops_scan_cooperatively_with_exit_130_and_no_report() {
+    let (env, o, elapsed, hits) = scan_interrupted(1);
+    assert_eq!(code(&o), 130, "{}", err(&o));
+    assert!(err(&o).contains("Interrumpido por Ctrl+C"), "{}", err(&o));
+    assert_no_report_left(&env);
+    // Cooperativo: la petición en vuelo agota su plazo (5 s) y no se manda ninguna otra.
+    assert_eq!(hits, 1, "el scan siguió pidiendo tras Ctrl+C");
+    assert!(elapsed < std::time::Duration::from_secs(15), "{elapsed:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn second_real_sigint_forces_immediate_exit_130_and_no_report() {
+    let (env, o, elapsed, _) = scan_interrupted(2);
+    assert_eq!(code(&o), 130, "{}", err(&o));
+    assert_no_report_left(&env);
+    // Forzado: no espera el plazo de 5 s de la petición retenida.
+    assert!(
+        elapsed < std::time::Duration::from_secs(3),
+        "el segundo Ctrl+C no forzó la salida: {elapsed:?}"
+    );
 }
