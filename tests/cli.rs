@@ -1023,6 +1023,10 @@ fn eval_valid_fixture_reports_both_figures_with_intervals_and_hash() {
     assert!(s.contains("ej-c01"), "calibration se lista aparte: {s}");
     let file = std::fs::read_to_string(&outp).unwrap();
     assert!(file.contains(hash) && file.contains("[0.5550, 0.9975]"));
+    assert!(
+        s.contains("filas con criterio; hash SHA-256 de los pares"),
+        "{s}"
+    );
 }
 
 #[test]

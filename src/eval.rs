@@ -6,7 +6,7 @@
 //! (el LLM no afirmó el problema). Toda cifra se publica con su intervalo de Clopper-Pearson 95%.
 //! Reutiliza el triaje de `scan` (`build_request`, `call_triage`, `parse_llm_response`, `merge`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -150,6 +150,10 @@ pub struct Evaluation {
     pub llm: Counts,
     pub baseline: Counts,
     pub prompt_hash: String,
+    /// Hash de los pares `test_id`/`criterion` que viajaron al LLM y filas del holdout con criterio:
+    /// el criterio es parte del prompt efectivo, así que identifica con qué se midió.
+    pub criteria_hash: String,
+    pub rows_with_criterion: usize,
     pub holdout_size: usize,
     /// Veredictos del LLM que no fueron una etiqueta explícita (needs_review o degradados).
     pub llm_no_label: usize,
@@ -179,6 +183,27 @@ fn baseline_confirmed(e: &Entry) -> bool {
     crate::runner::is_vulnerable(&e.evidence)
 }
 
+/// Hash SHA-256 de los pares `test_id`/`criterion` (ordenados, sin repetir) usados por el holdout y
+/// cuántas filas lo tienen.
+fn criteria_digest(findings: &[Finding], criteria: &HashMap<String, String>) -> (String, usize) {
+    let used: BTreeMap<&str, &str> = findings
+        .iter()
+        .filter_map(|f| Some((f.test_id.as_str(), criteria.get(&f.test_id)?.as_str())))
+        .collect();
+    let rows = findings
+        .iter()
+        .filter(|f| criteria.contains_key(&f.test_id))
+        .count();
+    let mut h = Sha256::new();
+    for (id, c) in &used {
+        h.update(format!("{id}\0{c}\n"));
+    }
+    (
+        h.finalize().iter().map(|b| format!("{b:02x}")).collect(),
+        rows,
+    )
+}
+
 pub fn prompt_hash() -> String {
     Sha256::digest(llm::SYSTEM_PROMPT.as_bytes())
         .iter()
@@ -201,6 +226,7 @@ pub fn run(
         .map(|(i, e)| synthetic_finding(e, i))
         .collect();
     let request = triage::build_request(&findings, criteria);
+    let (criteria_hash, rows_with_criterion) = criteria_digest(&findings, criteria);
     let text = llm::call_triage(backend, &request, timeout).map_err(EvalError::Llm)?;
     let parsed = triage::parse_llm_response(&text).map_err(EvalError::Triage)?;
     #[allow(unused_mut)]
@@ -227,6 +253,8 @@ pub fn run(
         llm: llm_counts,
         baseline,
         prompt_hash: prompt_hash(),
+        criteria_hash,
+        rows_with_criterion,
         holdout_size: fixture.holdout.len(),
         llm_no_label,
         anomalies: outcome.anomalies,
@@ -285,6 +313,10 @@ pub fn render(ev: &Evaluation) -> Result<String, EvalError> {
     s.push_str(&format!(
         "Hash SHA-256 del prompt congelado: `{}`\n\n",
         ev.prompt_hash
+    ));
+    s.push_str(&format!(
+        "Criterios del catálogo: {}/{} filas con criterio; hash SHA-256 de los pares test_id/criterion: `{}`\n\n",
+        ev.rows_with_criterion, ev.holdout_size, ev.criteria_hash
     ));
     s.push_str("## Triaje LLM\n");
     s.push_str(&metrics_lines("LLM", &ev.llm)?);
@@ -460,6 +492,8 @@ mod tests {
                 tn: 10,
             },
             prompt_hash: prompt_hash(),
+            criteria_hash: "h".repeat(64),
+            rows_with_criterion: 17,
             holdout_size: 20,
             llm_no_label: 1,
             anomalies: vec![],
@@ -467,11 +501,46 @@ mod tests {
         };
         let r = render(&ev).unwrap();
         assert!(r.contains(&prompt_hash()));
+        assert!(r.contains("17/20 filas con criterio") && r.contains(&"h".repeat(64)));
         assert!(r.contains("[0.4439, 0.9748]"));
         assert!(r.contains("n/a (sin casos)")); // precisión del baseline: TP+FP = 0
         assert_eq!(r.matches("precisión:").count(), 2);
         assert_eq!(r.matches("recall:").count(), 2);
         assert!(r.contains("NO confirmed"));
+    }
+
+    #[test]
+    fn criteria_digest_changes_with_the_criterion_and_counts_rows() {
+        let row = |id: &str| Finding {
+            id: format!("{id}#1"),
+            test_id: id.into(),
+            category: "c".into(),
+            severity: Severity::Low,
+            order: 0,
+            status: Status::Ran,
+            request: String::new(),
+            response: String::new(),
+            evidence: String::new(),
+            fix: None,
+            reference: None,
+        };
+        let rows = [row("a"), row("a"), row("b"), row("sin-criterio")];
+        let crit = |ca: &str| {
+            HashMap::from([
+                ("a".to_string(), ca.to_string()),
+                ("b".to_string(), "cb".to_string()),
+                ("no-usado".to_string(), "x".to_string()),
+            ])
+        };
+        let (h1, n1) = criteria_digest(&rows, &crit("ca"));
+        let (h2, _) = criteria_digest(&rows, &crit("ca2"));
+        assert_eq!((h1.len(), n1), (64, 3));
+        assert_ne!(h1, h2);
+        assert_eq!(criteria_digest(&rows, &HashMap::new()).1, 0);
+        // Un criterio de una prueba que el holdout no usa no cambia la identidad de la medición.
+        let mut extra = crit("ca");
+        extra.insert("no-usado".into(), "otro".into());
+        assert_eq!(criteria_digest(&rows, &extra).0, h1);
     }
 
     #[test]

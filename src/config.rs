@@ -387,10 +387,11 @@ fn is_valid_cwe(s: &str) -> bool {
 }
 
 impl Catalog {
-    /// `test_id` -> criterio de las pruebas que lo declaran.
+    /// `test_id` -> criterio de las pruebas habilitadas que lo declaran (las apagadas no corren).
     pub fn criteria(&self) -> HashMap<String, String> {
         self.tests
             .iter()
+            .filter(|t| t.enabled)
             .filter_map(|t| Some((t.id.clone(), t.criterion.clone()?)))
             .collect()
     }
@@ -912,6 +913,8 @@ allowed_methods = ["GET"]
         let src = catalog_with_criterion("enabled = false\nreason = \"r\"\n");
         let cat = load_catalog(&src).unwrap();
         assert!(cat.criteria().is_empty());
+        let off = catalog_with_criterion("enabled = false\nreason = \"r\"\ncriterion = \"ok\"\n");
+        assert!(load_catalog(&off).unwrap().criteria().is_empty());
         let con = catalog_with_criterion("enabled = false\nreason = \"r\"\ncriterion = \"{x}\"\n");
         assert!(matches!(
             load_catalog(&con),
