@@ -738,7 +738,7 @@ mod tests {
             ("a=1; Max-Age=60SECRETO", "SECRETO"),
             ("a=1; Priority=SECRETO", "SECRETO"),
             ("a b=SECRETO", "SECRETO"),
-            ("a=1, b=SECRETO; Secure", "b=SECRETO"),
+            ("a=1, b=SECRETO; Secure", "SECRETO"),
         ] {
             assert!(!sc(raw).contains(canary), "header {raw:?} -> {}", sc(raw));
             let body = redact_body(&format!(
@@ -748,6 +748,19 @@ fin"
             ));
             assert!(!body.contains(canary), "body {raw:?} -> {body}");
         }
+    }
+
+    #[test]
+    fn set_cookie_final_secret_scan_masks_a_jwt_shaped_name() {
+        // El nombre pasa la regla de token RFC; solo el scan final lo reconoce como JWT.
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl";
+        assert!(!sc(&format!("{jwt}=x; Secure")).contains("eyJzdWIi"));
+        let body = redact_body(&format!(
+            "x
+Set-Cookie: {jwt}=x; Secure
+y"
+        ));
+        assert!(!body.contains("eyJzdWIi"), "{body}");
     }
 
     #[test]
