@@ -9,7 +9,7 @@ cwe = "CWE-693"
 method = "GET"
 path = "/"
 check = "csp_script_unsafe_inline"
-criterion = "Es un problema si no hay Content-Security-Policy, o si no restringe scripts, o si la directiva que manda permite 'unsafe-inline' o 'unsafe-eval'. Manda la primera presente de script-src-elem, script-src-attr (inline en atributos), script-src, default-src; con varias políticas, solo si todas lo permiten. Un nonce, hash o 'strict-dynamic' anulan 'unsafe-inline', no 'unsafe-eval'."
+criterion = "Es un problema si no hay CSP, si no restringe scripts o si una capacidad queda permitida: inline en elementos (manda la primera de script-src-elem, script-src, default-src), inline en atributos (script-src-attr, script-src, default-src) o eval (script-src, default-src). Con varias políticas, solo si todas la permiten. Un nonce, hash o 'strict-dynamic' anulan 'unsafe-inline', no 'unsafe-eval'."
 fix = "Definir Content-Security-Policy sin 'unsafe-inline' ni 'unsafe-eval' en script-src o default-src. Utilizar hashes SHA-256 o nonces para scripts embebidos legítimos."
 reference = "https://developer.mozilla.org/es/docs/Web/HTTP/Headers/Content-Security-Policy/script-src"
 
