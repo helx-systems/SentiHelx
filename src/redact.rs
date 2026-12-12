@@ -138,7 +138,10 @@ fn mask_set_cookie(v: &str) -> String {
             }
             Some((k, val)) => {
                 let attr = k.trim().to_ascii_lowercase();
-                if ["path", "domain", "expires"].contains(&attr.as_str()) {
+                // RFC 6265 §5.2.5-5.2.6: el navegador ignora el valor de un flag; sale solo el nombre.
+                if ["secure", "httponly", "partitioned"].contains(&attr.as_str()) {
+                    k.trim().to_string()
+                } else if ["path", "domain", "expires"].contains(&attr.as_str()) {
                     format!("{}={MASK}", k.trim())
                 } else if attr_value_ok(&attr, val.trim()) {
                     format!("{}={}", k.trim(), val.trim())
@@ -713,6 +716,12 @@ mod tests {
         );
         assert_eq!(sc("sid"), MASK);
         assert_eq!(sc("=x; Secure"), format!("{MASK}; Secure"));
+    }
+
+    #[test]
+    fn set_cookie_flag_with_value_keeps_only_the_name() {
+        let out = mask_set_cookie("a=1; HttpOnly=SECRETO; Secure=SECRETO; Partitioned=SECRETO");
+        assert_eq!(out, format!("a={MASK}; HttpOnly; Secure; Partitioned"));
     }
 
     #[test]

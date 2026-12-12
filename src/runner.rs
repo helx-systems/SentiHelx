@@ -851,12 +851,11 @@ fn cookie_verdict(lines: &[&str], https: bool) -> String {
             .filter(|n| redact::is_cookie_name(n))
             .unwrap_or(redact::MASK);
         let attrs: Vec<String> = parts.map(|a| a.trim().to_ascii_lowercase()).collect();
-        // Como la redacción: un flag es el segmento exacto (`HttpOnly=x` no cuenta); SameSite lleva valor.
+        // RFC 6265 §5.2: el atributo se reconoce por su nombre; el valor de `HttpOnly=x` se ignora.
         let has = |flag: &str| {
-            attrs.iter().any(|a| {
-                a == flag
-                    || (flag == "samesite" && a.split('=').next().is_some_and(|k| k.trim() == flag))
-            })
+            attrs
+                .iter()
+                .any(|a| a.split('=').next().is_some_and(|k| k.trim() == flag))
         };
         let exempt = CSRF_COOKIES.iter().any(|c| name.eq_ignore_ascii_case(c));
         let mut missing = Vec::new();
@@ -2981,12 +2980,13 @@ http_requests_total{user=\"u-secreto\"} 7
     }
 
     #[test]
-    fn cookie_verdict_un_flag_con_valor_no_cuenta_como_flag() {
-        // La redacción enmascara `HttpOnly=x`; el check debe ver lo mismo que el LLM.
+    fn cookie_verdict_un_flag_con_valor_cuenta_como_flag() {
+        // RFC 6265 §5.2.5-5.2.6: `HttpOnly=x` y `Secure=y` aplican; la redacción los muestra sin valor.
         assert_eq!(
             cookie_verdict(&["a=1; HttpOnly=x; Secure=y"], true),
-            "VULNERABLE: cookie 'a' sin HttpOnly ni Secure | SameSite ausente (solo informativo): 'a'"
+            "OK: 1 cookie(s) con HttpOnly y Secure | SameSite ausente (solo informativo): 'a'"
         );
+        assert!(cookie_verdict(&["a=1; HttpOnlyX; Secure"], true).starts_with("VULNERABLE"));
     }
 
     #[test]
