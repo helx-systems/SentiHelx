@@ -74,8 +74,8 @@ severity = "medium"
 cwe = "CWE-1004"
 method = "GET"
 path = "/"
-check = "cookie_flags"     # Set-Cookie sin HttpOnly o Secure; SameSite ausente solo se anota. Nunca registra valores
-fix = "Añadir las banderas HttpOnly (para prevenir acceso vía JavaScript) y Secure (para forzar transmisión solo sobre HTTPS) en toda cookie sensible de sesión o autenticación."
+check = "cookie_flags"     # Set-Cookie sin HttpOnly (salvo XSRF-TOKEN/csrftoken) o, solo en https, sin Secure; SameSite ausente solo se anota. Nunca registra valores
+fix = "Añadir las banderas HttpOnly (para prevenir acceso vía JavaScript) y Secure (para forzar transmisión solo sobre HTTPS, se exige solo si el target es https) en toda cookie sensible de sesión o autenticación. XSRF-TOKEN y csrftoken quedan exentas de HttpOnly porque el frontend debe leerlas."
 reference = "https://owasp.org/www-community/controls/SecureCookieAttribute"
 
 [[test]]

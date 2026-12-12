@@ -165,7 +165,7 @@ centinela eval --llm claude [--expected expected.toml] [--out eval.md]
 | `cors-reflected-credentials` | `cors` | High | Reflejo de origen ajeno o null con `Access-Control-Allow-Credentials: true` |
 | `auth-bypass-admin` | `auth` | Critical | Comparación de ruta `/admin` contra baseline aleatorio sin seguir redirecciones |
 | `idor-second-identity` | `idor` | Critical | Intento de acceso cruzado a recursos privados usando credenciales de otra identidad |
-| `cookies-flags` | `cookies` | Medium | `Set-Cookie` sin flags de protección `HttpOnly` o `Secure` |
+| `cookies-flags` | `cookies` | Medium | `Set-Cookie` sin `HttpOnly` (no se exige a `XSRF-TOKEN` ni `csrftoken`) o, solo si el target es https, sin `Secure`; sobre http anota `Secure no evaluable sobre http` |
 | `headers-security-basic` | `headers` | Low | Falta de `X-Content-Type-Options: nosniff`, `Referrer-Policy` o `X-Frame-Options`; en targets https, HSTS ausente o con `max-age` < 15552000 s; `Server` o `X-Powered-By` con número de versión |
 | `exposed-files` | `exposure` | High | Exposición pública de archivos sensibles (`/.git/HEAD`, `/.git/config`, `/.env`, `/.DS_Store`, `/backup.zip`) y de endpoints de depuración o docs (`/actuator/env`, `/openapi.json`, `/swagger.json`, `/api-docs`, `/metrics`, `/server-status`), solo con marcador de contenido |
 
@@ -174,6 +174,7 @@ centinela eval --llm claude [--expected expected.toml] [--out eval.md]
 centinela no promete cobertura total. Esto es lo que hoy no hace:
 
 - **Redacción de secretos de mejor esfuerzo.** Enmascara claves sensibles de JSON, formularios y URLs, `Bearer`, `Basic`, JWT, claves `AKIA`/`ASIA`, bloques `PRIVATE KEY` y las credenciales declaradas en `targets.toml`. En `Set-Cookie` quedan visibles el nombre de la cookie y los flags (`Secure`, `HttpOnly`, `SameSite`, `Max-Age`, `Priority`, `Partitioned`); el valor, `Path`, `Domain` y `Expires` salen como `[REDACTED]`. Un secreto con otro formato (token opaco sin prefijo, hex o base64 suelto, una cookie reflejada en HTML) pasa intacto. Revisa el reporte antes de compartirlo.
+- **`cookies-flags` y http.** Sobre un target http no evalúa `Secure` (lo anota como no evaluable): una cookie sin `Secure` en http no da hallazgo. Solo exime de `HttpOnly` a `XSRF-TOKEN` y `csrftoken` (nombre exacto, sin distinguir mayúsculas); otras cookies CSRF (`_csrf`, `csrf-token`) se siguen marcando.
 - **Claves PEM sin cierre.** Si el `-----END ... PRIVATE KEY-----` queda a más de 16 KiB de la cabecera, se enmascaran la cabecera y las líneas base64 que la siguen (saltando líneas en blanco y las cabeceras `Proc-Type:` y `DEK-Info:`). Una cabecera `Proc-Type:` o `DEK-Info:` malformada que contenga `-----` corta el enmascarado. Tras una cabecera de clave privada, una línea suelta de solo letras y dígitos también se enmascara.
 - **Fragmentos de URL.** Solo se enmascaran los pares cuya clave es sensible (`token`, `code`, `session`...). Un fragmento como `#frag=valor` sale tal cual.
 - **Credenciales en otras codificaciones.** Las credenciales de `targets.toml` se buscan en claro, `%`-codificadas y con escapes JSON (`\"` y `\/`), no en base64.
