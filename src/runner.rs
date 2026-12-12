@@ -837,21 +837,21 @@ fn cookie_verdict(lines: &[&str], https: bool) -> String {
     let mut insecure_http = false;
     for line in lines {
         let mut parts = line.split(';');
+        // Sin `=` válido el segmento es el valor de la cookie: nunca sale en la evidencia.
         let name = parts
             .next()
-            .and_then(|c| c.split('=').next())
-            .unwrap_or("")
-            .trim();
-        let attrs: Vec<String> = parts
-            .map(|a| {
-                a.split('=')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase()
+            .and_then(|c| c.split_once('='))
+            .map(|(n, _)| n.trim())
+            .filter(|n| redact::is_cookie_name(n))
+            .unwrap_or(redact::MASK);
+        let attrs: Vec<String> = parts.map(|a| a.trim().to_ascii_lowercase()).collect();
+        // Como la redacción: un flag es el segmento exacto (`HttpOnly=x` no cuenta); SameSite lleva valor.
+        let has = |flag: &str| {
+            attrs.iter().any(|a| {
+                a == flag
+                    || (flag == "samesite" && a.split('=').next().is_some_and(|k| k.trim() == flag))
             })
-            .collect();
-        let has = |flag: &str| attrs.iter().any(|a| a == flag);
+        };
         let exempt = CSRF_COOKIES.iter().any(|c| name.eq_ignore_ascii_case(c));
         let mut missing = Vec::new();
         if !has("httponly") {
@@ -2955,6 +2955,30 @@ http_requests_total{user=\"u-secreto\"} 7
         let fx = spawn(|_| reply(200, &[("Set-Cookie", "c=v; Secure; SameSite=Strict")], "ok"));
         let f = run_one("cookie_flags", "GET", "path = \"/\"", &fx, None);
         assert_eq!(f.evidence, "VULNERABLE: cookie 'c' sin HttpOnly");
+    }
+
+    #[test]
+    fn cookie_verdict_no_publica_el_valor_de_una_cookie_sin_nombre() {
+        for raw in [
+            "SECRETO; Path=/",
+            "SECRETO",
+            "a b=SECRETO; Secure",
+            "=SECRETO",
+        ] {
+            let v = cookie_verdict(&[raw], true);
+            assert!(!v.contains("SECRETO"), "{raw:?} -> {v}");
+        }
+        assert!(cookie_verdict(&["SECRETO; Path=/"], true)
+            .starts_with("VULNERABLE: cookie '[REDACTED]'"));
+    }
+
+    #[test]
+    fn cookie_verdict_un_flag_con_valor_no_cuenta_como_flag() {
+        // La redacción enmascara `HttpOnly=x`; el check debe ver lo mismo que el LLM.
+        assert_eq!(
+            cookie_verdict(&["a=1; HttpOnly=x; Secure=y"], true),
+            "VULNERABLE: cookie 'a' sin HttpOnly ni Secure | SameSite ausente (solo informativo): 'a'"
+        );
     }
 
     #[test]

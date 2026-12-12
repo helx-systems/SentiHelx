@@ -95,7 +95,7 @@ pub fn redact_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
 }
 
 /// Nombre de cookie válido (token RFC 6265 sin `=`); otro nombre se enmascara entero (fail-closed).
-fn is_cookie_name(n: &str) -> bool {
+pub(crate) fn is_cookie_name(n: &str) -> bool {
     !n.is_empty()
         && n.bytes()
             .all(|c| c.is_ascii_graphic() && !b"()<>@,;:\\\"/[]?={}".contains(&c))
