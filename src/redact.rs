@@ -82,6 +82,8 @@ pub fn redact_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
             let value = if k_clean.eq_ignore_ascii_case("access-control-allow-credentials") {
                 // El nombre contiene `credential`: se exime del enmascarado por nombre, no del valor.
                 mask_secrets(&v_clean)
+            } else if k_clean.eq_ignore_ascii_case("set-cookie") {
+                mask_set_cookie(&v_clean)
             } else if is_sensitive(&k_clean) {
                 MASK.to_string()
             } else {
@@ -90,6 +92,67 @@ pub fn redact_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
             (k.clone(), value)
         })
         .collect()
+}
+
+/// Nombre de cookie válido (token RFC 6265 sin `=`); otro nombre se enmascara entero (fail-closed).
+fn is_cookie_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.bytes()
+            .all(|c| c.is_ascii_graphic() && !b"()<>@,;:\\\"/[]?={}".contains(&c))
+}
+
+/// Valor de atributo de vocabulario cerrado (el único que sale en claro).
+fn attr_value_ok(attr: &str, v: &str) -> bool {
+    match attr {
+        "samesite" => ["strict", "lax", "none"]
+            .iter()
+            .any(|x| v.eq_ignore_ascii_case(x)),
+        "priority" => ["low", "medium", "high"]
+            .iter()
+            .any(|x| v.eq_ignore_ascii_case(x)),
+        "max-age" => {
+            let d = v.strip_prefix('-').unwrap_or(v);
+            !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit())
+        }
+        _ => false,
+    }
+}
+
+/// `Set-Cookie` con nombre y atributos de vocabulario cerrado en claro; todo lo demás (valor de la
+/// cookie, `Path`/`Domain`/`Expires`, segmentos desconocidos) sale como `[REDACTED]`.
+/// Parte por `;` sin tratar comillas ni comas, como el navegador: un segmento raro se enmascara.
+fn mask_set_cookie(v: &str) -> String {
+    let mut parts = v.split(';').map(str::trim);
+    let first = match parts.next().and_then(|s| s.split_once('=')) {
+        Some((name, _)) if is_cookie_name(name.trim()) => format!("{}={MASK}", name.trim()),
+        _ => MASK.to_string(),
+    };
+    let rest = parts
+        .filter(|s| !s.is_empty())
+        .map(|seg| match seg.split_once('=') {
+            None if ["secure", "httponly", "partitioned"]
+                .iter()
+                .any(|f| seg.eq_ignore_ascii_case(f)) =>
+            {
+                seg.to_string()
+            }
+            Some((k, val)) => {
+                let attr = k.trim().to_ascii_lowercase();
+                if ["path", "domain", "expires"].contains(&attr.as_str()) {
+                    format!("{}={MASK}", k.trim())
+                } else if attr_value_ok(&attr, val.trim()) {
+                    format!("{}={}", k.trim(), val.trim())
+                } else {
+                    MASK.to_string()
+                }
+            }
+            None => MASK.to_string(),
+        });
+    let out = std::iter::once(first)
+        .chain(rest)
+        .collect::<Vec<_>>()
+        .join("; ");
+    scan_secrets(&out)
 }
 
 fn is_url_end(c: u8) -> bool {
@@ -517,7 +580,14 @@ fn scan_secrets(text: &str) -> String {
             last = i;
         } else if let Some((keep, end)) = labeled(&b[i..], &b[..i]) {
             out.push_str(&text[last..i + keep]);
-            out.push_str(MASK);
+            if text[i..i + keep]
+                .get(..11)
+                .is_some_and(|l| l.eq_ignore_ascii_case("set-cookie:"))
+            {
+                out.push_str(&mask_set_cookie(&text[i + keep..i + end]));
+            } else {
+                out.push_str(MASK);
+            }
             i += end;
             last = i;
         } else {
@@ -625,6 +695,85 @@ mod tests {
 
     const SECRET: &str = "S3CR3T-VALUE-123";
 
+    fn sc(v: &str) -> String {
+        redact_headers(&[("Set-Cookie".to_string(), v.to_string())])
+            .remove(0)
+            .1
+    }
+
+    #[test]
+    fn set_cookie_keeps_name_and_closed_vocabulary() {
+        assert_eq!(
+            sc("sid=SECRETO; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=60; Priority=High; Partitioned"),
+            format!("sid={MASK}; Path={MASK}; HttpOnly; Secure; SameSite=Lax; Max-Age=60; Priority=High; Partitioned")
+        );
+        assert_eq!(
+            sc("a=1; samesite=STRICT; httponly"),
+            format!("a={MASK}; samesite=STRICT; httponly")
+        );
+        assert_eq!(sc("sid"), MASK);
+        assert_eq!(sc("=x; Secure"), format!("{MASK}; Secure"));
+    }
+
+    #[test]
+    fn set_cookie_canaries_never_leak() {
+        for (raw, canary) in [
+            ("a=SECRETO; Path=/", "SECRETO"),
+            ("a;b=SECRETO", "SECRETO"),
+            ("a=1; x\"y;z\"SECRETO", "SECRETO"),
+            ("a=b=SECRETO", "SECRETO"),
+            ("a=\"SECRETO; Secure", "SECRETO"),
+            ("a=1; b=SECRETO; HttpOnly", "SECRETO"),
+            ("a=1; HttpOnly=SECRETO", "SECRETO"),
+            ("a=1; Secure=SECRETO", "SECRETO"),
+            ("a=1; SECRETO-HttpOnly", "SECRETO"),
+            ("a=1; Path=/, b=SECRETO", "SECRETO"),
+            (
+                "a=1; Expires=Thu, 01 Jan 2030 00:00:00 GMT, b=SECRETO",
+                "SECRETO",
+            ),
+            ("a=1; Path=/reset/SECRETO", "SECRETO"),
+            ("a=1; Domain=SECRETO.test", "SECRETO"),
+            ("a=1; SameSite=Lax, b=SECRETO", "SECRETO"),
+            ("a=1; Max-Age=60SECRETO", "SECRETO"),
+            ("a=1; Priority=SECRETO", "SECRETO"),
+            ("a b=SECRETO", "SECRETO"),
+            ("a=1, b=SECRETO; Secure", "b=SECRETO"),
+        ] {
+            assert!(!sc(raw).contains(canary), "header {raw:?} -> {}", sc(raw));
+            let body = redact_body(&format!(
+                "HTTP/1.1 200
+Set-Cookie: {raw}
+fin"
+            ));
+            assert!(!body.contains(canary), "body {raw:?} -> {body}");
+        }
+    }
+
+    #[test]
+    fn set_cookie_in_body_keeps_attributes_and_request_cookie_stays_masked() {
+        assert_eq!(
+            redact_body(
+                "x
+set-cookie: s=1; HttpOnly; SameSite=None
+y"
+            ),
+            format!(
+                "x
+set-cookie: s={MASK}; HttpOnly; SameSite=None
+y"
+            )
+        );
+        assert_eq!(
+            redact_body("cookie: s=1; HttpOnly"),
+            format!("cookie: {MASK}")
+        );
+        assert_eq!(
+            redact_headers(&[("Cookie".to_string(), "s=1; HttpOnly".to_string())])[0].1,
+            MASK
+        );
+    }
+
     #[test]
     fn redact_headers_masks_secret_header_values() {
         let headers = vec![
@@ -638,7 +787,7 @@ mod tests {
         let expected: Vec<(String, String)> = [
             ("Authorization", MASK),
             ("Cookie", MASK),
-            ("Set-Cookie", MASK),
+            ("Set-Cookie", "sid=[REDACTED]; Path=[REDACTED]"),
             ("X-Api-Key", MASK),
             ("Content-Type", "application/json"),
         ]
@@ -792,7 +941,7 @@ mod tests {
     fn mask_secrets_cookie_lines() {
         assert_eq!(
             redact_body("HTTP/1.1 200\nSet-Cookie: sid=abc; Path=/\nX: y"),
-            format!("HTTP/1.1 200\nSet-Cookie: {MASK}\nX: y")
+            format!("HTTP/1.1 200\nSet-Cookie: sid={MASK}; Path={MASK}\nX: y")
         );
         assert_eq!(redact_body("cookie: a=1; b=2"), format!("cookie: {MASK}"));
     }
@@ -1015,7 +1164,7 @@ despues de la clave",
         assert_eq!(redact_body(html), html);
         assert_eq!(
             redact_body("ok\n  Set-Cookie: sid=S; Path=/\nfin"),
-            format!("ok\n  Set-Cookie: {MASK}\nfin")
+            format!("ok\n  Set-Cookie: sid={MASK}; Path={MASK}\nfin")
         );
     }
 
