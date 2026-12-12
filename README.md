@@ -88,7 +88,7 @@ centinela scan --target http://127.0.0.1:3000 [--dry-run] [--yes]
 
 ## Triaje LLM (cualquier modelo)
 
-El LLM solo etiqueta (`confirmed` / `likely_fp` / `needs_review`); la severidad sale del catálogo. Elige un backend (`--llm`, `--llm-cmd` y `--llm-url` son excluyentes):
+El LLM solo etiqueta (`confirmed` / `likely_fp` / `needs_review`); la severidad sale del catálogo. Cada hallazgo viaja con el `criterion` de su prueba en `catalog.toml` (la condición que la hace vulnerable y lo que se omite a propósito, escrita por el operador), pero nunca con el veredicto del check (`Finding.evidence`): el LLM juzga la evidencia contra el criterio. Una prueba habilitada sin `criterion` hace fallar la carga del catálogo (exit 1); el valor no puede estar vacío, tener más de 400 bytes, controles ni llaves. Se etiqueta `confirmed` si la evidencia cumple el criterio, aunque el problema parezca menor. Elige un backend (`--llm`, `--llm-cmd` y `--llm-url` son excluyentes):
 
 **Preset seguro** (`--llm` o env `CENTINELA_LLM`): expande a la invocación de solo texto, sin herramientas. Recomendado.
 
@@ -145,10 +145,10 @@ report = "reporte.md"
 
 ## Evaluación del triaje (`centinela eval`)
 
-Mide precisión y recall del triaje LLM contra un baseline heurístico ("la evidencia empieza por `VULNERABLE`": una evidencia `OK ... VULNERABLE` no cuenta como confirmada) sobre un holdout de verdad conocida. No usa `targets.toml` ni pide confirmación; exige un LLM (mismos flags que `scan`).
+Mide precisión y recall del triaje LLM contra un baseline heurístico ("la evidencia empieza por `VULNERABLE`": una evidencia `OK ... VULNERABLE` no cuenta como confirmada) sobre un holdout de verdad conocida. No usa `targets.toml` ni pide confirmación; exige un LLM (mismos flags que `scan`) y el catálogo (`--catalog`, con la misma resolución que `scan`: flag, `CENTINELA_CATALOG`, `[paths]` o `catalog.toml`), del que salen los criterios. Sin catálogo falla con exit 1; las filas cuyo `test_id` no está en él van sin criterio.
 
 ```
-centinela eval --llm claude [--expected expected.toml] [--out eval.md]
+centinela eval --llm claude [--expected expected.toml] [--catalog catalog.toml] [--out eval.md]
 ```
 
 - `expected.toml` (fuera de git) lleva por `[[entry]]`: `id`, `split` (`calibration`|`holdout`), `truth` (`confirmed`|`likely_fp`, etiquetada a mano, no por el LLM) y el snapshot ya redactado del hallazgo: `test_id`, `category`, `request`, `response`, `evidence`. Campos desconocidos se rechazan. Formato de referencia con datos SINTÉTICOS: `expected.example.toml`.

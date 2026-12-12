@@ -9,6 +9,7 @@ mod settings;
 mod triage;
 mod types;
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -84,6 +85,9 @@ enum Command {
 struct EvalArgs {
     #[arg(long, default_value = "expected.toml")]
     expected: PathBuf,
+    /// Catálogo del que salen los criterios (mismo default que `scan`: `catalog.toml`, env CENTINELA_CATALOG o [paths])
+    #[arg(long)]
+    catalog: Option<PathBuf>,
     /// Además de stdout, escribe el reporte (atómico) en esta ruta
     #[arg(long)]
     out: Option<PathBuf>,
@@ -204,6 +208,28 @@ fn check_env_vars() -> Result<(), CliError> {
     Ok(())
 }
 
+/// Ruta del catálogo, compartida por `scan` y `eval`: flag > CENTINELA_CATALOG > [paths] > `catalog.toml`.
+fn catalog_path_of(flag: &Option<PathBuf>, file: &settings::FileConfig) -> PathBuf {
+    settings::resolve_path(
+        flag.as_deref(),
+        "CENTINELA_CATALOG",
+        &env_var,
+        file.paths.as_ref().and_then(|p| p.catalog.as_deref()),
+        "catalog.toml",
+    )
+}
+
+fn read_catalog(path: &std::path::Path) -> Result<Catalog, CliError> {
+    let src = std::fs::read_to_string(path).map_err(|e| {
+        CliError::new(
+            EXIT_CONFIG,
+            format!("no se pudo leer {}: {e}", path.display()),
+        )
+    })?;
+    config::load_catalog(&src)
+        .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", path.display())))
+}
+
 fn config_err(e: impl fmt::Display) -> CliError {
     CliError::new(EXIT_CONFIG, e)
 }
@@ -296,12 +322,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         from_file.and_then(|p| p.targets.as_ref()),
         "targets.toml",
     );
-    let catalog_path = path_of(
-        &args.catalog,
-        "CENTINELA_CATALOG",
-        from_file.and_then(|p| p.catalog.as_ref()),
-        "catalog.toml",
-    );
+    let catalog_path = catalog_path_of(&args.catalog, &file);
     let report_path = path_of(
         &args.report,
         "CENTINELA_REPORT",
@@ -352,14 +373,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         .transpose()
         .map_err(|e: baseline::BaselineError| config_err(e))?;
 
-    let catalog_src = std::fs::read_to_string(&catalog_path).map_err(|e| {
-        CliError::new(
-            EXIT_CONFIG,
-            format!("no se pudo leer {}: {e}", catalog_path.display()),
-        )
-    })?;
-    let catalog: Catalog = config::load_catalog(&catalog_src)
-        .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", catalog_path.display())))?;
+    let catalog = read_catalog(&catalog_path)?;
 
     config::validate_path_overrides(target, &catalog)
         .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?;
@@ -400,7 +414,8 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         .as_ref()
         .map(|b| b.compare(&findings, &fingerprint));
     #[allow(unused_mut)] // solo se muta en debug (hook de test)
-    let (mut outcome, llm_failure) = triage_findings(&findings, backend.as_ref());
+    let (mut outcome, llm_failure) =
+        triage_findings(&findings, backend.as_ref(), &catalog.criteria());
     if is_interrupted() {
         return Err(CliError::new(
             EXIT_INTERRUPTED as u8,
@@ -533,15 +548,17 @@ fn run_eval(args: &EvalArgs) -> Result<(), CliError> {
             "eval requiere un LLM: usa --llm, --llm-cmd o --llm-url con --llm-model (o [llm] en centinela.toml)",
         )
     })?;
+    let criteria = read_catalog(&catalog_path_of(&args.catalog, &file))?.criteria();
     println!("LLM: {}", backend.describe());
     println!("Evaluando el holdout con 1 llamada al LLM...");
-    let evaluation = eval::run(&fixture, Some(&backend), llm_timeout()).map_err(|e| match e {
-        eval::EvalError::Llm(llm::LlmError::Interrupted) => {
-            CliError::new(EXIT_INTERRUPTED as u8, "Interrumpido por Ctrl+C")
-        }
-        eval::EvalError::Triage(te) => CliError::new(te.exit_code() as u8, te),
-        other => CliError::new(EXIT_CONFIG, other),
-    })?;
+    let evaluation =
+        eval::run(&fixture, Some(&backend), &criteria, llm_timeout()).map_err(|e| match e {
+            eval::EvalError::Llm(llm::LlmError::Interrupted) => {
+                CliError::new(EXIT_INTERRUPTED as u8, "Interrumpido por Ctrl+C")
+            }
+            eval::EvalError::Triage(te) => CliError::new(te.exit_code() as u8, te),
+            other => CliError::new(EXIT_CONFIG, other),
+        })?;
     let report = eval::render(&evaluation).map_err(|e| CliError::new(EXIT_CONFIG, e))?;
     if let Some(path) = &args.out {
         AtomicFileWriter { path: path.clone() }
@@ -686,8 +703,9 @@ fn print_progress(f: &Finding, total: usize) {
 fn triage_findings(
     findings: &[Finding],
     backend: Option<&Backend>,
+    criteria: &HashMap<String, String>,
 ) -> (triage::MergeOutcome, Option<String>) {
-    let request = triage::build_request(findings);
+    let request = triage::build_request(findings, criteria);
     let sendable = findings.iter().any(|f| f.status == Status::Ran);
     if !sendable {
         return (triage::merge(findings, Ok(vec![])), None);

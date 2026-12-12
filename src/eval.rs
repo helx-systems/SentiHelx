@@ -6,7 +6,7 @@
 //! (el LLM no afirmó el problema). Toda cifra se publica con su intervalo de Clopper-Pearson 95%.
 //! Reutiliza el triaje de `scan` (`build_request`, `call_triage`, `parse_llm_response`, `merge`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -191,6 +191,7 @@ pub fn prompt_hash() -> String {
 pub fn run(
     fixture: &Fixture,
     backend: Option<&Backend>,
+    criteria: &HashMap<String, String>,
     timeout: Duration,
 ) -> Result<Evaluation, EvalError> {
     let findings: Vec<Finding> = fixture
@@ -199,7 +200,7 @@ pub fn run(
         .enumerate()
         .map(|(i, e)| synthetic_finding(e, i))
         .collect();
-    let request = triage::build_request(&findings);
+    let request = triage::build_request(&findings, criteria);
     let text = llm::call_triage(backend, &request, timeout).map_err(EvalError::Llm)?;
     let parsed = triage::parse_llm_response(&text).map_err(EvalError::Triage)?;
     #[allow(unused_mut)]
@@ -439,7 +440,7 @@ mod tests {
     #[test]
     fn run_without_backend_fails_before_any_figure() {
         let f = load(&fixture_src(20, 0)).unwrap();
-        let e = run(&f, None, Duration::from_secs(1)).unwrap_err();
+        let e = run(&f, None, &HashMap::new(), Duration::from_secs(1)).unwrap_err();
         assert!(matches!(e, EvalError::Llm(LlmError::NotConfigured)));
     }
 

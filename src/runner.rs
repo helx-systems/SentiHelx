@@ -1211,7 +1211,7 @@ mod tests {
 
     fn catalog(check: &str, method: &str, path_line: &str) -> Catalog {
         load_catalog(&format!(
-            "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"high\"\nmethod = \"{method}\"\n{path_line}\ncheck = \"{check}\"\n"
+            "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"high\"\nmethod = \"{method}\"\n{path_line}\ncheck = \"{check}\"\ncriterion = \"x\"\n"
         ))
         .unwrap()
     }
@@ -1663,7 +1663,7 @@ mod tests {
     #[test]
     fn runner_override_en_prueba_con_path_y_path_template_sustituye_lo_que_el_check_lee() {
         let cat = load_catalog(
-            "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"low\"\nmethod = \"GET\"\npath = \"/old\"\npath_template = \"/unused/{id}\"\ncheck = \"security_headers\"\n",
+            "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"low\"\nmethod = \"GET\"\npath = \"/old\"\npath_template = \"/unused/{id}\"\ncheck = \"security_headers\"\ncriterion = \"x\"\n",
         )
         .unwrap();
         let (fx, seen) = recording(&[]);
@@ -1790,8 +1790,8 @@ mod tests {
         });
         let t = target(format!("http://{}", hang.addr), None);
         let cat = load_catalog(
-            "[[test]]\nid=\"a\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/\"\ncheck=\"csp_script_unsafe_inline\"\n\
-             [[test]]\nid=\"b\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/x\"\ncheck=\"csp_script_unsafe_inline\"\n",
+            "[[test]]\nid=\"a\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/\"\ncheck=\"csp_script_unsafe_inline\"\ncriterion = \"x\"\n\
+             [[test]]\nid=\"b\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/x\"\ncheck=\"csp_script_unsafe_inline\"\ncriterion = \"x\"\n",
         )
         .unwrap();
         let out = run_with_timeout(
@@ -2639,10 +2639,10 @@ http_requests_total{user=\"u-secreto\"} 7
         });
         let t = target(format!("http://{}", hang.addr), None);
         let cat = load_catalog(
-            "[[test]]\nid=\"a\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/\"\ncheck=\"csp_script_unsafe_inline\"\n\
-             [[test]]\nid=\"b\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/x\"\ncheck=\"csp_script_unsafe_inline\"\n\
-             [[test]]\nid=\"c\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/\"\ncheck=\"cookie_flags\"\nenabled=false\nreason=\"apagada\"\n\
-             [[test]]\nid=\"d\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath_template=\"/r/{id}\"\ncheck=\"idor_cross_identity\"\n",
+            "[[test]]\nid=\"a\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/\"\ncheck=\"csp_script_unsafe_inline\"\ncriterion = \"x\"\n\
+             [[test]]\nid=\"b\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/x\"\ncheck=\"csp_script_unsafe_inline\"\ncriterion = \"x\"\n\
+             [[test]]\nid=\"c\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/\"\ncheck=\"cookie_flags\"\ncriterion = \"x\"\nenabled=false\nreason=\"apagada\"\n\
+             [[test]]\nid=\"d\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath_template=\"/r/{id}\"\ncheck=\"idor_cross_identity\"\ncriterion = \"x\"\n",
         )
         .unwrap();
         let mut seen: Vec<(String, usize)> = Vec::new();
@@ -2672,7 +2672,7 @@ http_requests_total{user=\"u-secreto\"} 7
         let t = target(format!("http://{}", fx.addr), None);
         let src: String = ["a", "b", "c"]
             .iter()
-            .map(|id| format!("[[test]]\nid=\"{id}\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/\"\ncheck=\"csp_script_unsafe_inline\"\n"))
+            .map(|id| format!("[[test]]\nid=\"{id}\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/\"\ncheck=\"csp_script_unsafe_inline\"\ncriterion = \"x\"\n"))
             .collect();
         let cat = load_catalog(&src).unwrap();
         let mut hits_at_callback = Vec::new();
@@ -2711,8 +2711,8 @@ http_requests_total{user=\"u-secreto\"} 7
         }; // el listener se suelta: nadie escucha en ese puerto
         let t = target(format!("http://{addr}"), Some(auth(None)));
         let cat = load_catalog(
-            "[[test]]\nid=\"a\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/\"\ncheck=\"csp_script_unsafe_inline\"\n\
-             [[test]]\nid=\"b\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath_template=\"/r/{id}\"\ncheck=\"idor_cross_identity\"\n",
+            "[[test]]\nid=\"a\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/\"\ncheck=\"csp_script_unsafe_inline\"\ncriterion = \"x\"\n\
+             [[test]]\nid=\"b\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath_template=\"/r/{id}\"\ncheck=\"idor_cross_identity\"\ncriterion = \"x\"\n",
         )
         .unwrap();
         let out = run(&cat, &t, addr, NOW, &mut |_| {});
