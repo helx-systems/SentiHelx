@@ -761,7 +761,13 @@ impl<'a> Ctx<'a> {
                 Err(stop) => return Err(stop),
             };
             let distinct = !baseline.is_2xx() || r.body != baseline.body;
-            if r.is_2xx() && distinct && has_marker(rel, &r.body) {
+            let marked = has_marker(rel, &r.body);
+            // Hecho observable (sin body) para quien lea el log; no es el veredicto.
+            log.response.push_str(&format!(
+                "marcador de {rel}: {}\n\n",
+                if marked { "presente" } else { "ausente" }
+            ));
+            if r.is_2xx() && distinct && marked {
                 let marker = if rel == GIT_HEAD && !r.body.trim_start().starts_with("ref: ") {
                     if r.body.trim().len() == 64 {
                         "64 hex"
@@ -2173,6 +2179,8 @@ mod tests {
             assert!(!dump.contains(secreto), "{secreto} en {dump}");
         }
         assert!(f.response.contains("body omitido"));
+        assert!(f.response.contains("marcador de /.git/HEAD: presente"));
+        assert!(f.response.contains("marcador de /metrics: ausente"));
     }
 
     #[test]
