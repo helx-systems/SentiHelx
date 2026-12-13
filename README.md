@@ -188,6 +188,19 @@ centinela no promete cobertura total. Esto es lo que hoy no hace:
 - **`--baseline` compara por id de prueba.** Dos corridas con catálogos distintos solo comparan los ids que comparten; una prueba renombrada cuenta como nueva y su versión anterior como `sin comparar`. Compara solo dos corridas y no mira el contenido del hallazgo: si el mismo id sigue vulnerable por otra causa, sale `sigue`. La URL se compara en su forma redactada, así que dos URL que difieren solo en un secreto de query se consideran el mismo target. Un `--fail-on` que mire solo hallazgos nuevos no existe.
 - **En SARIF lo arreglado no aparece.** El SARIF solo trae vulnerables (con `baselineState` `new` o `unchanged`); lo arreglado y lo que quedó sin comparar se ven en el Markdown y el JSON.
 
+## Desarrollo y pruebas
+
+```bash
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+```
+
+- `tests/cli.rs` corre el binario real contra un target y un LLM fixture en `127.0.0.1`; los de `viewer` se describen en Uso.
+- **Ctrl+C real** (`cargo test --test cli sigint`): solo en Unix, con `SIGINT` y exit 130 sin reporte. En Windows no hay test: mandar `CTRL_C_EVENT` a un hijo exige Win32 (`GenerateConsoleCtrlEvent`) y un crate o `unsafe` (#7).
+- **Procesos colgados:** el test del LLM que no responde lanza un nieto acotado sin PowerShell (en Windows, `ping`) y comprueba que no queda vivo tras el timeout (#32).
+- **Mutaciones** para comprobar que un test puede fallar: compílalas con otro `CARGO_TARGET_DIR` (o `cargo clean -p centinela` después); con el mismo target cargo reutiliza el binario mutado y los resultados salen falsos.
+
 ## Nombre y versionado
 
 - **Binario y producto**: `centinela` (CLI ejecutable `centinela scan`, `centinela eval`).
