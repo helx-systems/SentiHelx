@@ -2,7 +2,7 @@
 //! (specs/02_TRD.md §2, specs/05_BACKEND_SCHEMA.md §3, specs/06_GATES.md G3.1-G3.3).
 //! Sin HTTP aquí: el cliente del LLM llega en una tarea posterior.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use serde_json::json;
@@ -204,16 +204,20 @@ pub fn merge(findings: &[Finding], llm: Result<Vec<LlmVerdict>, LlmFailure>) -> 
 }
 
 /// JSON del contrato §3 con solo los Findings `Ran`, sin `severity`.
-pub fn build_request(findings: &[Finding]) -> String {
+pub fn build_request(findings: &[Finding], criteria: &HashMap<String, String>) -> String {
     let items: Vec<_> = sendable(findings)
         .into_iter()
         .map(|f| {
-            json!({
+            let mut item = json!({
                 "id": f.id,
                 "test_id": f.test_id,
                 "category": f.category,
                 "evidence": { "request": f.request, "response": f.response },
-            })
+            });
+            if let Some(c) = criteria.get(&f.test_id) {
+                item["criterion"] = json!(c);
+            }
+            item
         })
         .collect();
     json!({ "findings": items }).to_string()
@@ -519,13 +523,27 @@ mod tests {
     }
 
     #[test]
+    fn triage_build_request_sends_criterion_only_when_the_catalog_has_it() {
+        let mut con = ran(1);
+        con.evidence = "VULNERABLE: EVIDENCIA-DEL-CHECK".into();
+        let sin = ran(2);
+        let criteria = HashMap::from([("prueba-1".to_string(), "CRITERIO-1".to_string())]);
+        let body = build_request(&[con, sin], &criteria);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["findings"][0]["criterion"], "CRITERIO-1");
+        assert!(parsed["findings"][1].get("criterion").is_none());
+        // El veredicto del check (Finding.evidence) nunca viaja: el eval mediria una copia.
+        assert!(!body.contains("EVIDENCIA-DEL-CHECK"), "{body}");
+    }
+
+    #[test]
     fn triage_build_request_excludes_not_run_and_severity() {
         let findings = vec![
             ran(1),
             finding(2, Status::NotRun("sin credencial".into())),
             ran(3),
         ];
-        let body = build_request(&findings);
+        let body = build_request(&findings, &HashMap::new());
         assert!(!body.contains("severity"));
         assert!(!body.contains("prueba-2#1"));
         assert!(body.contains("prueba-1#1") && body.contains("prueba-3#1"));

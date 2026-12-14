@@ -960,6 +960,11 @@ impl EvalEnv {
             .filter(|b| keep(b.lines().nth(1).unwrap()))
             .collect();
         std::fs::write(dir.path().join("expected.toml"), body).unwrap();
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("catalog.toml"),
+            dir.path().join("catalog.toml"),
+        )
+        .unwrap();
         Self { dir }
     }
 
@@ -1001,7 +1006,7 @@ fn eval_llm_response() -> String {
 
 #[test]
 fn eval_valid_fixture_reports_both_figures_with_intervals_and_hash() {
-    // Sin targets.toml ni catalog.toml en el directorio: eval no los pide.
+    // Sin targets.toml en el directorio: eval no lo pide. El catálogo sí (de ahí salen los criterios).
     let env = EvalEnv::new(|_| true);
     let cmd = env.cmd_printing(&eval_llm_response());
     let outp = env.dir.path().join("eval.md");
@@ -1022,6 +1027,10 @@ fn eval_valid_fixture_reports_both_figures_with_intervals_and_hash() {
     assert!(s.contains("ej-c01"), "calibration se lista aparte: {s}");
     let file = std::fs::read_to_string(&outp).unwrap();
     assert!(file.contains(hash) && file.contains("[0.5550, 0.9975]"));
+    assert!(
+        s.contains("filas con criterio; hash SHA-256 de los pares"),
+        "{s}"
+    );
 }
 
 #[test]
@@ -1079,6 +1088,59 @@ fn eval_without_llm_is_a_usage_error() {
     let o = env.eval(&[]);
     assert_eq!(code(&o), 1);
     assert!(err(&o).contains("eval requiere un LLM"), "{}", err(&o));
+}
+
+#[test]
+fn eval_without_catalog_exits_1_and_never_calls_the_llm() {
+    let env = EvalEnv::new(|_| true);
+    std::fs::remove_file(env.dir.path().join("catalog.toml")).unwrap();
+    let cmd = env.cmd_printing(&eval_llm_response());
+    let o = env.eval(&["--llm-cmd", &cmd]);
+    assert_eq!(code(&o), 1, "{}{}", out(&o), err(&o));
+    assert!(err(&o).contains("catalog.toml"), "{}", err(&o));
+    assert!(!out(&o).contains("Evaluando"), "{}", out(&o));
+}
+
+#[test]
+fn eval_catalog_flag_reads_that_catalog_and_sends_its_criteria() {
+    let env = EvalEnv::new(|_| true);
+    std::fs::remove_file(env.dir.path().join("catalog.toml")).unwrap();
+    let cat = env.dir.path().join("otro.toml");
+    // ej-h01 es el test_id del ejemplo sintético; el criterio llega al LLM en el stdin.
+    let src = std::fs::read_to_string(env.dir.path().join("expected.toml")).unwrap();
+    let test_id = src
+        .lines()
+        .find_map(|l| l.strip_prefix("test_id = "))
+        .unwrap()
+        .trim_matches('"')
+        .to_string();
+    std::fs::write(
+        &cat,
+        format!(
+            "[[test]]\nid = \"{test_id}\"\ncategory = \"c\"\nseverity = \"low\"\nmethod = \"GET\"\npath = \"/\"\ncheck = \"security_headers\"\ncriterion = \"CRITERIO-CANARIO-45\"\n"
+        ),
+    )
+    .unwrap();
+    let dump = env.dir.path().join("stdin.txt");
+    let llm = env.dir.path().join("llm_resp.txt");
+    std::fs::write(&llm, eval_llm_response()).unwrap();
+    let cmd = if cfg!(windows) {
+        format!(
+            "findstr \"^\" > \"{}\" & type \"{}\"",
+            dump.display(),
+            llm.display()
+        )
+    } else {
+        format!(
+            "tee \"{}\" > /dev/null; cat \"{}\"",
+            dump.display(),
+            llm.display()
+        )
+    };
+    let o = env.eval(&["--llm-cmd", &cmd, "--catalog", cat.to_str().unwrap()]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    let sent = std::fs::read_to_string(&dump).unwrap();
+    assert!(sent.contains("CRITERIO-CANARIO-45"), "{sent}");
 }
 
 #[test]
@@ -2264,7 +2326,7 @@ fn override_on_a_test_with_both_path_and_path_template_prints_what_the_check_rea
     let env = Env::new(t.port, false);
     std::fs::write(
         env.dir.path().join("catalog.toml"),
-        "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"low\"\nmethod = \"GET\"\npath = \"/old\"\npath_template = \"/unused/{id}\"\ncheck = \"security_headers\"\n",
+        "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"low\"\nmethod = \"GET\"\npath = \"/old\"\npath_template = \"/unused/{id}\"\ncheck = \"security_headers\"\ncriterion = \"x\"\n",
     )
     .unwrap();
     add_paths(&env, "t = \"/new\"");

@@ -681,55 +681,8 @@ impl<'a> Ctx<'a> {
     /// Solo nombres y flags de cada `Set-Cookie`: el valor nunca sale de esta función.
     fn cookie_flags(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
         let r = self.exec(log, &t.method, path_of(t)?, vec![])?;
-        let mut weak = Vec::new();
-        let mut no_samesite = Vec::new();
-        let mut total = 0;
-        for line in r.headers_named("set-cookie") {
-            total += 1;
-            let mut parts = line.split(';');
-            let name = parts
-                .next()
-                .and_then(|c| c.split('=').next())
-                .unwrap_or("")
-                .trim();
-            let attrs: Vec<String> = parts
-                .map(|a| {
-                    a.split('=')
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_ascii_lowercase()
-                })
-                .collect();
-            let has = |flag: &str| attrs.iter().any(|a| a == flag);
-            let missing: Vec<&str> = [("HttpOnly", "httponly"), ("Secure", "secure")]
-                .iter()
-                .filter(|(_, k)| !has(k))
-                .map(|(label, _)| *label)
-                .collect();
-            if !missing.is_empty() {
-                weak.push(format!("'{name}' sin {}", missing.join(" ni ")));
-            }
-            if !has("samesite") {
-                no_samesite.push(format!("'{name}'"));
-            }
-        }
-        if total == 0 {
-            return Ok("OK: sin cookies".into());
-        }
-        let samesite = if no_samesite.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " | SameSite ausente (solo informativo): {}",
-                no_samesite.join(", ")
-            )
-        };
-        Ok(if weak.is_empty() {
-            format!("OK: {total} cookie(s) con HttpOnly y Secure{samesite}")
-        } else {
-            format!("VULNERABLE: cookie {}{samesite}", weak.join("; "))
-        })
+        let lines: Vec<&str> = r.headers_named("set-cookie").collect();
+        Ok(cookie_verdict(&lines, self.origin.starts_with("https://")))
     }
 
     fn security_headers(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
@@ -808,7 +761,13 @@ impl<'a> Ctx<'a> {
                 Err(stop) => return Err(stop),
             };
             let distinct = !baseline.is_2xx() || r.body != baseline.body;
-            if r.is_2xx() && distinct && has_marker(rel, &r.body) {
+            let marked = has_marker(rel, &r.body);
+            // Hecho observable (sin body) para quien lea el log; no es el veredicto.
+            log.response.push_str(&format!(
+                "marcador de {rel}: {}\n\n",
+                if marked { "presente" } else { "ausente" }
+            ));
+            if r.is_2xx() && distinct && marked {
                 let marker = if rel == GIT_HEAD && !r.body.trim_start().starts_with("ref: ") {
                     if r.body.trim().len() == 64 {
                         "64 hex"
@@ -869,6 +828,86 @@ fn framing_protected(r: &Resp) -> bool {
         0 => false,
         1 => has(&["deny", "sameorigin"]),
         _ => has(&["deny", "sameorigin", "allowall"]),
+    }
+}
+
+/// Cookies que Laravel/Django dejan legibles por JavaScript a propósito (doble envío CSRF).
+const CSRF_COOKIES: [&str; 2] = ["XSRF-TOKEN", "csrftoken"];
+
+/// Veredicto de `cookie_flags` sobre las líneas `Set-Cookie`. `Secure` solo se exige en https;
+/// `HttpOnly` no se exige a las cookies de `CSRF_COOKIES` (nombre exacto).
+fn cookie_verdict(lines: &[&str], https: bool) -> String {
+    let mut weak = Vec::new();
+    let mut no_samesite = Vec::new();
+    let mut csrf_exempt = Vec::new();
+    let mut insecure_http = false;
+    for line in lines {
+        let mut parts = line.split(';');
+        // Sin `=` válido el segmento es el valor de la cookie: nunca sale en la evidencia.
+        let name = parts
+            .next()
+            .and_then(|c| c.split_once('='))
+            .map(|(n, _)| n.trim())
+            .filter(|n| redact::is_cookie_name(n))
+            .unwrap_or(redact::MASK);
+        let attrs: Vec<String> = parts.map(|a| a.trim().to_ascii_lowercase()).collect();
+        // RFC 6265 §5.2: el atributo se reconoce por su nombre; el valor de `HttpOnly=x` se ignora.
+        let has = |flag: &str| {
+            attrs
+                .iter()
+                .any(|a| a.split('=').next().is_some_and(|k| k.trim() == flag))
+        };
+        let exempt = CSRF_COOKIES.iter().any(|c| name.eq_ignore_ascii_case(c));
+        let mut missing = Vec::new();
+        if !has("httponly") {
+            if exempt {
+                csrf_exempt.push(format!("'{name}'"));
+            } else {
+                missing.push("HttpOnly");
+            }
+        }
+        if !has("secure") {
+            if https {
+                missing.push("Secure");
+            } else {
+                insecure_http = true;
+            }
+        }
+        if !missing.is_empty() {
+            weak.push(format!("'{name}' sin {}", missing.join(" ni ")));
+        }
+        if !has("samesite") {
+            no_samesite.push(format!("'{name}'"));
+        }
+    }
+    if lines.is_empty() {
+        return "OK: sin cookies".into();
+    }
+    let mut info = String::new();
+    if !no_samesite.is_empty() {
+        info += &format!(
+            " | SameSite ausente (solo informativo): {}",
+            no_samesite.join(", ")
+        );
+    }
+    if !csrf_exempt.is_empty() {
+        info += &format!(
+            " | HttpOnly no exigido (cookie CSRF legible por diseño): {}",
+            csrf_exempt.join(", ")
+        );
+    }
+    if insecure_http {
+        info += " | Secure no evaluable sobre http";
+    }
+    if weak.is_empty() {
+        let flags = if https {
+            "HttpOnly y Secure"
+        } else {
+            "HttpOnly"
+        };
+        format!("OK: {} cookie(s) con {flags}{info}", lines.len())
+    } else {
+        format!("VULNERABLE: cookie {}{info}", weak.join("; "))
     }
 }
 
@@ -1177,7 +1216,7 @@ mod tests {
 
     fn catalog(check: &str, method: &str, path_line: &str) -> Catalog {
         load_catalog(&format!(
-            "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"high\"\nmethod = \"{method}\"\n{path_line}\ncheck = \"{check}\"\n"
+            "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"high\"\nmethod = \"{method}\"\n{path_line}\ncheck = \"{check}\"\ncriterion = \"x\"\n"
         ))
         .unwrap()
     }
@@ -1629,7 +1668,7 @@ mod tests {
     #[test]
     fn runner_override_en_prueba_con_path_y_path_template_sustituye_lo_que_el_check_lee() {
         let cat = load_catalog(
-            "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"low\"\nmethod = \"GET\"\npath = \"/old\"\npath_template = \"/unused/{id}\"\ncheck = \"security_headers\"\n",
+            "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"low\"\nmethod = \"GET\"\npath = \"/old\"\npath_template = \"/unused/{id}\"\ncheck = \"security_headers\"\ncriterion = \"x\"\n",
         )
         .unwrap();
         let (fx, seen) = recording(&[]);
@@ -1756,8 +1795,8 @@ mod tests {
         });
         let t = target(format!("http://{}", hang.addr), None);
         let cat = load_catalog(
-            "[[test]]\nid=\"a\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/\"\ncheck=\"csp_script_unsafe_inline\"\n\
-             [[test]]\nid=\"b\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/x\"\ncheck=\"csp_script_unsafe_inline\"\n",
+            "[[test]]\nid=\"a\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/\"\ncheck=\"csp_script_unsafe_inline\"\ncriterion = \"x\"\n\
+             [[test]]\nid=\"b\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/x\"\ncheck=\"csp_script_unsafe_inline\"\ncriterion = \"x\"\n",
         )
         .unwrap();
         let out = run_with_timeout(
@@ -1921,14 +1960,14 @@ mod tests {
         let f = root_with(
             "cookie_flags",
             &[
-                ("Set-Cookie", "sid=VALOR-SECRETO-1; Path=/; HttpOnly"),
+                ("Set-Cookie", "sid=VALOR-SECRETO-1; Path=/"),
                 ("Set-Cookie", "ok=v2; Secure; HttpOnly; SameSite=Lax"),
             ],
         );
         assert_eq!(f.status, Status::Ran);
         assert!(
             f.evidence
-                .starts_with("VULNERABLE: cookie 'sid' sin Secure"),
+                .starts_with("VULNERABLE: cookie 'sid' sin HttpOnly"),
             "{}",
             f.evidence
         );
@@ -2139,6 +2178,8 @@ mod tests {
             assert!(!dump.contains(secreto), "{secreto} en {dump}");
         }
         assert!(f.response.contains("body omitido"));
+        assert!(f.response.contains("marcador de /.git/HEAD: presente"));
+        assert!(f.response.contains("marcador de /metrics: ausente"));
     }
 
     #[test]
@@ -2605,10 +2646,10 @@ http_requests_total{user=\"u-secreto\"} 7
         });
         let t = target(format!("http://{}", hang.addr), None);
         let cat = load_catalog(
-            "[[test]]\nid=\"a\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/\"\ncheck=\"csp_script_unsafe_inline\"\n\
-             [[test]]\nid=\"b\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/x\"\ncheck=\"csp_script_unsafe_inline\"\n\
-             [[test]]\nid=\"c\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/\"\ncheck=\"cookie_flags\"\nenabled=false\nreason=\"apagada\"\n\
-             [[test]]\nid=\"d\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath_template=\"/r/{id}\"\ncheck=\"idor_cross_identity\"\n",
+            "[[test]]\nid=\"a\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/\"\ncheck=\"csp_script_unsafe_inline\"\ncriterion = \"x\"\n\
+             [[test]]\nid=\"b\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/x\"\ncheck=\"csp_script_unsafe_inline\"\ncriterion = \"x\"\n\
+             [[test]]\nid=\"c\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/\"\ncheck=\"cookie_flags\"\ncriterion = \"x\"\nenabled=false\nreason=\"apagada\"\n\
+             [[test]]\nid=\"d\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath_template=\"/r/{id}\"\ncheck=\"idor_cross_identity\"\ncriterion = \"x\"\n",
         )
         .unwrap();
         let mut seen: Vec<(String, usize)> = Vec::new();
@@ -2638,7 +2679,7 @@ http_requests_total{user=\"u-secreto\"} 7
         let t = target(format!("http://{}", fx.addr), None);
         let src: String = ["a", "b", "c"]
             .iter()
-            .map(|id| format!("[[test]]\nid=\"{id}\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/\"\ncheck=\"csp_script_unsafe_inline\"\n"))
+            .map(|id| format!("[[test]]\nid=\"{id}\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/\"\ncheck=\"csp_script_unsafe_inline\"\ncriterion = \"x\"\n"))
             .collect();
         let cat = load_catalog(&src).unwrap();
         let mut hits_at_callback = Vec::new();
@@ -2677,8 +2718,8 @@ http_requests_total{user=\"u-secreto\"} 7
         }; // el listener se suelta: nadie escucha en ese puerto
         let t = target(format!("http://{addr}"), Some(auth(None)));
         let cat = load_catalog(
-            "[[test]]\nid=\"a\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/\"\ncheck=\"csp_script_unsafe_inline\"\n\
-             [[test]]\nid=\"b\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath_template=\"/r/{id}\"\ncheck=\"idor_cross_identity\"\n",
+            "[[test]]\nid=\"a\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/\"\ncheck=\"csp_script_unsafe_inline\"\ncriterion = \"x\"\n\
+             [[test]]\nid=\"b\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath_template=\"/r/{id}\"\ncheck=\"idor_cross_identity\"\ncriterion = \"x\"\n",
         )
         .unwrap();
         let out = run(&cat, &t, addr, NOW, &mut |_| {});
@@ -2782,19 +2823,19 @@ http_requests_total{user=\"u-secreto\"} 7
         };
         assert_eq!(
             ev("sid=v; Path=/; HttpOnly; SameSite=Lax"),
-            "VULNERABLE: cookie 'sid' sin Secure"
+            "OK: 1 cookie(s) con HttpOnly | Secure no evaluable sobre http"
         );
         assert_eq!(
-            ev("sid=v; HttpOnly"),
-            "VULNERABLE: cookie 'sid' sin Secure | SameSite ausente (solo informativo): 'sid'"
+            ev("sid=v; SameSite=Lax"),
+            "VULNERABLE: cookie 'sid' sin HttpOnly | Secure no evaluable sobre http"
         );
         assert_eq!(
             ev("a=1; Secure; HttpOnly"),
-            "OK: 1 cookie(s) con HttpOnly y Secure | SameSite ausente (solo informativo): 'a'"
+            "OK: 1 cookie(s) con HttpOnly | SameSite ausente (solo informativo): 'a'"
         );
         assert_eq!(
             ev("b=1; Path=/"),
-            "VULNERABLE: cookie 'b' sin HttpOnly ni Secure | SameSite ausente (solo informativo): 'b'"
+            "VULNERABLE: cookie 'b' sin HttpOnly | SameSite ausente (solo informativo): 'b' | Secure no evaluable sobre http"
         );
     }
 
@@ -2921,6 +2962,73 @@ http_requests_total{user=\"u-secreto\"} 7
         let fx = spawn(|_| reply(200, &[("Set-Cookie", "c=v; Secure; SameSite=Strict")], "ok"));
         let f = run_one("cookie_flags", "GET", "path = \"/\"", &fx, None);
         assert_eq!(f.evidence, "VULNERABLE: cookie 'c' sin HttpOnly");
+    }
+
+    #[test]
+    fn cookie_verdict_no_publica_el_valor_de_una_cookie_sin_nombre() {
+        for raw in [
+            "SECRETO; Path=/",
+            "SECRETO",
+            "a b=SECRETO; Secure",
+            "=SECRETO",
+        ] {
+            let v = cookie_verdict(&[raw], true);
+            assert!(!v.contains("SECRETO"), "{raw:?} -> {v}");
+        }
+        assert!(cookie_verdict(&["SECRETO; Path=/"], true)
+            .starts_with("VULNERABLE: cookie '[REDACTED]'"));
+    }
+
+    #[test]
+    fn cookie_verdict_un_flag_con_valor_cuenta_como_flag() {
+        // RFC 6265 §5.2.5-5.2.6: `HttpOnly=x` y `Secure=y` aplican; la redacción los muestra sin valor.
+        assert_eq!(
+            cookie_verdict(&["a=1; HttpOnly=x; Secure=y"], true),
+            "OK: 1 cookie(s) con HttpOnly y Secure | SameSite ausente (solo informativo): 'a'"
+        );
+        assert!(cookie_verdict(&["a=1; HttpOnlyX; Secure"], true).starts_with("VULNERABLE"));
+    }
+
+    #[test]
+    fn cookie_verdict_secure_solo_en_https() {
+        let l = ["sid=v; HttpOnly; SameSite=Lax"];
+        assert_eq!(
+            cookie_verdict(&l, false),
+            "OK: 1 cookie(s) con HttpOnly | Secure no evaluable sobre http"
+        );
+        assert_eq!(
+            cookie_verdict(&l, true),
+            "VULNERABLE: cookie 'sid' sin Secure"
+        );
+        assert_eq!(
+            cookie_verdict(&["sid=v; HttpOnly; Secure; SameSite=Lax"], true),
+            "OK: 1 cookie(s) con HttpOnly y Secure"
+        );
+    }
+
+    #[test]
+    fn cookie_verdict_httponly_exento_solo_para_cookies_csrf() {
+        let nota = " | HttpOnly no exigido (cookie CSRF legible por diseño)";
+        for name in ["XSRF-TOKEN", "xsrf-token", "csrftoken"] {
+            assert_eq!(
+                cookie_verdict(&[&format!("{name}=v; Secure; SameSite=Lax")], true),
+                format!("OK: 1 cookie(s) con HttpOnly y Secure{nota}: '{name}'")
+            );
+        }
+        assert_eq!(
+            cookie_verdict(&["XSRF-TOKEN-X=v; Secure; SameSite=Lax"], true),
+            "VULNERABLE: cookie 'XSRF-TOKEN-X' sin HttpOnly"
+        );
+        assert_eq!(
+            cookie_verdict(&["session=v; Secure; SameSite=Lax"], true),
+            "VULNERABLE: cookie 'session' sin HttpOnly"
+        );
+        // La exención no exime de Secure ni tapa a otra cookie.
+        assert_eq!(
+            cookie_verdict(&["XSRF-TOKEN=v; SameSite=Lax", "session=v; Secure"], true),
+            format!("VULNERABLE: cookie 'XSRF-TOKEN' sin Secure; 'session' sin HttpOnly | SameSite ausente (solo informativo): 'session'{nota}: 'XSRF-TOKEN'")
+        );
+        assert_eq!(cookie_verdict(&[], true), "OK: sin cookies");
     }
 
     fn referrer_evidence(value: &'static str) -> String {

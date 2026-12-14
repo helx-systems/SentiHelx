@@ -88,7 +88,7 @@ centinela scan --target http://127.0.0.1:3000 [--dry-run] [--yes]
 
 ## Triaje LLM (cualquier modelo)
 
-El LLM solo etiqueta (`confirmed` / `likely_fp` / `needs_review`); la severidad sale del catálogo. Elige un backend (`--llm`, `--llm-cmd` y `--llm-url` son excluyentes):
+El LLM solo etiqueta (`confirmed` / `likely_fp` / `needs_review`); la severidad sale del catálogo. Cada hallazgo viaja con el `criterion` de su prueba en `catalog.toml` (la condición que la hace vulnerable y lo que se omite a propósito, escrita por el operador), pero nunca con el veredicto del check (`Finding.evidence`): el LLM juzga la evidencia contra el criterio. Una prueba habilitada sin `criterion` hace fallar la carga del catálogo (exit 1); el valor no puede estar vacío, tener más de 400 bytes, controles ni llaves. Se etiqueta `confirmed` si la evidencia cumple el criterio, aunque el problema parezca menor. Elige un backend (`--llm`, `--llm-cmd` y `--llm-url` son excluyentes):
 
 **Preset seguro** (`--llm` o env `CENTINELA_LLM`): expande a la invocación de solo texto, sin herramientas. Recomendado.
 
@@ -145,16 +145,16 @@ report = "reporte.md"
 
 ## Evaluación del triaje (`centinela eval`)
 
-Mide precisión y recall del triaje LLM contra un baseline heurístico ("la evidencia empieza por `VULNERABLE`": una evidencia `OK ... VULNERABLE` no cuenta como confirmada) sobre un holdout de verdad conocida. No usa `targets.toml` ni pide confirmación; exige un LLM (mismos flags que `scan`).
+Mide precisión y recall del triaje LLM contra un baseline heurístico ("la evidencia empieza por `VULNERABLE`": una evidencia `OK ... VULNERABLE` no cuenta como confirmada) sobre un holdout de verdad conocida. No usa `targets.toml` ni pide confirmación; exige un LLM (mismos flags que `scan`) y el catálogo (`--catalog`, con la misma resolución que `scan`: flag, `CENTINELA_CATALOG`, `[paths]` o `catalog.toml`), del que salen los criterios. Sin catálogo falla con exit 1; las filas cuyo `test_id` no está en él van sin criterio.
 
 ```
-centinela eval --llm claude [--expected expected.toml] [--out eval.md]
+centinela eval --llm claude [--expected expected.toml] [--catalog catalog.toml] [--out eval.md]
 ```
 
 - `expected.toml` (fuera de git) lleva por `[[entry]]`: `id`, `split` (`calibration`|`holdout`), `truth` (`confirmed`|`likely_fp`, etiquetada a mano, no por el LLM) y el snapshot ya redactado del hallazgo: `test_id`, `category`, `request`, `response`, `evidence`. Campos desconocidos se rechazan. Formato de referencia con datos SINTÉTICOS: `expected.example.toml`.
 - Aborta con exit 1 antes de llamar al LLM si el holdout no tiene exactamente 20 entradas, si `calibration` tiene más de 10 o si hay ids repetidos. `calibration` no entra en la cifra: solo se lista aparte.
 - Clase positiva = `confirmed`; `needs_review` y los veredictos degradados cuentan como NO confirmed. Denominador 0 imprime `n/a (sin casos)`.
-- El reporte (stdout y `--out`, escritura atómica) trae precisión y recall del LLM y del baseline, cada cifra con su intervalo de Clopper-Pearson 95%, y el hash SHA-256 del prompt congelado. Un lote del LLM caído o fuera de esquema aborta sin cifras.
+- El reporte (stdout y `--out`, escritura atómica) trae precisión y recall del LLM y del baseline, cada cifra con su intervalo de Clopper-Pearson 95%, el hash SHA-256 del prompt congelado y, aparte, cuántas filas del holdout llevaron criterio y el hash de los pares `test_id`/`criterion` usados (dos corridas con catálogos distintos no son comparables aunque el prompt sea el mismo). Un lote del LLM caído o fuera de esquema aborta sin cifras.
 
 ## Catálogo activo de pruebas
 
@@ -165,7 +165,7 @@ centinela eval --llm claude [--expected expected.toml] [--out eval.md]
 | `cors-reflected-credentials` | `cors` | High | Reflejo de origen ajeno o null con `Access-Control-Allow-Credentials: true` |
 | `auth-bypass-admin` | `auth` | Critical | Comparación de ruta `/admin` contra baseline aleatorio sin seguir redirecciones |
 | `idor-second-identity` | `idor` | Critical | Intento de acceso cruzado a recursos privados usando credenciales de otra identidad |
-| `cookies-flags` | `cookies` | Medium | `Set-Cookie` sin flags de protección `HttpOnly` o `Secure` |
+| `cookies-flags` | `cookies` | Medium | `Set-Cookie` sin `HttpOnly` (no se exige a `XSRF-TOKEN` ni `csrftoken`) o, solo si el target es https, sin `Secure`; sobre http anota `Secure no evaluable sobre http` |
 | `headers-security-basic` | `headers` | Low | Falta de `X-Content-Type-Options: nosniff`, `Referrer-Policy` o `X-Frame-Options`; en targets https, HSTS ausente o con `max-age` < 15552000 s; `Server` o `X-Powered-By` con número de versión |
 | `exposed-files` | `exposure` | High | Exposición pública de archivos sensibles (`/.git/HEAD`, `/.git/config`, `/.env`, `/.DS_Store`, `/backup.zip`) y de endpoints de depuración o docs (`/actuator/env`, `/openapi.json`, `/swagger.json`, `/api-docs`, `/metrics`, `/server-status`), solo con marcador de contenido |
 
@@ -173,7 +173,8 @@ centinela eval --llm claude [--expected expected.toml] [--out eval.md]
 
 centinela no promete cobertura total. Esto es lo que hoy no hace:
 
-- **Redacción de secretos de mejor esfuerzo.** Enmascara claves sensibles de JSON, formularios y URLs, `Bearer`, `Basic`, JWT, claves `AKIA`/`ASIA`, bloques `PRIVATE KEY` y las credenciales declaradas en `targets.toml`. Un secreto con otro formato (token opaco sin prefijo, hex o base64 suelto, una cookie reflejada en HTML) pasa intacto. Revisa el reporte antes de compartirlo.
+- **Redacción de secretos de mejor esfuerzo.** Enmascara claves sensibles de JSON, formularios y URLs, `Bearer`, `Basic`, JWT, claves `AKIA`/`ASIA`, bloques `PRIVATE KEY` y las credenciales declaradas en `targets.toml`. En `Set-Cookie` quedan visibles el nombre de la cookie y los flags (`Secure`, `HttpOnly`, `SameSite`, `Max-Age`, `Priority`, `Partitioned`); el valor, `Path`, `Domain` y `Expires` salen como `[REDACTED]`. Un secreto con otro formato (token opaco sin prefijo, hex o base64 suelto, una cookie reflejada en HTML) pasa intacto. Revisa el reporte antes de compartirlo.
+- **`cookies-flags` y http.** Sobre un target http no evalúa `Secure` (lo anota como no evaluable): una cookie sin `Secure` en http no da hallazgo. Solo exime de `HttpOnly` a `XSRF-TOKEN` y `csrftoken` (nombre exacto, sin distinguir mayúsculas); otras cookies CSRF (`_csrf`, `csrf-token`) se siguen marcando.
 - **Claves PEM sin cierre.** Si el `-----END ... PRIVATE KEY-----` queda a más de 16 KiB de la cabecera, se enmascaran la cabecera y las líneas base64 que la siguen (saltando líneas en blanco y las cabeceras `Proc-Type:` y `DEK-Info:`). Una cabecera `Proc-Type:` o `DEK-Info:` malformada que contenga `-----` corta el enmascarado. Tras una cabecera de clave privada, una línea suelta de solo letras y dígitos también se enmascara.
 - **Fragmentos de URL.** Solo se enmascaran los pares cuya clave es sensible (`token`, `code`, `session`...). Un fragmento como `#frag=valor` sale tal cual.
 - **Credenciales en otras codificaciones.** Las credenciales de `targets.toml` se buscan en claro, `%`-codificadas y con escapes JSON (`\"` y `\/`), no en base64.

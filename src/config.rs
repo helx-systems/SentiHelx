@@ -1,6 +1,6 @@
 //! Carga y validación de `catalog.toml` y `targets.toml` (specs/05_BACKEND_SCHEMA.md §1-§2; GATES G1.1 y G1.2).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -38,6 +38,8 @@ pub struct TestDef {
     pub reference: Option<String>,
     /// `CWE-<n>`, opcional; metadato de reporte fijo del catálogo (nunca del LLM).
     pub cwe: Option<String>,
+    /// Condición que hace vulnerable a la prueba, para el triaje LLM (#45); obligatorio si `enabled`.
+    pub criterion: Option<String>,
 }
 
 fn enabled_default() -> bool {
@@ -132,6 +134,11 @@ pub enum ConfigError {
         test_id: String,
         value: String,
     },
+    /// `criterion` ausente, vacío, con control, de más de 400 bytes o con llaves.
+    InvalidCriterion {
+        test_id: String,
+        detail: &'static str,
+    },
     UnknownCheck {
         test_id: String,
         check: String,
@@ -207,6 +214,9 @@ impl fmt::Display for ConfigError {
             }
             Self::InvalidCwe { test_id, value } => {
                 write!(f, "prueba '{test_id}': cwe {value:?} inválido (formato CWE-<número>, p. ej. CWE-79)")
+            }
+            Self::InvalidCriterion { test_id, detail } => {
+                write!(f, "prueba '{test_id}': criterion inválido ({detail})")
             }
             Self::UnknownCheck { test_id, check } => write!(
                 f,
@@ -337,8 +347,36 @@ pub fn load_catalog(src: &str) -> Result<Catalog, ConfigError> {
                 test_id: t.id.clone(),
             });
         }
+        // Al final del bucle: los demás errores conservan su variante en catálogos sin criterio.
+        if let Some(detail) = criterion_problem(t) {
+            return Err(ConfigError::InvalidCriterion {
+                test_id: t.id.clone(),
+                detail,
+            });
+        }
     }
     Ok(catalog)
+}
+
+/// Una prueba habilitada exige criterio; si hay uno (también en las deshabilitadas) debe ser texto
+/// plano: sin llaves, que no abren nada en el prompt, y sin controles.
+fn criterion_problem(t: &TestDef) -> Option<&'static str> {
+    let Some(c) = t.criterion.as_deref() else {
+        return t
+            .enabled
+            .then_some("falta (obligatorio en pruebas habilitadas)");
+    };
+    if c.trim().is_empty() {
+        Some("vacío")
+    } else if c.len() > 400 {
+        Some("más de 400 bytes")
+    } else if c.chars().any(char::is_control) {
+        Some("contiene caracteres de control")
+    } else if c.contains(['{', '}']) {
+        Some("contiene llaves")
+    } else {
+        None
+    }
 }
 
 /// `CWE-<n>` con n de 1 a 7 dígitos ASCII, sin ceros a la izquierda.
@@ -349,6 +387,15 @@ fn is_valid_cwe(s: &str) -> bool {
 }
 
 impl Catalog {
+    /// `test_id` -> criterio de las pruebas habilitadas que lo declaran (las apagadas no corren).
+    pub fn criteria(&self) -> HashMap<String, String> {
+        self.tests
+            .iter()
+            .filter(|t| t.enabled)
+            .filter_map(|t| Some((t.id.clone(), t.criterion.clone()?)))
+            .collect()
+    }
+
     /// `test_id` -> `CWE-<n>` de las pruebas que lo declaran.
     pub fn cwes(&self) -> std::collections::HashMap<String, String> {
         self.tests
@@ -719,6 +766,7 @@ severity = "critical"
 method = "GET"
 path_template = "/api/resource/{id"
 check = "idor_cross_identity"
+criterion = "x"
 "#;
         assert!(matches!(
             load_catalog(src),
@@ -736,6 +784,7 @@ severity = "low"
 method = "GET"
 path = "/"
 check = "csp_script_unsafe_inline"
+criterion = "x"
 enabled = false
 "#;
         assert!(matches!(
@@ -754,6 +803,7 @@ severity = "low"
 method = "GET"
 path = "/"
 check = "cookie_flags"
+criterion = "x"
 
 [[test]]
 id = "same"
@@ -762,6 +812,7 @@ severity = "low"
 method = "GET"
 path = "/"
 check = "security_headers"
+criterion = "x"
 "#;
         assert!(matches!(
             load_catalog(dup),
@@ -779,6 +830,7 @@ severity = \"low\"
 method = \"GET\"
 path = \"/\"
 check = \"cookie_flags\"
+criterion = \"x\"
 "
         )
     }
@@ -823,8 +875,51 @@ allowed_methods = ["GET"]
 
     fn catalog_with_cwe(cwe: &str) -> String {
         format!(
-            "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"high\"\nmethod = \"GET\"\npath = \"/\"\ncheck = \"cookie_flags\"\ncwe = {cwe:?}\n"
+            "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"high\"\nmethod = \"GET\"\npath = \"/\"\ncheck = \"cookie_flags\"\ncriterion = \"x\"\ncwe = {cwe:?}\n"
         )
+    }
+
+    fn catalog_with_criterion(extra: &str) -> String {
+        format!(
+            "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"high\"\nmethod = \"GET\"\npath = \"/\"\ncheck = \"cookie_flags\"\n{extra}"
+        )
+    }
+
+    #[test]
+    fn config_criterion_obligatorio_en_pruebas_habilitadas() {
+        for extra in [
+            String::new(),
+            "criterion = \"   \"\n".into(),
+            "criterion = \"a\\nb\"\n".into(),
+            "criterion = \"a {id} b\"\n".into(),
+            "criterion = \"a } b\"\n".into(),
+            format!("criterion = \"{}\"\n", "a".repeat(401)),
+        ] {
+            assert!(
+                matches!(
+                    load_catalog(&catalog_with_criterion(&extra)),
+                    Err(ConfigError::InvalidCriterion { .. })
+                ),
+                "{extra:?}"
+            );
+        }
+        let ok = format!("criterion = \"{}\"\n", "a".repeat(400));
+        let cat = load_catalog(&catalog_with_criterion(&ok)).unwrap();
+        assert_eq!(cat.criteria().get("t").map(String::len), Some(400));
+    }
+
+    #[test]
+    fn config_criterion_no_se_exige_en_deshabilitadas() {
+        let src = catalog_with_criterion("enabled = false\nreason = \"r\"\n");
+        let cat = load_catalog(&src).unwrap();
+        assert!(cat.criteria().is_empty());
+        let off = catalog_with_criterion("enabled = false\nreason = \"r\"\ncriterion = \"ok\"\n");
+        assert!(load_catalog(&off).unwrap().criteria().is_empty());
+        let con = catalog_with_criterion("enabled = false\nreason = \"r\"\ncriterion = \"{x}\"\n");
+        assert!(matches!(
+            load_catalog(&con),
+            Err(ConfigError::InvalidCriterion { .. })
+        ));
     }
 
     #[test]
@@ -1114,6 +1209,7 @@ severity = "critical"
 method = "GET"
 path_template = "/a/{}/{id}"
 check = "idor_cross_identity"
+criterion = "x"
 "#;
         let cat = load_catalog(src).unwrap();
         assert_eq!(cat.tests[0].path_template.as_deref(), Some("/a/{}/{id}"));
@@ -1129,6 +1225,7 @@ severity = "critical"
 method = "GET"
 path_template = "/a/{x}"
 check = "idor_cross_identity"
+criterion = "x"
 "#;
         assert_eq!(
             load_catalog(src).unwrap_err(),
@@ -1347,7 +1444,7 @@ idor-second-identity = \"/v1/orders/{id}\""
 
     #[test]
     fn config_paths_el_campo_validado_es_el_que_lee_el_check() {
-        let both = "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"low\"\nmethod = \"GET\"\npath = \"/old\"\npath_template = \"/unused/{id}\"\ncheck = \"security_headers\"\n";
+        let both = "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"low\"\nmethod = \"GET\"\npath = \"/old\"\npath_template = \"/unused/{id}\"\ncheck = \"security_headers\"\ncriterion = \"x\"\n";
         // security_headers lee `path`: una plantilla no vale, una ruta fija sí.
         assert!(matches!(
             override_in(both, "/new/{id}"),
@@ -1355,7 +1452,7 @@ idor-second-identity = \"/v1/orders/{id}\""
         ));
         assert_eq!(override_in(both, "/new"), Ok(()));
         // idor lee `path_template`: sin ella el override no tendría efecto y se rechaza.
-        let only_path = "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"low\"\nmethod = \"GET\"\npath = \"/old\"\ncheck = \"idor_cross_identity\"\n";
+        let only_path = "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"low\"\nmethod = \"GET\"\npath = \"/old\"\ncheck = \"idor_cross_identity\"\ncriterion = \"x\"\n";
         let e = override_in(only_path, "/new/{id}").unwrap_err();
         assert!(
             matches!(e, ConfigError::InvalidPathOverride { .. }),
@@ -1363,7 +1460,7 @@ idor-second-identity = \"/v1/orders/{id}\""
         );
         assert!(e.to_string().contains("no define path_template"), "{e}");
         // y al revés: un check de ruta fija en una prueba que solo define `path_template`.
-        let only_tpl = "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"low\"\nmethod = \"GET\"\npath_template = \"/r/{id}\"\ncheck = \"security_headers\"\n";
+        let only_tpl = "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"low\"\nmethod = \"GET\"\npath_template = \"/r/{id}\"\ncheck = \"security_headers\"\ncriterion = \"x\"\n";
         let e = override_in(only_tpl, "/new").unwrap_err();
         assert!(e.to_string().contains("no define path"), "{e}");
     }
@@ -1685,7 +1782,7 @@ resource_id = \"{b}\"
             load_catalog(&root_extra),
             Err(ConfigError::Toml(_))
         ));
-        let test_extra = "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"high\"\nmethod = \"GET\"\npath = \"/\"\ncheck = \"csp_script_unsafe_inline\"\ndespiste = true\n";
+        let test_extra = "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"high\"\nmethod = \"GET\"\npath = \"/\"\ncheck = \"csp_script_unsafe_inline\"\ncriterion = \"x\"\ndespiste = true\n";
         assert!(matches!(
             load_catalog(test_extra),
             Err(ConfigError::Toml(_))
@@ -1696,7 +1793,7 @@ resource_id = \"{b}\"
     fn config_id_vacio_o_solo_espacios_falla() {
         for bad_id in ["", "   ", "\t"] {
             let src = format!(
-                "[[test]]\nid = \"{bad_id}\"\ncategory = \"c\"\nseverity = \"high\"\nmethod = \"GET\"\npath = \"/\"\ncheck = \"csp_script_unsafe_inline\"\n"
+                "[[test]]\nid = \"{bad_id}\"\ncategory = \"c\"\nseverity = \"high\"\nmethod = \"GET\"\npath = \"/\"\ncheck = \"csp_script_unsafe_inline\"\ncriterion = \"x\"\n"
             );
             assert!(
                 matches!(load_catalog(&src), Err(ConfigError::InvalidTestId { .. })),
