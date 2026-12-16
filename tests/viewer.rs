@@ -71,8 +71,8 @@ fn viewer_knows_the_report_schema_and_selftest() {
     let html = viewer();
     assert!(html.contains("sentihelx.report/1"));
     assert!(
-        html.contains("estadoDe"),
-        "the pure function estadoDe is missing"
+        html.contains("stateOf"),
+        "the pure function stateOf is missing"
     );
     assert!(
         html.contains("selftest"),
@@ -140,7 +140,7 @@ fn viewer_data_face_is_not_the_broken_mono() {
 #[test]
 fn viewer_keeps_brand_and_buttons_on_one_line_and_detail_in_two_columns() {
     let html = viewer();
-    assert!(html.contains(".marca,.btn{white-space:nowrap}"));
+    assert!(html.contains(".brand,.btn{white-space:nowrap}"));
     assert!(
         html.contains("@media (min-width:720px)"),
         "the detail needs its 2-column grid from 720 px"
@@ -151,15 +151,15 @@ fn viewer_keeps_brand_and_buttons_on_one_line_and_detail_in_two_columns() {
 fn viewer_headline_has_one_scale_for_every_state() {
     let html = viewer();
     assert!(
-        html.contains("--t-titular:clamp("),
+        html.contains("--t-headline:clamp("),
         "the single scale is missing"
     );
     assert!(
-        html.matches("var(--t-titular)").count() >= 2,
+        html.matches("var(--t-headline)").count() >= 2,
         "verdict, empty and error must use the same scale"
     );
     assert!(
-        !html.contains(".veredicto.calma"),
+        !html.contains(".headline.calm"),
         "the clean state uses the same headline size as the findings state"
     );
 }
@@ -168,15 +168,15 @@ fn viewer_headline_has_one_scale_for_every_state() {
 fn viewer_meter_is_the_system_language() {
     let html = viewer();
     assert!(
-        html.contains(".medidor.xl"),
+        html.contains(".gauge.xl"),
         "the large headline gauge is missing"
     );
     assert!(
-        html.contains(".medidor.off"),
+        html.contains(".gauge.off"),
         "the muted no-severity variant is missing"
     );
     assert!(
-        html.contains("--t-numero:clamp("),
+        html.contains("--t-number:clamp("),
         "the headline number has its own scale"
     );
 }
@@ -190,7 +190,7 @@ fn viewer_header_meta_reads_as_three_instrument_columns() {
 #[test]
 fn viewer_primary_group_outweighs_the_rest() {
     let html = viewer();
-    assert!(html.contains(".grupo.accion h2{"));
+    assert!(html.contains(".group.action h2{"));
     assert!(html.contains("min-height:56px"));
     assert!(
         html.contains("--sec:48px"),
@@ -204,7 +204,7 @@ fn viewer_microcopy_hides_codes_and_tells_how_to_generate_a_report() {
     assert!(html.contains("--format json --report sentihelx-report.json"));
     assert!(html.contains("not in the baseline"));
     assert!(
-        !html.contains("No LLM label (' + limpio(f.source)"),
+        !html.contains("No LLM label (' + sanitize(f.source)"),
         "the source code only goes in the detail"
     );
     assert!(html.contains("The triage returned no label"));
@@ -214,12 +214,12 @@ fn viewer_microcopy_hides_codes_and_tells_how_to_generate_a_report() {
 fn viewer_surfaces_have_distinct_hover_and_a_light_panel_step() {
     let html = viewer();
     assert!(html.contains(".btn:hover{background:var(--hover);border-color:var(--text)}"));
-    assert!(html.contains(".fila>summary:hover{background:var(--hover)}"));
+    assert!(html.contains(".row>summary:hover{background:var(--hover)}"));
     assert!(
         html.contains("--panel:"),
         "the detail panel has its own step"
     );
-    assert!(html.contains(".detalle .corregir"));
+    assert!(html.contains(".detail .fixrow"));
 }
 
 #[test]
@@ -272,7 +272,7 @@ fn viewer_has_a_single_type_set_and_stays_small() {
 fn viewer_does_not_repeat_the_cli_filler_as_justification() {
     // Without an LLM, the CLI fills `rationale` with "triage unavailable: ..."; the viewer does not repeat it.
     let html = viewer();
-    assert!(html.contains("'Rationale', e.degradado ? null : f.rationale"));
+    assert!(html.contains("'Rationale', e.isDegraded ? null : f.rationale"));
 }
 
 #[test]
@@ -300,7 +300,7 @@ fn viewer_real_reports_follow_the_contract() {
     }
 }
 
-// ---------- Ronda 5 ----------
+// ---------- CSP hashes and script/stylesheet guards ----------
 
 fn base64(bytes: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -399,7 +399,7 @@ fn viewer_csp_pins_the_style_by_hash_and_drops_unsafe_inline_for_styles() {
 #[test]
 fn viewer_shows_optional_cwe_and_has_forced_colors_rules() {
     let html = viewer();
-    assert!(html.contains("par(null, 'CWE', f.cwe, true)"));
+    assert!(html.contains("pair(null, 'CWE', f.cwe, true)"));
     assert!(html.contains("@media (forced-colors:active)"));
 }
 
@@ -469,14 +469,14 @@ const m = src.match(/<script>([\s\S]*?)<\/script>/);
 const logs = [];
 const ctx = { console: { log: (s) => logs.push(String(s)), error: (s) => logs.push(String(s)) }, location: { search: '?selftest' } };
 vm.createContext(ctx);
-const api = vm.runInContext(m[1] + '\n;({ validar, analizar, titular })', ctx);
+const api = vm.runInContext(m[1] + '\n;({ validate, analyze, headlineOf })', ctx);
 let n = 0;
 for (const f of fs.readdirSync(dir)) {
   if (!f.endsWith('.json') || f === 'report-broken.json') continue;
   const d = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
-  const e = api.validar(d);
+  const e = api.validate(d);
   if (e) { logs.push('FAIL fixture ' + f + ': ' + e); continue; }
-  api.titular(api.analizar(d));
+  api.headlineOf(api.analyze(d));
   n++;
 }
 logs.push('fixtures: ' + n + ' OK');
@@ -525,21 +525,21 @@ fn viewer_closing_never_claims_safety_with_unfinished_tests() {
     let html = viewer();
     assert!(html.contains("not safe"));
     assert!(html.contains("code 5"));
-    assert!(html.contains("function textoFin("));
+    assert!(html.contains("function endText("));
 }
 
 #[test]
 fn viewer_empty_and_error_states_have_no_meter_and_share_one_command() {
     let html = viewer();
-    let vacio = &html[html.find("id=\"vacio\"").unwrap()..];
-    let vacio = &vacio[..vacio.find("</section>").unwrap()];
-    assert!(!vacio.contains("medidor"), "the empty state has no gauge");
+    let empty = &html[html.find("id=\"empty\"").unwrap()..];
+    let empty = &empty[..empty.find("</section>").unwrap()];
+    assert!(!empty.contains("gauge"), "the empty state has no gauge");
     assert!(
-        !html.contains("box.append(medidor("),
+        !html.contains("box.append(gauge("),
         "the error state has no gauge"
     );
     assert!(
-        html.matches("sentihelx scan --target URL --format json --report sentihelx-report.json")
+        html.matches("sentihelx scan URL --format json --report sentihelx-report.json")
             .count()
             >= 2
     );
@@ -550,7 +550,7 @@ fn viewer_layout_has_stable_severity_grid_and_uniform_group_rules() {
     let html = viewer();
     assert!(html.contains("repeat(4,minmax(0,1fr))"));
     assert!(
-        html.contains(".sinh>summary{") && html.contains("border-bottom:1px solid var(--rule)")
+        html.contains(".cleanbox>summary{") && html.contains("border-bottom:1px solid var(--rule)")
     );
     assert!(
         html.contains("minmax(0,1fr);gap:var(--i4)}"),
@@ -570,21 +570,21 @@ fn viewer_a11y_labels_start_with_visible_text_and_focus_moves_to_the_headline() 
 #[test]
 fn viewer_read_errors_are_not_confused_with_render_bugs() {
     let html = viewer();
-    let leer = &html[html.find("async function leer(").unwrap()..];
-    let leer = &leer[..leer.find("\nfunction conectar").unwrap()];
+    let read_fn = &html[html.find("async function readFile(").unwrap()..];
+    let read_fn = &read_fn[..read_fn.find("\nfunction wireInput").unwrap()];
     assert!(
-        !leer.contains("mostrarTexto(await"),
+        !read_fn.contains("showText(await"),
         "painting cannot go inside the try"
     );
-    assert!(leer.contains("console.error(e)"));
+    assert!(read_fn.contains("console.error(e)"));
 }
 
-// ---------- Ronda 6 ----------
+// ---------- layout and microcopy ----------
 
 #[test]
 fn viewer_command_block_scrolls_instead_of_wrapping() {
     let html = viewer();
-    let at = html.find(".cmd{").expect(".cmd is missing");
+    let at = html.find(".command{").expect(".command is missing");
     let rule = &html[at..at + html[at..].find('}').unwrap()];
     assert!(
         rule.contains("white-space:nowrap") && rule.contains("overflow-x:auto"),
@@ -612,13 +612,13 @@ fn viewer_counts_use_the_same_words_as_the_closing_and_notes_name_the_real_cause
     assert!(html.contains("finished without a verdict"));
     assert!(html.contains("not run"));
     assert!(html.contains("There was no LLM triage; review them by hand."));
-    assert!(html.contains("function notaRevisar("));
+    assert!(html.contains("function reviewNote("));
 }
 
 #[test]
 fn viewer_detail_labels_are_not_tiny() {
     let html = viewer();
-    assert!(html.contains(".detalle dt{color:var(--muted);font-size:.8125rem"));
+    assert!(html.contains(".detail dt{color:var(--muted);font-size:.8125rem"));
     assert!(html.contains(".meta dt{color:var(--muted);font-size:.8125rem"));
 }
 
@@ -631,7 +631,7 @@ const src = fs.readFileSync(process.argv[2], 'utf8').replace(/\r\n/g, '\n');
 const m = src.match(/<script>([\s\S]*?)<\/script>/);
 const ctx = { console: { log() {}, error() {} }, location: { search: '' } };
 vm.createContext(ctx);
-const api = vm.runInContext(m[1] + '\n;({ validar })', ctx);
+const api = vm.runInContext(m[1] + '\n;({ validate })', ctx);
 const bad = [{ toString: null }, { valueOf: null, toString: null }, [], 5, null, true, {}];
 const base = (o) => Object.assign({ id: 'a#1', test_id: 'a', category: 'c', severity: 'high', status: 'ran', status_reason: null, vulnerable: true, verdict: 'v', label: null, source: null, rationale: null, fix: null, reference: null, cwe: null }, o);
 const doc = (f) => ({ schema: 'sentihelx.report/1', generated_at: 'x', target: { url: 'u', fingerprint: 'f' }, findings: [f] });
@@ -640,10 +640,10 @@ const withBase = (t) => Object.assign(doc(base({})), { baseline: { generated_at:
 const optional = ['label', 'source', 'status_reason', 'rationale', 'fix', 'reference', 'cwe'];
 let n = 0;
 const fails = [];
-const probe = (nombre, d) => {
+const probe = (name, d) => {
   let r;
-  try { r = api.validar(d); } catch (e) { fails.push(nombre + ' lanza ' + e.message); return; }
-  if (typeof r !== 'string') fails.push(nombre + ' passes validation'); else n++;
+  try { r = api.validate(d); } catch (e) { fails.push(name + ' throws ' + e.message); return; }
+  if (typeof r !== 'string') fails.push(name + ' passes validation'); else n++;
 };
 for (const v of bad) {
   const j = JSON.stringify(v);
@@ -656,7 +656,7 @@ for (const v of bad) {
   if (!Array.isArray(v)) probe('findings=' + j, Object.assign(doc(base({})), { findings: v }));
   probe('baseline.test_id=' + j, withBase({ test_id: v, class: 'new' }));
   probe('baseline.class=' + j, withBase({ test_id: 'a', class: v }));
-  probe('raiz=' + j, v);
+  probe('root=' + j, v);
 }
 console.log(fails.length ? 'FAIL keys: ' + fails.join(' | ') : 'keys: ' + n + ' OK');
 "#;
@@ -674,26 +674,26 @@ vm.createContext(ctx);
 vm.runInContext(m[1], ctx);
 live = true;
 const calls = [];
-ctx.mostrarTexto = (t) => calls.push('ok:' + t);
+ctx.showText = (t) => calls.push('ok:' + t);
 ctx.error = (t) => calls.push('err:' + t);
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 const file = (ms, v, fail, size = 10) => ({ size, text: () => new Promise((res, rej) => setTimeout(() => (fail ? rej(new Error('x')) : res(v)), ms)) });
 const out = [];
-const caso = async (nombre, a, b, esperado) => {
+const testCase = async (name, a, b, expected) => {
   calls.length = 0;
   inputs[0].disabled = false;
-  const pa = ctx.leer(a);
+  const pa = ctx.readFile(a);
   await delay(10);
-  const pb = ctx.leer(b);
+  const pb = ctx.readFile(b);
   await Promise.all([pa, pb]);
   await delay(5);
-  const ok = JSON.stringify(calls) === JSON.stringify(esperado) && inputs[0].disabled === false;
-  out.push((ok ? 'OK ' : 'FAIL ') + nombre + ' ' + JSON.stringify(calls) + ' disabled=' + inputs[0].disabled);
+  const ok = JSON.stringify(calls) === JSON.stringify(expected) && inputs[0].disabled === false;
+  out.push((ok ? 'OK ' : 'FAIL ') + name + ' ' + JSON.stringify(calls) + ' disabled=' + inputs[0].disabled);
 };
-await caso('A slow, B fast: B wins', file(80, 'A'), file(5, 'B'), ['ok:B']);
-await caso('late failure of A does not clobber B', file(80, 'A', true), file(5, 'B'), ['ok:B']);
-await caso('B exceeds the cap: A is invalidated', file(80, 'A'), file(5, 'B', false, 5 * 1024 * 1024), ['err:The file is too large']);
-await caso('failure of B stays with B', file(5, 'A'), file(30, 'B', true), ['ok:A', 'err:Could not read the file']);
+await testCase('A slow, B fast: B wins', file(80, 'A'), file(5, 'B'), ['ok:B']);
+await testCase('late failure of A does not clobber B', file(80, 'A', true), file(5, 'B'), ['ok:B']);
+await testCase('B exceeds the cap: A is invalidated', file(80, 'A'), file(5, 'B', false, 5 * 1024 * 1024), ['err:The file is too large']);
+await testCase('failure of B stays with B', file(5, 'A'), file(30, 'B', true), ['ok:A', 'err:Could not read the file']);
 console.log(out.join('\n'));
 "#;
 
@@ -746,5 +746,5 @@ fn viewer_stale_loads_never_overwrite_the_latest_one() {
     assert!(!stdout.contains("FAIL"), "{stdout}");
     assert_eq!(stdout.matches("OK ").count(), 4, "{stdout}");
     let html = viewer();
-    assert!(html.contains("++generacion") && html.contains("!== generacion"));
+    assert!(html.contains("++loadSeq") && html.contains("!== loadSeq"));
 }
