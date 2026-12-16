@@ -4,7 +4,7 @@
 
 Please report vulnerabilities through GitHub's private reporting: open the **Security** tab of this repository and choose **Report a vulnerability**. Don't open a public issue for it.
 
-Include the SentiHelx version (`sentihelx --version`), your OS, and the steps or the input that trigger the problem. You'll get a first answer within 7 days.
+Include the SentiHelx version (`sentihelx --version`), your OS, and the steps or the input that trigger the problem. We aim to reply within 14 days.
 
 ## What counts
 
