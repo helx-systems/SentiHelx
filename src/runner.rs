@@ -603,7 +603,7 @@ impl<'a> Ctx<'a> {
         };
         Ok(format!(
             "OK: the CSP does not allow {} in {own}/default-src",
-            kinds.join(" ni ")
+            kinds.join(" or ")
         ))
     }
 

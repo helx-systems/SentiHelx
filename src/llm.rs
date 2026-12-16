@@ -123,7 +123,7 @@ impl fmt::Display for LlmError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotConfigured => {
-                write!(f, "no LLM configured; use --llm, --llm-cmd or --llm-url")
+                write!(f, "no LLM configured")
             }
             Self::Spawn(e) => write!(f, "could not launch the LLM command: {e}"),
             Self::Timeout => write!(f, "the LLM timed out"),
