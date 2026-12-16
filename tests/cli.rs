@@ -2,14 +2,15 @@
 //! Real Ctrl+C: Unix only (SIGINT via `kill -s INT`); on Windows, sending CTRL_C_EVENT to a child requires
 //! Win32 (`GenerateConsoleCtrlEvent`) and a crate or `unsafe`, out of scope.
 
-use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use tempfile::TempDir;
+
+mod common;
+use common::{http, serve, Server};
 
 const SECRET_A: &str = "SECRET-TOKEN-AAA";
 const SECRET_B: &str = "SECRET-TOKEN-BBB";
@@ -23,69 +24,6 @@ const GOOD_VERDICTS: &str = r#"{"verdicts":[
  {"finding_id":"cookies-flags#1","label":"likely_fp","rationale":"no cookies"},
  {"finding_id":"headers-security-basic#1","label":"confirmed","rationale":"headers missing"},
  {"finding_id":"exposed-files#1","label":"likely_fp","rationale":"not exposed"}]}"#;
-
-fn read_request(s: &mut std::net::TcpStream) -> Option<String> {
-    let mut got = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        let n = s.read(&mut chunk).ok()?;
-        if n == 0 {
-            return None;
-        }
-        got.extend_from_slice(&chunk[..n]);
-        let text = String::from_utf8_lossy(&got).to_string();
-        if let Some(i) = text.find("\r\n\r\n") {
-            let len = text[..i]
-                .to_ascii_lowercase()
-                .lines()
-                .find_map(|l| l.strip_prefix("content-length: ").map(str::to_owned))
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(0);
-            if got.len() >= i + 4 + len {
-                return Some(text);
-            }
-        }
-    }
-}
-
-/// Fixture server: `handler(request_text) -> raw HTTP response`. Counts and stores the requests.
-struct Server {
-    port: u16,
-    hits: Arc<AtomicUsize>,
-    seen: Arc<Mutex<Vec<String>>>,
-}
-
-fn serve(handler: impl Fn(&str) -> String + Send + Sync + 'static) -> Server {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = l.local_addr().unwrap().port();
-    let hits = Arc::new(AtomicUsize::new(0));
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let (h, sn) = (hits.clone(), seen.clone());
-    let handler = Arc::new(handler);
-    std::thread::spawn(move || {
-        for conn in l.incoming() {
-            let Ok(mut s) = conn else { continue };
-            let (h, sn, handler) = (h.clone(), sn.clone(), handler.clone());
-            std::thread::spawn(move || {
-                let Some(req) = read_request(&mut s) else {
-                    return;
-                };
-                h.fetch_add(1, Ordering::SeqCst);
-                let resp = handler(&req);
-                sn.lock().unwrap().push(req);
-                let _ = s.write_all(resp.as_bytes());
-            });
-        }
-    });
-    Server { port, hits, seen }
-}
-
-fn http(status: &str, extra: &str, body: &str) -> String {
-    format!(
-        "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )
-}
 
 fn target_server() -> Server {
     serve(|req| {
