@@ -8,10 +8,11 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::config::{self, Catalog, ConfigError, Target, Targets};
+use crate::llm::LlmError;
 use crate::redact::redact_urls;
 use crate::runner::{self, RunnerError};
-use crate::triage::{self, TriageError};
-use crate::types::{Finding, Verdict};
+use crate::triage::{self, LlmFailure, TriageError};
+use crate::types::{Finding, Status, Verdict};
 
 /// Categories to run (`category` field of the catalog); `None` = every test.
 pub type CategoryFilter = Option<Vec<String>>;
@@ -161,7 +162,7 @@ pub fn execute(
     })
 }
 
-#[allow(dead_code)] // consumed by the MCP server
+#[cfg_attr(not(feature = "mcp"), allow(dead_code))] // only the MCP server consumes it
 pub struct ScanOutcome {
     pub findings: Vec<Finding>,
     pub verdicts: Vec<Verdict>,
@@ -170,10 +171,11 @@ pub struct ScanOutcome {
     pub generated_at: String,
 }
 
-/// Full no-LLM scan: `prepare` + `execute` + `triage::merge(.., Ok(vec![]))` + `assert_ids`.
+/// Full no-LLM scan: `prepare` + `execute` + `triage::merge` (labelled like the CLI without a backend:
+/// `llm_unavailable` when something ran) + `assert_ids`.
 /// The CLI runs `prepare`/`execute` itself because it prints the plan, confirms and triages with an LLM
 /// in between; `triage::publish` makes the same `assert_ids` check before it renders.
-#[allow(dead_code)] // consumed by the MCP server; covered by the unit tests below
+#[cfg_attr(not(feature = "mcp"), allow(dead_code))] // only the MCP server consumes it; unit-tested below
 pub fn scan_core(
     catalog: &Catalog,
     target: &Target,
@@ -185,7 +187,13 @@ pub fn scan_core(
         findings,
         generated_at,
     } = execute(&prepared, target, on_finding)?;
-    let merged = triage::merge(&findings, Ok(vec![]));
+    // Same call the CLI makes without a backend, so both report `llm_unavailable` and not `degraded`.
+    let llm = if findings.iter().any(|f| f.status == Status::Ran) {
+        Err(LlmFailure::from(LlmError::NotConfigured))
+    } else {
+        Ok(vec![])
+    };
+    let merged = triage::merge(&findings, llm);
     triage::assert_ids(&findings, &merged.verdicts).map_err(ScanError::Triage)?;
     Ok(ScanOutcome {
         findings,
@@ -199,7 +207,7 @@ pub fn scan_core(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{Source, Status};
+    use crate::types::Source;
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
@@ -291,11 +299,11 @@ mod tests {
         assert!(out.anomalies.is_empty());
         assert!(!out.generated_at.is_empty());
         assert!(hits.load(std::sync::atomic::Ordering::SeqCst) > 0);
-        // No LLM: every executed finding stays in needs_review, never a fabricated verdict.
+        // No LLM: every executed finding stays in needs_review labelled `llm_unavailable`, like the CLI.
         for (f, v) in out.findings.iter().zip(&out.verdicts) {
             assert_eq!(f.id, v.finding_id);
             if f.status == Status::Ran {
-                assert!(matches!(v.source, Source::Degraded(_)), "{v:?}");
+                assert_eq!(v.source, Source::LlmUnavailable, "{v:?}");
             }
         }
     }

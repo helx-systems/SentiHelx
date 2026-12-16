@@ -1,5 +1,5 @@
 //! stdout is reserved for data the user asked for explicitly: the report (`--report -`), the `eval` result and the
-//! `checks` table, all through `write_stdout`. The MCP server will speak JSON-RPC on it. Everything else
+//! `checks` table, all through `write_stdout`. The MCP server speaks JSON-RPC on it. Everything else
 //! (plan, progress, prompts, hints) goes to stderr.
 #![deny(clippy::print_stdout)]
 
@@ -7,6 +7,8 @@ mod baseline;
 mod config;
 mod eval;
 mod llm;
+#[cfg(feature = "mcp")]
+mod mcp;
 mod redact;
 mod report;
 mod runner;
@@ -90,6 +92,17 @@ enum Command {
     /// Measure triage precision/recall against the expected.toml fixture (does not validate targets.toml)
     #[command(hide = true)]
     Eval(EvalArgs),
+    /// Serve the checks to an AI agent over MCP (stdio); it only scans the targets in targets.toml
+    #[cfg(feature = "mcp")]
+    Mcp(McpArgs),
+}
+
+#[cfg(feature = "mcp")]
+#[derive(Args)]
+struct McpArgs {
+    /// Absolute path to targets.toml (or env SENTIHELX_TARGETS); read once at startup
+    #[arg(long, env = "SENTIHELX_TARGETS")]
+    targets: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -337,6 +350,8 @@ fn main() -> ExitCode {
         Command::Init(args) => init(&args),
         Command::Checks(args) => checks(&args),
         Command::Eval(args) => run_eval(&args),
+        #[cfg(feature = "mcp")]
+        Command::Mcp(args) => mcp::run(args.targets.as_deref()).map_err(config_err),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -37,3 +37,6 @@ jobs:
 
       - name: Run tests
         run: cargo test --all-targets --locked
+
+      - name: Build without the MCP feature
+        run: cargo build --no-default-features --locked
