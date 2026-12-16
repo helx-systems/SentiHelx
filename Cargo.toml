@@ -3,6 +3,13 @@ name = "centinela"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
+description = "Local security scanner for targets you own, usable from the terminal or as an MCP server for agents"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/TicoraX/SentiHelx"
+readme = "README.md"
+keywords = ["security", "scanner", "mcp", "headers", "cors"]
+categories = ["command-line-utilities", "web-programming"]
+exclude = ["targets.toml", "expected.toml", "/target"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
