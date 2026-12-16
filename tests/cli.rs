@@ -164,6 +164,11 @@ impl Env {
             .env_remove("SENTIHELX_REPORT")
             .env_remove("SENTIHELX_TEST_FORCE_ID_MISMATCH")
             .stdin(Stdio::null());
+        // Sin --catalog el binario usa el catálogo embebido; los tests que editan el del tempdir lo pasan explícito.
+        let local_catalog = self.dir.path().join("catalog.toml");
+        if local_catalog.exists() && !extra.contains(&"--catalog") {
+            c.arg("--catalog").arg(local_catalog);
+        }
         for (k, v) in envs {
             c.env(k, v);
         }
@@ -233,7 +238,7 @@ fn terminal_output_redacts_target_credentials() {
         err(&o)
     );
 
-    // 2. Target autorizado con userinfo: el plan en stdout no debe fugar la credencial.
+    // 2. Target autorizado con userinfo: el plan en stderr no debe fugar la credencial.
     let dir = tempfile::tempdir().unwrap();
     let url_with_creds = format!("http://operador:claveultrasecreta@127.0.0.1:{}", t.port);
     std::fs::write(
@@ -256,7 +261,7 @@ fn terminal_output_redacts_target_credentials() {
         .output()
         .unwrap();
     assert_eq!(code(&o2), 0);
-    let plan = out(&o2);
+    let plan = err(&o2);
     assert!(
         !plan.contains("claveultrasecreta"),
         "plan fuga credencial: {plan}"
@@ -316,7 +321,12 @@ fn dry_run_prints_plan_and_sends_nothing() {
     let env = Env::new(t.port, false);
     let o = env.scan(&env.url(), &["--dry-run"], &[]);
     assert_eq!(code(&o), 0, "{}", err(&o));
-    assert!(out(&o).contains("headers-csp-script-unsafe"));
+    assert!(err(&o).contains("headers-csp-script-unsafe"));
+    assert!(
+        out(&o).is_empty(),
+        "stdout is reserved for the report: {}",
+        out(&o)
+    );
     assert_eq!(t.hits.load(Ordering::SeqCst), 0);
     assert!(!env.report().exists());
 }
@@ -328,14 +338,19 @@ fn successful_run_with_cmd_llm() {
     let cmd = env.cmd_printing(&format!("Aquí va:\n```json\n{GOOD_VERDICTS}\n```"));
     let o = env.scan(&env.url(), &["--yes", "--llm-cmd", &cmd], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
-    let stdout = out(&o);
     assert!(
-        stdout.contains("[1/9] headers-csp-script-unsafe... OK"),
-        "{stdout}"
+        out(&o).is_empty(),
+        "stdout is reserved for the report: {}",
+        out(&o)
     );
-    assert!(!stdout.contains("ADVERTENCIA"));
+    let stderr = err(&o);
+    assert!(
+        stderr.contains("[1/9] headers-csp-script-unsafe... OK"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("ADVERTENCIA"));
     assert_eq!(
-        summary_line(&stdout),
+        summary_line(&stderr),
         "3 confirmed, 1 needs_review, 3 likely_fp, 2 NotRun"
     );
     // Los NotRun no van al LLM: su veredicto es el de `no_enviado_verdict` (needs_review, llm_unavailable).
@@ -359,11 +374,10 @@ fn successful_run_with_cmd_llm() {
 }
 
 /// Línea de resumen de `scan`: la única con el desglose por etiqueta.
-fn summary_line(stdout: &str) -> &str {
-    stdout
-        .lines()
+fn summary_line(text: &str) -> &str {
+    text.lines()
         .find(|l| l.contains(" needs_review, "))
-        .unwrap_or_else(|| panic!("falta la línea de resumen: {stdout}"))
+        .unwrap_or_else(|| panic!("falta la línea de resumen: {text}"))
 }
 
 /// Sección del reporte de una prueba: desde su encabezado hasta el siguiente.
@@ -411,7 +425,7 @@ fn all_not_run_scan_never_invokes_the_llm() {
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     assert!(!marker.exists(), "el LLM se invocó sin hallazgos enviables");
     assert_eq!(
-        summary_line(&out(&o)),
+        summary_line(&err(&o)),
         "0 confirmed, 0 needs_review, 0 likely_fp, 9 NotRun"
     );
 }
@@ -443,7 +457,7 @@ fn summary_counts_one_degraded_finding() {
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     // cors-reflected-credentials es la Degraded: no entra en needs_review ni en likely_fp.
     assert_eq!(
-        summary_line(&out(&o)),
+        summary_line(&err(&o)),
         "3 confirmed, 1 needs_review, 2 likely_fp, 2 NotRun, 1 Degraded"
     );
 }
@@ -455,8 +469,8 @@ fn summary_omits_zero_timed_out_and_degraded() {
     let env = Env::new(t.port, false);
     let o = env.scan(&env.url(), &["--yes"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
-    let stdout = out(&o);
-    let line = summary_line(&stdout);
+    let stderr = err(&o);
+    let line = summary_line(&stderr);
     assert_eq!(line, "0 confirmed, 7 needs_review, 0 likely_fp, 2 NotRun");
     assert!(!line.contains("0 TimedOut"), "{line}");
     assert!(!line.contains("0 Degraded"), "{line}");
@@ -468,7 +482,7 @@ fn scan_progress_line_ends_in_vulnerable_for_missing_csp() {
     let env = Env::new(t.port, false);
     let o = env.scan(&env.url(), &["--yes"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
-    let line = out(&o)
+    let line = err(&o)
         .lines()
         .find(|l| l.starts_with("[1/9] headers-csp-script-unsafe..."))
         .map(str::to_owned)
@@ -526,7 +540,7 @@ fn failing_llm_command_degrades_with_warning_and_exit_0() {
     let env = Env::new(t.port, false);
     let o = env.scan(&env.url(), &["--yes", "--llm-cmd", "exit 5"], &[]);
     assert_eq!(code(&o), 0, "{}", err(&o));
-    assert!(out(&o).contains("ADVERTENCIA: triaje degradado"));
+    assert!(err(&o).contains("ADVERTENCIA: triaje degradado"));
     let report = std::fs::read_to_string(env.report()).unwrap();
     assert!(report.contains("needs_review"));
     assert!(report.contains("llm_unavailable"));
@@ -560,7 +574,7 @@ fn hanging_llm_command_times_out_degrades_and_leaves_no_process_alive() {
         started.elapsed()
     );
     assert_eq!(code(&o), 0, "{}", err(&o));
-    assert!(out(&o).contains("timeout"), "{}", out(&o));
+    assert!(err(&o).contains("timeout"), "{}", err(&o));
     assert!(std::fs::read_to_string(env.report())
         .unwrap()
         .contains("llm_unavailable"));
@@ -589,7 +603,7 @@ fn no_llm_configured_runs_scan_with_explicit_notice() {
     let env = Env::new(t.port, false);
     let o = env.scan(&env.url(), &["--yes"], &[]);
     assert_eq!(code(&o), 0, "{}", err(&o));
-    assert!(out(&o).contains("sin LLM configurado; usa --llm, --llm-cmd o --llm-url"));
+    assert!(err(&o).contains("sin LLM configurado; usa --llm, --llm-cmd o --llm-url"));
     assert!(env.report().exists());
 }
 
@@ -601,7 +615,7 @@ fn llm_response_with_extra_severity_field_is_degraded_invalid() {
     let cmd = env.cmd_printing(bad);
     let o = env.scan(&env.url(), &["--yes", "--llm-cmd", &cmd], &[]);
     assert_eq!(code(&o), 0, "{}", err(&o));
-    assert!(out(&o).contains("ADVERTENCIA"));
+    assert!(err(&o).contains("ADVERTENCIA"));
     let report = std::fs::read_to_string(env.report()).unwrap();
     assert!(report.contains("degraded (invalid)"), "{report}");
     assert!(!report.contains("- Etiqueta: confirmed"));
@@ -716,7 +730,7 @@ fn config_file_selects_llm_and_report_path() {
     );
     let o = env.scan(&env.url(), &["--yes", "--config", "sentihelx.toml"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
-    assert!(out(&o).contains("3 confirmed, 1 needs_review, 3 likely_fp, 2 NotRun"));
+    assert!(err(&o).contains("3 confirmed, 1 needs_review, 3 likely_fp, 2 NotRun"));
     let report = std::fs::read_to_string(env.dir.path().join("desde-archivo.md")).unwrap();
     assert!(report.contains("llm"));
     assert!(!env.report().exists());
@@ -832,7 +846,7 @@ fn flag_llm_cmd_overrides_broken_cmd_in_config_file() {
     let cmd = env.cmd_printing(GOOD_VERDICTS);
     let o = env.scan(&env.url(), &["--yes", "--llm-cmd", &cmd], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
-    assert!(!out(&o).contains("ADVERTENCIA"));
+    assert!(!err(&o).contains("ADVERTENCIA"));
 }
 
 #[test]
@@ -1091,14 +1105,59 @@ fn eval_without_llm_is_a_usage_error() {
 }
 
 #[test]
-fn eval_without_catalog_exits_1_and_never_calls_the_llm() {
+fn eval_with_explicit_missing_catalog_exits_1_and_never_calls_the_llm() {
     let env = EvalEnv::new(|_| true);
-    std::fs::remove_file(env.dir.path().join("catalog.toml")).unwrap();
     let cmd = env.cmd_printing(&eval_llm_response());
-    let o = env.eval(&["--llm-cmd", &cmd]);
+    let o = env.eval(&["--llm-cmd", &cmd, "--catalog", "no-such-catalog.toml"]);
     assert_eq!(code(&o), 1, "{}{}", out(&o), err(&o));
-    assert!(err(&o).contains("catalog.toml"), "{}", err(&o));
-    assert!(!out(&o).contains("Evaluando"), "{}", out(&o));
+    assert!(err(&o).contains("no-such-catalog.toml"), "{}", err(&o));
+    // "Evaluando" se imprime justo antes de la llamada al LLM.
+    assert!(!err(&o).contains("Evaluando"), "{}", err(&o));
+    assert!(out(&o).is_empty(), "{}", out(&o));
+}
+
+#[test]
+fn eval_without_catalog_flag_uses_the_embedded_catalog_even_if_cwd_has_a_different_one() {
+    let env = EvalEnv::new(|_| true);
+    // Un catalog.toml en el cwd no se lee sin ruta explícita: este traería otro criterio.
+    std::fs::write(
+        env.dir.path().join("catalog.toml"),
+        "[[test]]\nid = \"x\"\ncategory = \"c\"\nseverity = \"low\"\nmethod = \"GET\"\npath = \"/\"\ncheck = \"security_headers\"\ncriterion = \"CRITERIO-DEL-CWD\"\n",
+    )
+    .unwrap();
+    let expected = env.dir.path().join("expected.toml");
+    let src = std::fs::read_to_string(&expected).unwrap();
+    let old = src
+        .lines()
+        .find(|l| l.starts_with("test_id = "))
+        .unwrap()
+        .to_owned();
+    std::fs::write(
+        &expected,
+        src.replace(&old, "test_id = \"headers-security-basic\""),
+    )
+    .unwrap();
+    let dump = env.dir.path().join("stdin.txt");
+    let llm = env.dir.path().join("llm_resp.txt");
+    std::fs::write(&llm, eval_llm_response()).unwrap();
+    let cmd = if cfg!(windows) {
+        format!(
+            "findstr \"^\" > \"{}\" & type \"{}\"",
+            dump.display(),
+            llm.display()
+        )
+    } else {
+        format!(
+            "tee \"{}\" > /dev/null; cat \"{}\"",
+            dump.display(),
+            llm.display()
+        )
+    };
+    let o = env.eval(&["--llm-cmd", &cmd]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    let sent = std::fs::read_to_string(&dump).unwrap();
+    assert!(sent.contains("X-Content-Type-Options"), "{sent}");
+    assert!(!sent.contains("CRITERIO-DEL-CWD"), "{sent}");
 }
 
 #[test]
@@ -1345,9 +1404,9 @@ fn format_json_writes_reporte_json_by_default_and_no_markdown() {
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     assert!(!env.report().exists());
     assert!(
-        out(&o).contains("Reporte: sentihelx-report.json"),
+        err(&o).contains("Reporte: sentihelx-report.json"),
         "{}",
-        out(&o)
+        err(&o)
     );
     let v = read_json(&env.dir.path().join("sentihelx-report.json"));
     assert_eq!(v["schema"], "sentihelx.report/1");
@@ -1366,6 +1425,57 @@ fn format_json_writes_reporte_json_by_default_and_no_markdown() {
     assert_eq!(findings[4]["status"], "not_run");
     assert_eq!(findings[4]["source"], "llm_unavailable");
     assert!(findings[0].get("request").is_none() && findings[0].get("response").is_none());
+}
+
+#[test]
+fn report_dash_writes_the_json_report_to_stdout_and_creates_no_file() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let o = env.scan(
+        &env.url(),
+        &["--yes", "--format", "json", "--report", "-"],
+        &[],
+    );
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    // Todo stdout es el reporte: parsea entero como JSON.
+    let v: serde_json::Value = serde_json::from_str(&out(&o))
+        .unwrap_or_else(|e| panic!("stdout no es JSON ({e}): {}", out(&o)));
+    assert_eq!(v["schema"], "sentihelx.report/1");
+    assert_eq!(v["findings"].as_array().unwrap().len(), CATALOG_IDS.len());
+    // El progreso y el resumen siguen saliendo, por stderr.
+    assert!(
+        err(&o).contains("[1/9] headers-csp-script-unsafe"),
+        "{}",
+        err(&o)
+    );
+    let entries: Vec<_> = std::fs::read_dir(env.dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(!entries.iter().any(|n| n == "-"), "{entries:?}");
+    assert!(
+        !entries.iter().any(|n| n.starts_with("sentihelx-report")),
+        "{entries:?}"
+    );
+}
+
+#[test]
+fn scan_from_a_dir_without_catalog_toml_runs_the_embedded_catalog() {
+    let t = target_server();
+    let env = Env::new(t.port, true);
+    std::fs::remove_file(env.dir.path().join("catalog.toml")).unwrap();
+    let o = env.scan(&env.url(), &["--yes", "--format", "json"], &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    let v = read_json(&env.dir.path().join("sentihelx-report.json"));
+    let findings = v["findings"].as_array().unwrap();
+    let ids: Vec<&str> = findings
+        .iter()
+        .map(|f| f["test_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, CATALOG_IDS);
+    // 9 pruebas en el catálogo, 1 deshabilitada: con identidades, las 8 restantes corren.
+    let ran = findings.iter().filter(|f| f["status"] == "ran").count();
+    assert_eq!(ran, 8, "{}", err(&o));
 }
 
 #[test]
@@ -1561,11 +1671,11 @@ fn unknown_key_in_targets_exits_1_at_load_without_requests_or_leaking_it() {
 fn plan_fingerprint(env: &Env) -> String {
     let o = env.scan(&env.url(), &["--dry-run"], &[]);
     assert_eq!(code(&o), 0, "{}", err(&o));
-    let stdout = out(&o);
-    let hex = stdout
+    let stderr = err(&o);
+    let hex = stderr
         .lines()
         .find_map(|l| l.strip_prefix("Huella de la lista blanca: "))
-        .unwrap_or_else(|| panic!("el plan no imprime la huella:\n{stdout}"));
+        .unwrap_or_else(|| panic!("el plan no imprime la huella:\n{stderr}"));
     assert_eq!(hex.len(), 12, "{hex}");
     assert!(
         hex.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')),
@@ -1718,7 +1828,7 @@ fn baseline_fixed_is_classified_in_all_three_formats() {
 
     let o = bl_scan(&env, "json", "now.json", &["--baseline", base]);
     bl_ok(&o);
-    assert!(out(&o).contains("Comparación con el baseline: 2 arreglado(s), 0 nuevo(s), 0 sigue(n), 0 sin comparar, 5 sin hallazgo, 2 sin veredicto en ambas corridas"), "{}", out(&o));
+    assert!(err(&o).contains("Comparación con el baseline: 2 arreglado(s), 0 nuevo(s), 0 sigue(n), 0 sin comparar, 5 sin hallazgo, 2 sin veredicto en ambas corridas"), "{}", err(&o));
     let v = read_json(&env.dir.path().join("now.json"));
     assert_eq!(
         bl_classes(&v),
@@ -1956,17 +2066,17 @@ fn different_fingerprint_with_same_url_warns_and_still_compares() {
     let dry = env.scan(&env.url(), &["--dry-run", "--baseline", base], &[]);
     bl_ok(&dry);
     assert!(
-        out(&dry).contains("Aviso: la lista blanca cambió desde el baseline"),
+        err(&dry).contains("Aviso: la lista blanca cambió desde el baseline"),
         "{}",
-        out(&dry)
+        err(&dry)
     );
 
     let o = bl_scan(&env, "json", "now.json", &["--baseline", base]);
     bl_ok(&o);
     assert!(
-        out(&o).contains("Aviso: la lista blanca cambió desde el baseline"),
+        err(&o).contains("Aviso: la lista blanca cambió desde el baseline"),
         "{}",
-        out(&o)
+        err(&o)
     );
     let v = read_json(&env.dir.path().join("now.json"));
     assert_eq!(v["baseline"]["fingerprint_matches"], false);
@@ -2089,9 +2199,9 @@ fn json_report_writes_generated_at_and_the_next_run_shows_it_everywhere() {
     let o = bl_scan(&env, "json", "b.json", &["--baseline", a]);
     bl_ok(&o);
     assert!(
-        out(&o).contains(&format!("(generado {date})")),
+        err(&o).contains(&format!("(generado {date})")),
         "{}",
-        out(&o)
+        err(&o)
     );
     let second = read_json(&env.dir.path().join("b.json"));
     assert_eq!(second["baseline"]["generated_at"], date.as_str());
@@ -2179,7 +2289,7 @@ fn paths_override_runs_new_routes_and_plan_lists_them() {
         !lines.iter().any(|l| l.contains("/api/resource")),
         "{lines:?}"
     );
-    let plan = out(&o);
+    let plan = err(&o);
     assert!(
         plan.contains("auth-bypass-admin (GET /panel) [override de ruta; catálogo: /admin]"),
         "{plan}"
@@ -2209,7 +2319,7 @@ fn without_paths_catalog_routes_and_plan_are_unchanged() {
         lines.iter().any(|l| l.starts_with("GET /api/resource/r1 ")),
         "{lines:?}"
     );
-    assert!(!out(&o).contains("override"), "{}", out(&o));
+    assert!(!err(&o).contains("override"), "{}", err(&o));
 }
 
 #[test]
@@ -2259,9 +2369,9 @@ fn baseline_without_overrides_then_run_with_overrides_warns_whitelist_changed() 
     let o = bl_scan(&env, "json", "now.json", &["--baseline", base]);
     bl_ok(&o);
     assert!(
-        out(&o).contains("Aviso: la lista blanca cambió desde el baseline"),
+        err(&o).contains("Aviso: la lista blanca cambió desde el baseline"),
         "{}",
-        out(&o)
+        err(&o)
     );
     let v = read_json(&env.dir.path().join("now.json"));
     assert_eq!(v["baseline"]["fingerprint_matches"], false);
@@ -2315,9 +2425,9 @@ fn accepted_override_is_printed_in_the_plan_exactly_as_the_server_receives_it() 
         let o = env.scan(&env.url(), &["--yes"], &[]);
         assert_eq!(code(&o), 0, "{path}: {}{}", out(&o), err(&o));
         assert!(
-            out(&o).contains(&format!("auth-bypass-admin (GET {path}) [override")),
+            err(&o).contains(&format!("auth-bypass-admin (GET {path}) [override")),
             "{path}: {}",
-            out(&o)
+            err(&o)
         );
         let lines = request_lines(&t);
         assert!(
@@ -2339,7 +2449,7 @@ fn override_on_a_test_with_both_path_and_path_template_prints_what_the_check_rea
     add_paths(&env, "t = \"/new\"");
     let o = env.scan(&env.url(), &["--yes"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
-    assert!(out(&o).contains("t (GET /new) [override"), "{}", out(&o));
+    assert!(err(&o).contains("t (GET /new) [override"), "{}", err(&o));
     let lines = request_lines(&t);
     assert_eq!(lines, vec!["GET /new HTTP/1.1".to_string()], "{lines:?}");
 }
@@ -2440,7 +2550,7 @@ fn plan_prints_redacted_llm_backend_and_strips_ansi() {
         &[("SENTIHELX_LLM_KEY", "sk-no-imprimir")],
     );
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
-    let s = out(&o);
+    let s = err(&o);
     assert!(s.contains("LLM:"), "{s}");
     assert!(!s.contains("clave_llm"), "{s}");
     assert!(!s.contains("secreto_q"), "{s}");

@@ -1,3 +1,7 @@
+//! stdout is reserved for the report (`--report -`) and the `eval` result: the MCP server (T6) will speak
+//! JSON-RPC on it. Everything else goes to stderr.
+#![deny(clippy::print_stdout)]
+
 mod baseline;
 mod config;
 mod eval;
@@ -5,6 +9,7 @@ mod llm;
 mod redact;
 mod report;
 mod runner;
+mod scan;
 mod settings;
 mod triage;
 mod types;
@@ -28,8 +33,6 @@ pub(crate) fn is_interrupted() -> bool {
 }
 
 use clap::{Args, Parser, Subcommand};
-use time::format_description::well_known::Rfc3339;
-use time::OffsetDateTime;
 
 use crate::baseline::Baseline;
 use crate::config::{Catalog, Target};
@@ -85,7 +88,7 @@ enum Command {
 struct EvalArgs {
     #[arg(long, default_value = "expected.toml")]
     expected: PathBuf,
-    /// Catálogo del que salen los criterios (mismo default que `scan`: `catalog.toml`, env SENTIHELX_CATALOG o [paths])
+    /// Catálogo del que salen los criterios (mismo default que `scan`: el embebido, env SENTIHELX_CATALOG o [paths])
     #[arg(long)]
     catalog: Option<PathBuf>,
     /// Además de stdout, escribe el reporte (atómico) en esta ruta
@@ -145,10 +148,10 @@ struct ScanArgs {
     /// Por defecto `targets.toml` (o env SENTIHELX_TARGETS, o [paths] de sentihelx.toml)
     #[arg(long)]
     targets: Option<PathBuf>,
-    /// Por defecto `catalog.toml` (o env SENTIHELX_CATALOG, o [paths])
+    /// Por defecto el catálogo embebido en el binario (o env SENTIHELX_CATALOG, o [paths])
     #[arg(long)]
     catalog: Option<PathBuf>,
-    /// Por defecto `sentihelx-report.md`, `sentihelx-report.json` o `sentihelx-report.sarif` según --format (o env SENTIHELX_REPORT, o [paths])
+    /// Por defecto `sentihelx-report.md`, `sentihelx-report.json` o `sentihelx-report.sarif` según --format (o env SENTIHELX_REPORT, o [paths]); `-` escribe el reporte en stdout y no crea archivo
     #[arg(long)]
     report: Option<PathBuf>,
     /// Formato del reporte: md (humanos), json o sarif 2.1.0 (CI)
@@ -208,19 +211,21 @@ fn check_env_vars() -> Result<(), CliError> {
     Ok(())
 }
 
-/// Ruta del catálogo, compartida por `scan` y `eval`: flag > SENTIHELX_CATALOG > [paths] > `catalog.toml`.
-fn catalog_path_of(flag: &Option<PathBuf>, file: &settings::FileConfig) -> PathBuf {
-    settings::resolve_path(
+/// Catálogo compartido por `scan` y `eval`: flag > SENTIHELX_CATALOG > [paths] > el catálogo embebido en el binario.
+fn read_catalog(flag: &Option<PathBuf>, file: &settings::FileConfig) -> Result<Catalog, CliError> {
+    // Default vacío: sin ruta explícita no se lee ningún archivo del cwd.
+    let path = settings::resolve_path(
         flag.as_deref(),
         "SENTIHELX_CATALOG",
         &env_var,
         file.paths.as_ref().and_then(|p| p.catalog.as_deref()),
-        "catalog.toml",
-    )
-}
-
-fn read_catalog(path: &std::path::Path) -> Result<Catalog, CliError> {
-    let src = std::fs::read_to_string(path).map_err(|e| {
+        "",
+    );
+    if path.as_os_str().is_empty() {
+        return config::load_catalog(config::DEFAULT_CATALOG)
+            .map_err(|e| CliError::new(EXIT_CONFIG, format!("embedded catalog: {e}")));
+    }
+    let src = std::fs::read_to_string(&path).map_err(|e| {
         CliError::new(
             EXIT_CONFIG,
             format!("no se pudo leer {}: {e}", path.display()),
@@ -322,7 +327,6 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         from_file.and_then(|p| p.targets.as_ref()),
         "targets.toml",
     );
-    let catalog_path = catalog_path_of(&args.catalog, &file);
     let report_path = path_of(
         &args.report,
         "SENTIHELX_REPORT",
@@ -344,20 +348,8 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     })?;
     let targets = config::load_targets(&targets_src)
         .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?;
-    let wanted = args.target.trim_end_matches('/');
-    let target: &Target = targets
-        .targets
-        .iter()
-        .find(|t| t.url.trim_end_matches('/') == wanted)
-        .ok_or_else(|| {
-            CliError::new(
-                EXIT_CONFIG,
-                format!(
-                    "target no autorizado en targets.toml: {}",
-                    redact::redact_urls(&args.target)
-                ),
-            )
-        })?;
+    let target: &Target =
+        scan::authorize(&targets, &args.target).map_err(|e| CliError::new(EXIT_CONFIG, e))?;
 
     // El baseline se lee y valida entero antes de resolver DNS o mandar nada (y antes de escribir
     // el reporte, que puede ser el mismo archivo).
@@ -373,31 +365,39 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         .transpose()
         .map_err(|e: baseline::BaselineError| config_err(e))?;
 
-    let catalog = read_catalog(&catalog_path)?;
+    let catalog = read_catalog(&args.catalog, &file)?;
 
-    config::validate_path_overrides(target, &catalog)
-        .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?;
+    let prepared = scan::prepare(&catalog, target, &None).map_err(|e| match e {
+        scan::ScanError::PathOverrides(e) => {
+            CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display()))
+        }
+        other => CliError::new(EXIT_CONFIG, other),
+    })?;
+    let catalog = &prepared.catalog;
 
-    let addr = runner::resolve_target(target).map_err(|e| CliError::new(EXIT_CONFIG, e))?;
-
-    print_plan(&targets_path, target, addr, &catalog, backend.as_ref());
+    print_plan(
+        &targets_path,
+        target,
+        prepared.addr,
+        catalog,
+        backend.as_ref(),
+    );
     if let (Some(path), Some(b)) = (&args.baseline, &baseline) {
         print_baseline(path, b, &fingerprint);
     }
     if args.dry_run {
-        println!("--dry-run: no se mandó ningún request.");
+        eprintln!("--dry-run: no se mandó ningún request.");
         return Ok(());
     }
     confirm(args.yes)?;
 
-    let now = OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .map_err(|e| CliError::new(EXIT_CONFIG, format!("no se pudo formatear la hora: {e}")))?;
-    println!("Ejecutando {} prueba(s)...", catalog.tests.len());
+    eprintln!("Ejecutando {} prueba(s)...", catalog.tests.len());
     let total = catalog.tests.len();
-    let findings = runner::run(&catalog, target, addr, &now, &mut |f| {
-        print_progress(f, total);
-    });
+    let scan::Run {
+        findings,
+        generated_at: now,
+    } = scan::execute(&prepared, target, &mut |f| print_progress(f, total))
+        .map_err(|e| CliError::new(EXIT_CONFIG, e))?;
     if is_interrupted() {
         return Err(CliError::new(
             EXIT_INTERRUPTED as u8,
@@ -406,7 +406,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     }
 
     if matches!(backend, Some(Backend::Preset(_))) {
-        println!(
+        eprintln!(
             "Aviso: preset LLM en modo solo texto (sin herramientas): la evidencia del target no puede disparar acciones."
         );
     }
@@ -432,13 +432,15 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
             .iter()
             .any(|v| matches!(v.source, Source::Degraded(_)));
     for a in &outcome.anomalies {
-        println!("anomalía del triaje: {}", strip_ansi(a));
+        eprintln!("anomalía del triaje: {}", strip_ansi(a));
     }
 
     let cwes = catalog.cwes();
     let writer = AtomicFileWriter {
         path: report_path.clone(),
     };
+    // `--report -` (también vía env o [paths]): el reporte va a stdout y no se crea ningún archivo.
+    let to_stdout = report_path == Path::new("-");
     triage::publish(
         &findings,
         &outcome.verdicts,
@@ -467,22 +469,32 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
                 comparison.as_ref(),
             ),
         },
-        &|content| writer.write_report(content),
+        &|content| {
+            if to_stdout {
+                write_stdout(content)
+            } else {
+                writer.write_report(content)
+            }
+        },
     )
     .map_err(|e| CliError::new(e.exit_code() as u8, e))?;
 
     if degraded {
         let why = llm_failure.unwrap_or_else(|| "veredictos fuera de esquema o ausentes".into());
-        println!(
+        eprintln!(
             "ADVERTENCIA: triaje degradado ({}). Los hallazgos ejecutados quedan en needs_review hasta revisarlos a mano.",
             strip_ansi(&why)
         );
     }
-    println!("{}", summary(&findings, &outcome.verdicts));
+    eprintln!("{}", summary(&findings, &outcome.verdicts));
     if let Some(c) = &comparison {
-        println!("{}", c.summary());
+        eprintln!("{}", c.summary());
     }
-    println!("Reporte: {}", report_path.display());
+    if to_stdout {
+        eprintln!("Report: written to stdout");
+    } else {
+        eprintln!("Reporte: {}", report_path.display());
+    }
 
     if let Some(threshold) = args.fail_on {
         let min_sev: Severity = threshold.into();
@@ -548,9 +560,9 @@ fn run_eval(args: &EvalArgs) -> Result<(), CliError> {
             "eval requiere un LLM: usa --llm, --llm-cmd o --llm-url con --llm-model (o [llm] en sentihelx.toml)",
         )
     })?;
-    let criteria = read_catalog(&catalog_path_of(&args.catalog, &file))?.criteria();
-    println!("LLM: {}", backend.describe());
-    println!("Evaluando el holdout con 1 llamada al LLM...");
+    let criteria = read_catalog(&args.catalog, &file)?.criteria();
+    eprintln!("LLM: {}", backend.describe());
+    eprintln!("Evaluando el holdout con 1 llamada al LLM...");
     let evaluation =
         eval::run(&fixture, Some(&backend), &criteria, llm_timeout()).map_err(|e| match e {
             eval::EvalError::Llm(llm::LlmError::Interrupted) => {
@@ -570,8 +582,16 @@ fn run_eval(args: &EvalArgs) -> Result<(), CliError> {
                 )
             })?;
     }
-    println!("{report}");
+    write_stdout(&report)
+        .map_err(|e| CliError::new(EXIT_CONFIG, format!("no se pudo escribir en stdout: {e}")))?;
     Ok(())
+}
+
+/// Único punto que escribe en stdout: el reporte (`--report -`) y el resultado de `eval`.
+fn write_stdout(content: &str) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
+    out.write_all(content.as_bytes())?;
+    out.flush()
 }
 
 fn print_plan(
@@ -581,21 +601,21 @@ fn print_plan(
     catalog: &Catalog,
     backend: Option<&Backend>,
 ) {
-    println!("Target: {}", baseline::display_url(&target.url));
-    println!(
+    eprintln!("Target: {}", baseline::display_url(&target.url));
+    eprintln!(
         "Autorizado por {} (owner = true); IP fijada para toda la corrida: {}",
         strip_ansi(&targets_path.display().to_string()),
         addr.ip()
     );
-    println!(
+    eprintln!(
         "Huella de la lista blanca: {}",
         config::target_fingerprint(target)
     );
-    println!(
+    eprintln!(
         "LLM: {}",
         backend.map_or_else(|| "ninguno".to_string(), Backend::describe)
     );
-    println!("Pruebas:");
+    eprintln!("Pruebas:");
     for (i, t) in catalog.tests.iter().enumerate() {
         let shown = |t: &config::TestDef| {
             t.path
@@ -611,7 +631,7 @@ fn print_plan(
         } else {
             String::new()
         };
-        println!(
+        eprintln!(
             "  [{}/{}] {} ({} {}){over}{note}",
             i + 1,
             catalog.tests.len(),
@@ -625,11 +645,11 @@ fn print_plan(
 /// Fecha y huella del baseline ya están validadas (RFC 3339 y 12 hexadecimales).
 fn print_baseline(path: &Path, baseline: &Baseline, fingerprint: &str) {
     match &baseline.generated_at {
-        Some(date) => println!("Baseline: {} (generado {date})", path.display()),
-        None => println!("Baseline: {}", path.display()),
+        Some(date) => eprintln!("Baseline: {} (generado {date})", path.display()),
+        None => eprintln!("Baseline: {}", path.display()),
     }
     if baseline.fingerprint != fingerprint {
-        println!(
+        eprintln!(
             "Aviso: la lista blanca cambió desde el baseline (huella del baseline {}, actual {fingerprint}).",
             baseline.fingerprint
         );
@@ -680,7 +700,7 @@ fn confirm(yes: bool) -> Result<(), CliError> {
     }
 }
 
-/// Una línea por prueba, impresa al terminar; el flush evita que el buffer de stdout la retrase.
+/// Una línea por prueba, impresa al terminar.
 fn print_progress(f: &Finding, total: usize) {
     let outcome = match &f.status {
         Status::Ran => progress_label(&f.evidence).to_owned(),
@@ -688,14 +708,13 @@ fn print_progress(f: &Finding, total: usize) {
         Status::TimedOut(r) => format!("TimedOut ({r})"),
         Status::Degraded(r) => format!("Degraded ({r})"),
     };
-    println!(
+    eprintln!(
         "[{}/{}] {}... {}",
         f.order + 1,
         total,
         strip_ansi(&f.test_id),
         strip_ansi(&outcome)
     );
-    let _ = std::io::stdout().flush();
 }
 
 /// Triaje en una llamada. Devuelve el merge y, si el LLM no se pudo usar, la causa.
@@ -711,9 +730,9 @@ fn triage_findings(
         return (triage::merge(findings, Ok(vec![])), None);
     }
     if backend.is_some() {
-        println!("Triaje LLM (1 llamada)...");
+        eprintln!("Triaje LLM (1 llamada)...");
         if matches!(backend, Some(llm::Backend::Cmd(_))) {
-            println!(
+            eprintln!(
                 "Aviso: --llm-cmd recibe evidencia del target (dato no confiable). Si el CLI tiene herramientas, invócalo en modo solo texto (p. ej. `claude -p --tools \"\"`)."
             );
         }

@@ -1,0 +1,281 @@
+//! Single scan route shared by the CLI and (T6) the MCP server: authorization, path-override validation,
+//! category filter, one-shot DNS pinning, the run, and the G3.3 id assertion.
+
+use std::fmt;
+use std::net::SocketAddr;
+
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
+
+use crate::config::{self, Catalog, ConfigError, Target, Targets};
+use crate::redact::redact_urls;
+use crate::runner::{self, RunnerError};
+use crate::triage::{self, TriageError};
+use crate::types::{Finding, Verdict};
+
+/// Categories to run (`category` field of the catalog); `None` = every test.
+pub type CategoryFilter = Option<Vec<String>>;
+
+/// The URL is not in the allowlist. Display redacts embedded credentials.
+#[derive(Debug)]
+pub struct AuthError(String);
+
+impl fmt::Display for AuthError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "target no autorizado en targets.toml: {}",
+            redact_urls(&self.0)
+        )
+    }
+}
+
+impl std::error::Error for AuthError {}
+
+/// The allowlist entry for `url` (trailing slashes ignored); nothing runs against a URL that is not listed.
+pub fn authorize<'a>(targets: &'a Targets, url: &str) -> Result<&'a Target, AuthError> {
+    let wanted = url.trim_end_matches('/');
+    targets
+        .targets
+        .iter()
+        .find(|t| t.url.trim_end_matches('/') == wanted)
+        .ok_or_else(|| AuthError(url.to_owned()))
+}
+
+#[derive(Debug)]
+pub enum ScanError {
+    /// `[target.paths]` names a test that the catalog does not have (or an invalid path).
+    PathOverrides(ConfigError),
+    /// DNS or IP policy rejected the target; no request was sent.
+    Resolve(RunnerError),
+    Clock(time::error::Format),
+    /// The G3.3 assertion failed: verdict ids do not match finding ids.
+    Triage(TriageError),
+}
+
+impl fmt::Display for ScanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PathOverrides(e) => write!(f, "{e}"),
+            Self::Resolve(e) => write!(f, "{e}"),
+            Self::Clock(e) => write!(f, "could not format the current time: {e}"),
+            Self::Triage(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for ScanError {}
+
+/// A validated scan plan: the filtered catalog and the IP pinned for the whole run.
+pub struct Prepared {
+    pub catalog: Catalog,
+    pub addr: SocketAddr,
+}
+
+/// Everything that can fail before the first request: path overrides (against the full catalog), the
+/// category filter, and the single DNS resolution.
+pub fn prepare(
+    catalog: &Catalog,
+    target: &Target,
+    filter: &CategoryFilter,
+) -> Result<Prepared, ScanError> {
+    config::validate_path_overrides(target, catalog).map_err(ScanError::PathOverrides)?;
+    let mut catalog = catalog.clone();
+    if let Some(categories) = filter {
+        catalog.tests.retain(|t| categories.contains(&t.category));
+    }
+    let addr = runner::resolve_target(target).map_err(ScanError::Resolve)?;
+    Ok(Prepared { catalog, addr })
+}
+
+/// Raw result of the run, before triage.
+pub struct Run {
+    pub findings: Vec<Finding>,
+    pub generated_at: String,
+}
+
+/// Sends the requests of `prepared` to `addr`. `on_finding` fires once per test, in order.
+pub fn execute(
+    prepared: &Prepared,
+    target: &Target,
+    on_finding: &mut dyn FnMut(&Finding),
+) -> Result<Run, ScanError> {
+    let generated_at = OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .map_err(ScanError::Clock)?;
+    let findings = runner::run(
+        &prepared.catalog,
+        target,
+        prepared.addr,
+        &generated_at,
+        on_finding,
+    );
+    Ok(Run {
+        findings,
+        generated_at,
+    })
+}
+
+#[allow(dead_code)] // consumed by the MCP server (T6)
+pub struct ScanOutcome {
+    pub findings: Vec<Finding>,
+    pub verdicts: Vec<Verdict>,
+    pub anomalies: Vec<String>,
+    pub fingerprint: String,
+    pub generated_at: String,
+}
+
+/// Full no-LLM scan: `prepare` + `execute` + `triage::merge(.., Ok(vec![]))` + `assert_ids`.
+/// The CLI runs `prepare`/`execute` itself because it prints the plan, confirms and triages with an LLM
+/// in between; `triage::publish` makes the same `assert_ids` check before it renders.
+#[allow(dead_code)] // consumed by the MCP server (T6); covered by the unit tests below
+pub fn scan_core(
+    catalog: &Catalog,
+    target: &Target,
+    filter: &CategoryFilter,
+    on_finding: &mut dyn FnMut(&Finding),
+) -> Result<ScanOutcome, ScanError> {
+    let prepared = prepare(catalog, target, filter)?;
+    let Run {
+        findings,
+        generated_at,
+    } = execute(&prepared, target, on_finding)?;
+    let merged = triage::merge(&findings, Ok(vec![]));
+    triage::assert_ids(&findings, &merged.verdicts).map_err(ScanError::Triage)?;
+    Ok(ScanOutcome {
+        findings,
+        verdicts: merged.verdicts,
+        anomalies: merged.anomalies,
+        fingerprint: config::target_fingerprint(target),
+        generated_at,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{Source, Status};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn targets(urls: &[&str]) -> Targets {
+        let src: String = urls
+            .iter()
+            .map(|u| format!("[[target]]\nurl = \"{u}\"\nowner = true\n"))
+            .collect();
+        config::load_targets(&src).unwrap()
+    }
+
+    #[test]
+    fn authorize_accepts_a_listed_url_ignoring_trailing_slash() {
+        let t = targets(&["https://a.example.com", "https://b.example.com/"]);
+        assert_eq!(
+            authorize(&t, "https://a.example.com/").unwrap().url,
+            "https://a.example.com"
+        );
+        assert_eq!(
+            authorize(&t, "https://b.example.com").unwrap().url,
+            "https://b.example.com/"
+        );
+    }
+
+    #[test]
+    fn authorize_rejects_an_unlisted_url_and_redacts_credentials() {
+        let t = targets(&["https://a.example.com"]);
+        for url in ["https://evil.example.com", "https://a.example.com.evil.io"] {
+            assert!(authorize(&t, url).is_err(), "{url}");
+        }
+        let msg = authorize(&t, "https://u:hunter2secret@x.example.com")
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("target no autorizado"), "{msg}");
+        assert!(!msg.contains("hunter2secret"), "{msg}");
+    }
+
+    /// Answers every request with a bare 200 until the process exits; returns the port and a hit counter.
+    fn serve_ok() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = hits.clone();
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let Ok(mut s) = conn else { continue };
+                h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf);
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    );
+                });
+            }
+        });
+        (port, hits)
+    }
+
+    fn local_target(port: u16) -> Target {
+        let src = format!(
+            "[[target]]\nurl = \"http://127.0.0.1:{port}\"\nowner = true\nallow_private = true\nallowed_methods = [\"GET\", \"OPTIONS\"]\n"
+        );
+        config::load_targets(&src).unwrap().targets.remove(0)
+    }
+
+    #[test]
+    fn scan_core_runs_only_the_filtered_categories_and_covers_every_finding() {
+        let (port, hits) = serve_ok();
+        let target = local_target(port);
+        let catalog = config::load_catalog(config::DEFAULT_CATALOG).unwrap();
+        let filter: CategoryFilter = Some(vec!["cookies".into(), "exposure".into()]);
+        let expected: Vec<&str> = catalog
+            .tests
+            .iter()
+            .filter(|t| t.category == "cookies" || t.category == "exposure")
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(expected.len(), 2, "the embedded catalog changed shape");
+
+        let mut progress = 0;
+        let out = scan_core(&catalog, &target, &filter, &mut |_| progress += 1).unwrap();
+
+        let ids: Vec<&str> = out.findings.iter().map(|f| f.test_id.as_str()).collect();
+        assert_eq!(ids, expected);
+        assert_eq!(progress, 2);
+        assert_eq!(out.verdicts.len(), out.findings.len());
+        assert_eq!(out.fingerprint, config::target_fingerprint(&target));
+        assert!(out.anomalies.is_empty());
+        assert!(!out.generated_at.is_empty());
+        assert!(hits.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        // No LLM: every executed finding stays in needs_review, never a fabricated verdict.
+        for (f, v) in out.findings.iter().zip(&out.verdicts) {
+            assert_eq!(f.id, v.finding_id);
+            if f.status == Status::Ran {
+                assert!(matches!(v.source, Source::Degraded(_)), "{v:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn scan_core_without_filter_runs_the_whole_catalog() {
+        let (port, _) = serve_ok();
+        let target = local_target(port);
+        let catalog = config::load_catalog(config::DEFAULT_CATALOG).unwrap();
+        let out = scan_core(&catalog, &target, &None, &mut |_| {}).unwrap();
+        assert_eq!(out.findings.len(), catalog.tests.len());
+    }
+
+    #[test]
+    fn prepare_rejects_a_path_override_for_an_unknown_test_before_resolving() {
+        let target = config::load_targets(
+            "[[target]]\nurl = \"http://127.0.0.1:9\"\nowner = true\nallow_private = true\n[target.paths]\nno-such-test = \"/x\"\n",
+        )
+        .unwrap()
+        .targets
+        .remove(0);
+        let catalog = config::load_catalog(config::DEFAULT_CATALOG).unwrap();
+        assert!(matches!(
+            prepare(&catalog, &target, &None),
+            Err(ScanError::PathOverrides(_))
+        ));
+    }
+}

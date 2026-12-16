@@ -303,6 +303,9 @@ pub(crate) fn id_has_invalid_shape(id: &str) -> bool {
     id.trim().is_empty() || id.len() > MAX_ID_BYTES || id.chars().any(char::is_control)
 }
 
+/// Catalog compiled into the binary; used when no `--catalog`, env or `[paths]` entry names one.
+pub const DEFAULT_CATALOG: &str = include_str!("../catalog.toml");
+
 /// Parsea `catalog.toml` y valida placeholders, ids únicos y pruebas deshabilitadas.
 pub fn load_catalog(src: &str) -> Result<Catalog, ConfigError> {
     let catalog: Catalog = toml::from_str(src).map_err(toml_err)?;
@@ -709,7 +712,7 @@ mod tests {
     use super::*;
     use std::net::Ipv6Addr;
 
-    const CATALOG: &str = include_str!("../catalog.toml");
+    const CATALOG: &str = super::DEFAULT_CATALOG;
 
     const TARGETS_OK: &str = r#"
 [[target]]
