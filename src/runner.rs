@@ -42,6 +42,9 @@ pub const NO_PATH_OVERRIDE: [&str; 1] = ["exposed_files"];
 /// of the test a check consumes: used by `with_path_override`, `config::validate_path_overrides` and the plan.
 pub const TEMPLATE_CHECKS: [&str; 1] = ["idor_cross_identity"];
 
+/// Checks that cannot run without `[target.auth]`; `sentihelx checks` reports them as needing credentials.
+pub const NEEDS_AUTH: [&str; 1] = ["idor_cross_identity"];
+
 /// The evidence of a check that ran starts with `VULNERABLE` or `OK`; this is the only criterion.
 pub fn is_vulnerable(evidence: &str) -> bool {
     evidence.starts_with("VULNERABLE")

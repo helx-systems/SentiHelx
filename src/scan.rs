@@ -16,6 +16,51 @@ use crate::types::{Finding, Verdict};
 /// Categories to run (`category` field of the catalog); `None` = every test.
 pub type CategoryFilter = Option<Vec<String>>;
 
+/// What a plain `scan` runs. `Quick` is the categories that need no credentials and touch only public pages.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Profile {
+    Quick,
+    Full,
+}
+
+pub const QUICK_CATEGORIES: [&str; 4] = ["headers", "cors", "cookies", "exposure"];
+
+/// Categories of the enabled checks, sorted: the valid values of `--only`.
+pub fn categories(catalog: &Catalog) -> Vec<String> {
+    let mut all: Vec<String> = catalog
+        .tests
+        .iter()
+        .filter(|t| t.enabled)
+        .map(|t| t.category.clone())
+        .collect();
+    all.sort();
+    all.dedup();
+    all
+}
+
+/// `--only` wins over `--profile` (the CLI makes them exclusive); an unknown category is an error that lists
+/// the valid ones, before any request.
+pub fn resolve_filter(
+    catalog: &Catalog,
+    profile: Profile,
+    only: Option<Vec<String>>,
+) -> Result<CategoryFilter, ConfigError> {
+    let Some(only) = only else {
+        return Ok(match profile {
+            Profile::Full => None,
+            Profile::Quick => Some(QUICK_CATEGORIES.map(String::from).to_vec()),
+        });
+    };
+    let valid = categories(catalog);
+    if let Some(bad) = only.iter().find(|c| !valid.contains(c)) {
+        return Err(ConfigError::UnknownCategory {
+            given: bad.clone(),
+            valid,
+        });
+    }
+    Ok(Some(only))
+}
+
 /// The URL is not in the allowlist. Display redacts embedded credentials.
 #[derive(Debug)]
 pub struct AuthError(String);
@@ -253,6 +298,60 @@ mod tests {
                 assert!(matches!(v.source, Source::Degraded(_)), "{v:?}");
             }
         }
+    }
+
+    fn embedded() -> Catalog {
+        config::load_catalog(config::DEFAULT_CATALOG).unwrap()
+    }
+
+    #[test]
+    fn resolve_filter_full_is_everything_and_quick_is_the_public_categories() {
+        let c = embedded();
+        assert_eq!(resolve_filter(&c, Profile::Full, None), Ok(None));
+        let quick = resolve_filter(&c, Profile::Quick, None).unwrap().unwrap();
+        assert_eq!(quick, ["headers", "cors", "cookies", "exposure"]);
+        // Quick never reaches a check that needs credentials.
+        for t in c.tests.iter().filter(|t| quick.contains(&t.category)) {
+            assert!(!runner::NEEDS_AUTH.contains(&t.check.as_str()), "{}", t.id);
+        }
+        // Every quick category exists in the shipped catalog (a rename must not silently empty it).
+        for cat in &quick {
+            assert!(categories(&c).contains(cat), "{cat}");
+        }
+    }
+
+    #[test]
+    fn resolve_filter_only_wins_over_the_profile_and_validates_against_the_catalog() {
+        let c = embedded();
+        assert_eq!(
+            resolve_filter(&c, Profile::Quick, Some(vec!["idor".into(), "auth".into()])),
+            Ok(Some(vec!["idor".into(), "auth".into()]))
+        );
+        let e =
+            resolve_filter(&c, Profile::Full, Some(vec!["cors".into(), "foo".into()])).unwrap_err();
+        assert_eq!(
+            e,
+            ConfigError::UnknownCategory {
+                given: "foo".into(),
+                valid: ["auth", "cookies", "cors", "exposure", "headers", "idor"]
+                    .map(String::from)
+                    .to_vec(),
+            }
+        );
+        assert!(e
+            .to_string()
+            .contains("Valid categories: auth, cookies, cors, exposure, headers, idor"));
+    }
+
+    #[test]
+    fn resolve_filter_does_not_accept_the_category_of_a_disabled_check() {
+        let c = config::load_catalog(
+            "[[test]]\nid=\"a\"\ncategory=\"x\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/\"\ncheck=\"cookie_flags\"\ncriterion=\"c\"\n\
+             [[test]]\nid=\"b\"\ncategory=\"dead\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/\"\ncheck=\"old\"\nenabled=false\nreason=\"r\"\n",
+        )
+        .unwrap();
+        assert!(resolve_filter(&c, Profile::Full, Some(vec!["dead".into()])).is_err());
+        assert!(resolve_filter(&c, Profile::Full, Some(vec!["x".into()])).is_ok());
     }
 
     #[test]

@@ -1,5 +1,6 @@
-//! stdout is reserved for the report (`--report -`) and the `eval` result: the MCP server will speak
-//! JSON-RPC on it. Everything else goes to stderr.
+//! stdout is reserved for data the user asked for explicitly: the report (`--report -`), the `eval` result and the
+//! `checks` table, all through `write_stdout`. The MCP server will speak JSON-RPC on it. Everything else
+//! (plan, progress, prompts, hints) goes to stderr.
 #![deny(clippy::print_stdout)]
 
 mod baseline;
@@ -69,7 +70,9 @@ const EXIT_INTERRUPTED: i32 = 130;
 #[command(
     name = "sentihelx",
     version,
-    about = "Local security scanner with LLM triage"
+    about = "Local security scanner for targets you own",
+    arg_required_else_help = true,
+    after_help = "Examples:\n  sentihelx init http://localhost:3000\n  sentihelx scan http://localhost:3000\n  sentihelx scan https://staging.example.com --profile quick --format json"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -78,10 +81,34 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run the catalog against an authorized target and write the report
+    /// Run the checks against a target you own and write the report
     Scan(ScanArgs),
+    /// Add a target you own to targets.toml (asks you to confirm ownership)
+    Init(InitArgs),
+    /// List the checks, their category and severity
+    Checks(ChecksArgs),
     /// Measure triage precision/recall against the expected.toml fixture (does not validate targets.toml)
+    #[command(hide = true)]
     Eval(EvalArgs),
+}
+
+#[derive(Args)]
+struct InitArgs {
+    /// Target URL, e.g. http://localhost:3000
+    url: String,
+    /// Defaults to `targets.toml` (or env SENTIHELX_TARGETS)
+    #[arg(long, hide = true)]
+    targets: Option<PathBuf>,
+    /// Confirm ownership without a prompt (required when there is no terminal)
+    #[arg(long)]
+    i_own_this: bool,
+}
+
+#[derive(Args)]
+struct ChecksArgs {
+    /// Defaults to the catalog embedded in the binary (or env SENTIHELX_CATALOG)
+    #[arg(long, hide = true)]
+    catalog: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -136,20 +163,33 @@ impl Format {
 
 #[derive(Args)]
 struct ScanArgs {
-    /// Target URL (must be in targets.toml with owner = true)
-    #[arg(long)]
-    target: String,
+    /// Target URL, e.g. http://localhost:3000 (if it is not in targets.toml you are asked to add it)
+    #[arg(
+        value_name = "URL",
+        required_unless_present = "target",
+        conflicts_with = "target"
+    )]
+    url: Option<String>,
+    /// Alias of the positional URL
+    #[arg(long, hide = true)]
+    target: Option<String>,
+    /// quick: headers, cors, cookies and exposure, no credentials. full: every enabled check
+    #[arg(long, value_enum, default_value = "full")]
+    profile: scan::Profile,
+    /// Run only these categories, comma-separated (see `sentihelx checks`)
+    #[arg(long, value_delimiter = ',', conflicts_with = "profile")]
+    only: Option<Vec<String>>,
     /// Print the plan and exit without sending any request
     #[arg(long)]
     dry_run: bool,
-    /// Skip the interactive confirmation
+    /// Skip the confirmation before sending requests (never adds a target to targets.toml)
     #[arg(long)]
     yes: bool,
     /// Defaults to `targets.toml` (or env SENTIHELX_TARGETS, or [paths] in sentihelx.toml)
-    #[arg(long)]
+    #[arg(long, hide = true)]
     targets: Option<PathBuf>,
     /// Defaults to the catalog embedded in the binary (or env SENTIHELX_CATALOG, or [paths])
-    #[arg(long)]
+    #[arg(long, hide = true)]
     catalog: Option<PathBuf>,
     /// Defaults to `sentihelx-report.md`, `sentihelx-report.json` or `sentihelx-report.sarif` depending on --format (or env SENTIHELX_REPORT, or [paths]); `-` writes the report to stdout and creates no file
     #[arg(long)]
@@ -166,7 +206,7 @@ struct ScanArgs {
     #[arg(long, value_enum)]
     fail_on: Option<FailOnSeverity>,
     /// With --fail-on, let an LLM likely_fp verdict drop the finding from the CI failure
-    #[arg(long, requires = "fail_on")]
+    #[arg(long, requires = "fail_on", hide = true)]
     trust_llm_fp: bool,
 }
 
@@ -177,15 +217,15 @@ struct LlmArgs {
     #[arg(long = "llm", conflicts_with_all = ["llm_cmd", "llm_url", "llm_model"])]
     preset: Option<String>,
     /// LLM command (prompt on stdin, answer on stdout), e.g. `claude -p` (env SENTIHELX_LLM_CMD)
-    #[arg(long, conflicts_with_all = ["llm_url", "llm_model"])]
+    #[arg(long, conflicts_with_all = ["llm_url", "llm_model"], hide = true)]
     llm_cmd: Option<String>,
     /// OpenAI-compatible /v1/chat/completions endpoint (requires --llm-model)
-    #[arg(long, requires = "llm_model")]
+    #[arg(long, requires = "llm_model", hide = true)]
     llm_url: Option<String>,
-    #[arg(long, requires = "llm_url")]
+    #[arg(long, requires = "llm_url", hide = true)]
     llm_model: Option<String>,
     /// Config file (defaults to `sentihelx.toml` in the cwd, if it exists)
-    #[arg(long)]
+    #[arg(long, hide = true)]
     config: Option<PathBuf>,
 }
 
@@ -204,7 +244,7 @@ fn check_env_vars() -> Result<(), CliError> {
     ] {
         if let Err(std::env::VarError::NotUnicode(_)) = std::env::var(k) {
             return Err(config_err(format!(
-                "environment variable {k} does not contain valid UTF-8"
+                "environment variable {k} does not contain valid UTF-8. Fix: unset it or set a UTF-8 value"
             )));
         }
     }
@@ -228,7 +268,10 @@ fn read_catalog(flag: &Option<PathBuf>, file: &settings::FileConfig) -> Result<C
     let src = std::fs::read_to_string(&path).map_err(|e| {
         CliError::new(
             EXIT_CONFIG,
-            format!("could not read {}: {e}", path.display()),
+            format!(
+                "could not read {}: {e}. Fix: check the path given to --catalog or SENTIHELX_CATALOG",
+                path.display()
+            ),
         )
     })?;
     config::load_catalog(&src)
@@ -291,6 +334,8 @@ fn main() -> ExitCode {
     }
     let result = match cli.command {
         Command::Scan(args) => scan(&args),
+        Command::Init(args) => init(&args),
+        Command::Checks(args) => checks(&args),
         Command::Eval(args) => run_eval(&args),
     };
     match result {
@@ -308,6 +353,14 @@ fn main() -> ExitCode {
 
 fn scan(args: &ScanArgs) -> Result<(), CliError> {
     // The whole configuration is resolved before touching anything: an error here is exit 1 with no requests.
+    // clap guarantees exactly one of the positional URL and its `--target` alias.
+    let url = args
+        .url
+        .as_deref()
+        .or(args.target.as_deref())
+        .unwrap_or_default()
+        .trim();
+    config::validate_target_url(url).map_err(config_err)?;
     check_env_vars()?;
     let file = settings::load(args.llm.config.as_deref()).map_err(config_err)?;
     let backend = args.llm.backend(&file)?;
@@ -333,23 +386,42 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         from_file.and_then(|p| p.report.as_ref()),
         args.format.default_report(),
     );
-    let targets_src = std::fs::read_to_string(&targets_path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            CliError::new(
+    let mut targets = match std::fs::read_to_string(&targets_path) {
+        Ok(src) => config::load_targets(&src)
+            .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?,
+        // A missing file is an empty allowlist: the same "not listed" path below applies.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => config::Targets { targets: vec![] },
+        Err(e) => {
+            return Err(CliError::new(
                 EXIT_CONFIG,
                 format!(
-                    "{} does not exist: create it (outside git) with a [[target]] declaring url and owner = true, or pass another path with --targets",
+                    "could not read {}: {e}. Fix: check the file permissions or pass another path with --targets",
                     targets_path.display()
                 ),
-            )
-        } else {
-            CliError::new(EXIT_CONFIG, format!("could not read {}: {e}", targets_path.display()))
+            ))
         }
+    };
+    if scan::authorize(&targets, url).is_err() {
+        offer_to_add(&targets_path, url)?;
+        let src = std::fs::read_to_string(&targets_path).map_err(|e| {
+            CliError::new(
+                EXIT_CONFIG,
+                format!("could not read {}: {e}", targets_path.display()),
+            )
+        })?;
+        targets = config::load_targets(&src)
+            .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?;
+    }
+    let target: &Target = scan::authorize(&targets, url).map_err(|_| {
+        CliError::new(
+            EXIT_CONFIG,
+            format!(
+                "{} matches an entry of {} that is written differently. Fix: use the URL exactly as it appears in that file",
+                baseline::display_url(url),
+                targets_path.display()
+            ),
+        )
     })?;
-    let targets = config::load_targets(&targets_src)
-        .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?;
-    let target: &Target =
-        scan::authorize(&targets, &args.target).map_err(|e| CliError::new(EXIT_CONFIG, e))?;
 
     // The baseline is read and validated in full before resolving DNS or sending anything (and before writing
     // the report, which may be the same file).
@@ -367,7 +439,16 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
 
     let catalog = read_catalog(&args.catalog, &file)?;
 
-    let prepared = scan::prepare(&catalog, target, &None).map_err(|e| match e {
+    let filter =
+        scan::resolve_filter(&catalog, args.profile, args.only.clone()).map_err(config_err)?;
+    let scope = match &args.only {
+        Some(only) => format!("only {}", only.join(", ")),
+        None => match args.profile {
+            scan::Profile::Quick => format!("quick ({})", scan::QUICK_CATEGORIES.join(", ")),
+            scan::Profile::Full => "full (every enabled check)".to_owned(),
+        },
+    };
+    let prepared = scan::prepare(&catalog, target, &filter).map_err(|e| match e {
         scan::ScanError::PathOverrides(e) => {
             CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display()))
         }
@@ -381,6 +462,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         prepared.addr,
         catalog,
         backend.as_ref(),
+        &scope,
     );
     if let (Some(path), Some(b)) = (&args.baseline, &baseline) {
         print_baseline(path, b, &fingerprint);
@@ -482,7 +564,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     if degraded {
         let why = llm_failure.unwrap_or_else(|| "verdicts out of schema or missing".into());
         eprintln!(
-            "WARNING: triage degraded ({}). Executed findings stay in needs_review until reviewed by hand.",
+            "Warning: triage degraded ({}). Executed findings stay in needs_review until reviewed by hand.",
             strip_ansi(&why)
         );
     }
@@ -600,8 +682,10 @@ fn print_plan(
     addr: std::net::SocketAddr,
     catalog: &Catalog,
     backend: Option<&Backend>,
+    scope: &str,
 ) {
     eprintln!("Target: {}", baseline::display_url(&target.url));
+    eprintln!("Scope: {}", strip_ansi(scope));
     eprintln!(
         "Authorized by {} (owner = true); IP pinned for the whole run: {}",
         strip_ansi(&targets_path.display().to_string()),
@@ -672,32 +756,171 @@ fn progress_label(evidence: &str) -> &'static str {
     }
 }
 
+fn interactive() -> bool {
+    !must_refuse(
+        std::io::stdin().is_terminal(),
+        std::io::stderr().is_terminal(),
+    )
+}
+
+/// Yes/no prompt on stderr, default no. Only call it when `interactive()`.
+fn ask(prompt: &str) -> Result<bool, CliError> {
+    dialoguer::Confirm::new()
+        .with_prompt(prompt)
+        .default(false)
+        .interact()
+        .map_err(|e| {
+            CliError::new(
+                EXIT_DECLINED,
+                format!("confirmation not completed: {e}. Fix: run it again in a terminal"),
+            )
+        })
+}
+
 /// Without a TTY and without --yes, consent is not assumed.
 fn confirm(yes: bool) -> Result<(), CliError> {
     if yes {
         return Ok(());
     }
-    if must_refuse(
-        std::io::stdin().is_terminal(),
-        std::io::stderr().is_terminal(),
-    ) {
+    if !interactive() {
         return Err(CliError::new(
             EXIT_DECLINED,
-            "no interactive terminal and no --yes: no request is sent",
+            "no interactive terminal and no --yes: no request is sent. Fix: run it in a terminal or add --yes",
         ));
     }
-    match dialoguer::Confirm::new()
-        .with_prompt("Send these checks to the target?")
-        .default(false)
-        .interact()
-    {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(CliError::new(EXIT_DECLINED, "confirmation declined")),
-        Err(e) => Err(CliError::new(
-            EXIT_DECLINED,
-            format!("confirmation not completed: {e}"),
-        )),
+    if ask("Send these checks to the target?")? {
+        Ok(())
+    } else {
+        Err(CliError::new(EXIT_DECLINED, "confirmation declined"))
     }
+}
+
+/// `sentihelx init` command for `url`, with `--targets` when the file is not the default one.
+fn init_command(url: &str, targets_path: &Path) -> String {
+    let mut cmd = format!("sentihelx init {}", baseline::display_url(url));
+    if targets_path != Path::new("targets.toml") {
+        cmd.push_str(&format!(" --targets {}", targets_path.display()));
+    }
+    cmd
+}
+
+/// `url` is not in the allowlist. In a terminal the owner is asked and the target is appended to the file;
+/// otherwise nothing is written (`--yes` never adds a target). Returns Ok once the file lists it.
+fn offer_to_add(targets_path: &Path, url: &str) -> Result<(), CliError> {
+    let shown = baseline::display_url(url);
+    if !interactive() {
+        return Err(CliError::new(
+            EXIT_CONFIG,
+            format!(
+                "{shown} is not in {}. Ask the owner to run `{}` in a terminal.",
+                targets_path.display(),
+                init_command(url, targets_path)
+            ),
+        ));
+    }
+    eprintln!("{shown} is not in {}.", targets_path.display());
+    add_target(targets_path, url, false)
+}
+
+/// Ownership question (skipped by `--i-own-this`) followed by `init_target`.
+fn add_target(targets_path: &Path, url: &str, i_own_this: bool) -> Result<(), CliError> {
+    let shown = baseline::display_url(url);
+    if !i_own_this && !ask(&format!("Do you own or have permission to test {shown}?"))? {
+        return Err(CliError::new(
+            EXIT_DECLINED,
+            "ownership not confirmed: nothing was written",
+        ));
+    }
+    match config::init_target(targets_path, url)
+        .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?
+    {
+        config::InitResult::Added => {
+            eprintln!("Added {shown} to {}.", targets_path.display());
+        }
+        config::InitResult::AlreadyPresent => {
+            eprintln!(
+                "{shown} is already in {}: nothing changed.",
+                targets_path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn init(args: &InitArgs) -> Result<(), CliError> {
+    let url = args.url.trim();
+    config::validate_target_url(url).map_err(config_err)?;
+    check_env_vars()?;
+    if !args.i_own_this && !interactive() {
+        return Err(CliError::new(
+            EXIT_DECLINED,
+            "no interactive terminal: nothing was written. Fix: run `sentihelx init` in a terminal, or add --i-own-this if you own the target",
+        ));
+    }
+    let targets_path = settings::resolve_path(
+        args.targets.as_deref(),
+        "SENTIHELX_TARGETS",
+        &env_var,
+        None,
+        "targets.toml",
+    );
+    add_target(&targets_path, url, args.i_own_this)?;
+    eprintln!("Next: sentihelx scan {}", baseline::display_url(url));
+    Ok(())
+}
+
+/// The `checks` table is data the user asked for, so it goes to stdout through `write_stdout` (like the `eval`
+/// result); the hint goes to stderr.
+fn checks(args: &ChecksArgs) -> Result<(), CliError> {
+    check_env_vars()?;
+    let catalog = read_catalog(&args.catalog, &settings::FileConfig::default())?;
+    let rows: Vec<[String; 4]> = catalog
+        .tests
+        .iter()
+        .filter(|t| t.enabled)
+        .map(|t| {
+            [
+                strip_ansi(&t.id),
+                strip_ansi(&t.category),
+                severity_text(t.severity).to_owned(),
+                if runner::NEEDS_AUTH.contains(&t.check.as_str()) {
+                    "yes"
+                } else {
+                    "no"
+                }
+                .to_owned(),
+            ]
+        })
+        .collect();
+    let head = ["ID", "CATEGORY", "SEVERITY", "NEEDS CREDENTIALS"].map(String::from);
+    let width = |col: usize| {
+        std::iter::once(&head)
+            .chain(&rows)
+            .map(|r| r[col].chars().count())
+            .max()
+            .unwrap_or(0)
+    };
+    let w = [width(0), width(1), width(2)];
+    let mut table = String::new();
+    for r in std::iter::once(&head).chain(&rows) {
+        table.push_str(&format!(
+            "{:<w0$}  {:<w1$}  {:<w2$}  {}\n",
+            r[0],
+            r[1],
+            r[2],
+            r[3],
+            w0 = w[0],
+            w1 = w[1],
+            w2 = w[2]
+        ));
+    }
+    write_stdout(&table)
+        .map_err(|e| CliError::new(EXIT_CONFIG, format!("could not write to stdout: {e}")))?;
+    eprintln!(
+        "Categories: {}. Run a subset with `sentihelx scan <url> --only <category>[,<category>]` or `--profile quick`. Checks that need credentials require [target.auth] in targets.toml.",
+        scan::categories(&catalog).join(", ")
+    );
+    Ok(())
 }
 
 /// One line per check, printed when it finishes.

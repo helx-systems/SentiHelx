@@ -154,7 +154,7 @@ impl Env {
     fn scan(&self, target: &str, extra: &[&str], envs: &[(&str, &str)]) -> Output {
         let mut c = Command::new(env!("CARGO_BIN_EXE_sentihelx"));
         c.current_dir(self.dir.path())
-            .args(["scan", "--target", target])
+            .args(["scan", target])
             .args(extra)
             .env_remove("SENTIHELX_LLM_CMD")
             .env_remove("SENTIHELX_LLM_KEY")
@@ -208,65 +208,69 @@ fn unauthorized_target_exits_1_without_requests() {
     let t = target_server();
     let u = target_server();
     let env = Env::new(t.port, false);
+    let before = std::fs::read_to_string(env.dir.path().join("targets.toml")).unwrap();
     let o = env.scan(&format!("http://127.0.0.1:{}", u.port), &["--yes"], &[]);
     assert_eq!(code(&o), 1, "{}", err(&o));
-    assert!(err(&o).contains("target not authorized"), "{}", err(&o));
+    assert!(
+        err(&o).contains(&format!(
+            "is not in targets.toml. Ask the owner to run `sentihelx init http://127.0.0.1:{}` in a terminal.",
+            u.port
+        )),
+        "{}",
+        err(&o)
+    );
+    // The message is for humans: it must not hand an agent the flag that skips the question.
+    assert!(!err(&o).contains("--i-own-this"), "{}", err(&o));
+    // `--yes` confirms the scan, never the allowlist.
+    assert_eq!(
+        std::fs::read_to_string(env.dir.path().join("targets.toml")).unwrap(),
+        before
+    );
     assert_eq!(u.hits.load(Ordering::SeqCst), 0);
     assert_eq!(t.hits.load(Ordering::SeqCst), 0);
 }
 
 #[test]
-fn terminal_output_redacts_target_credentials() {
+fn userinfo_in_the_url_argument_exits_1_without_requests_and_never_echoes_the_password() {
     let t = target_server();
     let env = Env::new(t.port, false);
-    // 1. Unauthorized target with userinfo or a credential in the URL: must not leak to stderr.
     let o = env.scan(
-        &format!("http://admin:topsecretpass@127.0.0.1:{}", t.port + 1),
+        &format!("http://admin:topsecretpass@127.0.0.1:{}", t.port),
         &["--yes"],
         &[],
     );
-    assert_eq!(code(&o), 1);
-    assert!(err(&o).contains("target not authorized"));
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(err(&o).contains("[target.auth]"), "{}", err(&o));
     assert!(
         !err(&o).contains("topsecretpass"),
         "stderr leaks credential: {}",
         err(&o)
     );
-    assert!(
-        err(&o).contains("[REDACTED]"),
-        "stderr does not mask: {}",
-        err(&o)
-    );
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+}
 
-    // 2. Authorized target with userinfo: the plan on stderr must not leak the credential.
-    let dir = tempfile::tempdir().unwrap();
+#[test]
+fn userinfo_in_targets_toml_exits_1_without_requests_and_never_echoes_the_password() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
     let url_with_creds = format!("http://operator:topsecretkey@127.0.0.1:{}", t.port);
     std::fs::write(
-        dir.path().join("targets.toml"),
+        env.dir.path().join("targets.toml"),
         format!(
             "[[target]]\nurl = \"{url_with_creds}\"\nowner = true\nallow_private = true\n\
              allowed_methods = [\"GET\", \"OPTIONS\"]\n"
         ),
     )
     .unwrap();
-    std::fs::copy(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("catalog.toml"),
-        dir.path().join("catalog.toml"),
-    )
-    .unwrap();
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_sentihelx"));
-    let o2 = cmd
-        .current_dir(dir.path())
-        .args(["scan", "--target", &url_with_creds, "--dry-run"])
-        .output()
-        .unwrap();
-    assert_eq!(code(&o2), 0);
-    let plan = err(&o2);
+    let o = env.scan(&env.url(), &["--yes"], &[]);
+    assert_eq!(code(&o), 1, "{}", err(&o));
     assert!(
-        !plan.contains("topsecretkey"),
-        "plan leaks credential: {plan}"
+        err(&o).contains("move credentials to [target.auth]"),
+        "{}",
+        err(&o)
     );
-    assert!(plan.contains("[REDACTED]"), "plan does not mask: {plan}");
+    assert!(!err(&o).contains("topsecretkey"), "{}", err(&o));
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -275,8 +279,12 @@ fn missing_targets_file_exits_1_with_hint() {
     std::fs::remove_file(env.dir.path().join("targets.toml")).unwrap();
     let o = env.scan("http://127.0.0.1:1", &["--yes"], &[]);
     assert_eq!(code(&o), 1);
-    assert!(err(&o).contains("create it"), "{}", err(&o));
-    assert!(err(&o).contains("[[target]]"), "{}", err(&o));
+    assert!(
+        err(&o).contains("Ask the owner to run `sentihelx init http://127.0.0.1:1` in a terminal"),
+        "{}",
+        err(&o)
+    );
+    assert!(!env.dir.path().join("targets.toml").exists());
 }
 
 #[test]
@@ -348,7 +356,7 @@ fn successful_run_with_cmd_llm() {
         stderr.contains("[1/9] headers-csp-script-unsafe... OK"),
         "{stderr}"
     );
-    assert!(!stderr.contains("WARNING"));
+    assert!(!stderr.contains("Warning: triage degraded"));
     assert_eq!(
         summary_line(&stderr),
         "3 confirmed, 1 needs_review, 3 likely_fp, 2 NotRun"
@@ -543,7 +551,7 @@ fn failing_llm_command_degrades_with_warning_and_exit_0() {
     let env = Env::new(t.port, false);
     let o = env.scan(&env.url(), &["--yes", "--llm-cmd", "exit 5"], &[]);
     assert_eq!(code(&o), 0, "{}", err(&o));
-    assert!(err(&o).contains("WARNING: triage degraded"));
+    assert!(err(&o).contains("Warning: triage degraded"));
     let report = std::fs::read_to_string(env.report()).unwrap();
     assert!(report.contains("needs_review"));
     assert!(report.contains("llm_unavailable"));
@@ -618,7 +626,7 @@ fn llm_response_with_extra_severity_field_is_degraded_invalid() {
     let cmd = env.cmd_printing(bad);
     let o = env.scan(&env.url(), &["--yes", "--llm-cmd", &cmd], &[]);
     assert_eq!(code(&o), 0, "{}", err(&o));
-    assert!(err(&o).contains("WARNING"));
+    assert!(err(&o).contains("Warning: triage degraded"));
     let report = std::fs::read_to_string(env.report()).unwrap();
     assert!(report.contains("degraded (invalid)"), "{report}");
     assert!(!report.contains("- Label: confirmed"));
@@ -845,7 +853,7 @@ fn flag_llm_cmd_overrides_broken_cmd_in_config_file() {
     let cmd = env.cmd_printing(GOOD_VERDICTS);
     let o = env.scan(&env.url(), &["--yes", "--llm-cmd", &cmd], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
-    assert!(!err(&o).contains("WARNING"));
+    assert!(!err(&o).contains("Warning: triage degraded"));
 }
 
 #[test]
@@ -1735,7 +1743,7 @@ fn json_report_carries_redacted_target_url_and_fingerprint() {
 fn json_report_target_url_is_redacted() {
     let t = target_server();
     let env = Env::new(t.port, false);
-    let url = format!("http://user:pw@127.0.0.1:{}/?token=SQSECRET", t.port);
+    let url = format!("http://127.0.0.1:{}/?token=SQSECRET", t.port);
     std::fs::write(
         env.dir.path().join("targets.toml"),
         format!("[[target]]\nurl = \"{url}\"\nowner = true\nallow_private = true\nallowed_methods = [\"GET\", \"OPTIONS\"]\n"),
@@ -1744,9 +1752,7 @@ fn json_report_target_url_is_redacted() {
     let o = env.scan(&url, &["--yes", "--format", "json"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     let raw = std::fs::read_to_string(env.dir.path().join("sentihelx-report.json")).unwrap();
-    for secret in ["user:pw", "SQSECRET"] {
-        assert!(!raw.contains(secret), "{secret} in {raw}");
-    }
+    assert!(!raw.contains("SQSECRET"), "query secret in {raw}");
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert!(v["target"]["url"].as_str().unwrap().contains("[REDACTED]"));
 }
@@ -2655,4 +2661,325 @@ fn second_real_sigint_forces_immediate_exit_130_and_no_report() {
         elapsed < std::time::Duration::from_secs(3),
         "the second Ctrl+C did not force the exit: {elapsed:?}"
     );
+}
+
+// ---- T5: simple CLI (init, checks, profiles) ----
+
+/// The binary with a clean environment, in `dir`, with no terminal (stdin is null; stderr is captured).
+fn bin(dir: &Path) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_sentihelx"));
+    c.current_dir(dir)
+        .env_remove("SENTIHELX_LLM_CMD")
+        .env_remove("SENTIHELX_LLM_KEY")
+        .env_remove("SENTIHELX_LLM")
+        .env_remove("SENTIHELX_TARGETS")
+        .env_remove("SENTIHELX_CATALOG")
+        .env_remove("SENTIHELX_REPORT")
+        .stdin(Stdio::null());
+    c
+}
+
+fn finding_ids(path: &Path) -> Vec<String> {
+    read_json(path)["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["test_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn init_with_the_flag_creates_a_targets_file_that_scan_accepts() {
+    let t = target_server();
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("http://127.0.0.1:{}", t.port);
+    let o = bin(dir.path())
+        .args(["init", &url, "--i-own-this"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(out(&o).is_empty(), "stdout is reserved: {}", out(&o));
+    let written = std::fs::read_to_string(dir.path().join("targets.toml")).unwrap();
+    assert!(written.contains("allow_private = true"), "{written}");
+    // The file is the only authorization: the real scan path loads it and lists the target.
+    let o = bin(dir.path())
+        .args(["scan", &url, "--dry-run"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+    // Second run: nothing changes.
+    let o = bin(dir.path())
+        .args(["init", &url, "--i-own-this"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(err(&o).contains("already in"), "{}", err(&o));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("targets.toml")).unwrap(),
+        written
+    );
+}
+
+#[test]
+fn init_without_a_terminal_and_without_the_flag_writes_nothing_and_exits_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = bin(dir.path())
+        .args(["init", "http://localhost:3000"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 2, "{}", err(&o));
+    assert!(err(&o).contains("--i-own-this"), "{}", err(&o));
+    assert!(!dir.path().join("targets.toml").exists());
+    // `--yes` is not an ownership attestation: init does not even take it.
+    let o = bin(dir.path())
+        .args(["init", "http://localhost:3000", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 2, "{}", err(&o));
+    assert!(!dir.path().join("targets.toml").exists());
+}
+
+#[test]
+fn init_rejects_userinfo_without_writing_or_echoing_the_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = bin(dir.path())
+        .args([
+            "init",
+            "http://admin:topsecretpass@localhost:3000",
+            "--i-own-this",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(err(&o).contains("[target.auth]"), "{}", err(&o));
+    assert!(!err(&o).contains("topsecretpass"), "{}", err(&o));
+    assert!(!dir.path().join("targets.toml").exists());
+}
+
+#[test]
+fn init_keeps_an_existing_target_with_credentials_byte_for_byte() {
+    let t = target_server();
+    let env = Env::new(t.port, true);
+    let path = env.dir.path().join("targets.toml");
+    let before = std::fs::read_to_string(&path).unwrap();
+    let o = bin(env.dir.path())
+        .args(["init", "https://staging.example.com", "--i-own-this"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert!(after.starts_with(&before), "{after}");
+    assert!(after.contains(SECRET_A) && after.contains("staging.example.com"));
+    // Both targets load: the credentials of the first are still attached to it.
+    let o = env.scan(&env.url(), &["--dry-run"], &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+}
+
+#[test]
+fn scan_only_with_an_unknown_category_exits_1_listing_the_valid_ones() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let o = env.scan(&env.url(), &["--yes", "--only", "foo"], &[]);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    for cat in ["auth", "cookies", "cors", "exposure", "headers", "idor"] {
+        assert!(err(&o).contains(cat), "{cat} missing from: {}", err(&o));
+    }
+    assert!(err(&o).contains("Valid categories"), "{}", err(&o));
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn scan_only_and_profile_together_is_a_usage_error() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let o = env.scan(
+        &env.url(),
+        &["--yes", "--only", "cors", "--profile", "quick"],
+        &[],
+    );
+    assert_eq!(code(&o), 2, "{}", err(&o));
+    assert!(err(&o).contains("cannot be used with"), "{}", err(&o));
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn quick_profile_drops_the_credential_checks_that_full_runs() {
+    let t = target_server();
+    let env = Env::new(t.port, true);
+    let report = env.dir.path().join("sentihelx-report.json");
+    let o = env.scan(&env.url(), &["--yes", "--format", "json"], &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    // Control: with [target.auth] the full profile runs both.
+    let full = read_json(&report);
+    for id in ["auth-bypass-admin", "idor-second-identity"] {
+        let f = full["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["test_id"] == id)
+            .unwrap_or_else(|| panic!("{id} missing from the full report"));
+        assert_eq!(f["status"], "ran", "{id}");
+    }
+    let before_quick = t.seen.lock().unwrap().len();
+    let o = env.scan(
+        &env.url(),
+        &["--yes", "--format", "json", "--profile", "quick"],
+        &[],
+    );
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(
+        err(&o).contains("Scope: quick (headers, cors, cookies, exposure)"),
+        "{}",
+        err(&o)
+    );
+    // Decision: filtered-out checks are absent from the report, not NotRun.
+    let ids = finding_ids(&report);
+    assert!(
+        !ids.iter()
+            .any(|i| i == "auth-bypass-admin" || i == "idor-second-identity"),
+        "{ids:?}"
+    );
+    assert!(
+        ids.iter().any(|i| i == "cors-reflected-credentials"),
+        "{ids:?}"
+    );
+    // The credentials were not even sent to the target.
+    let seen = t.seen.lock().unwrap();
+    assert!(
+        seen[..before_quick].iter().any(|r| r.contains(SECRET_B)),
+        "control: the full run sends identity B"
+    );
+    assert!(
+        seen[before_quick..].iter().all(|r| !r.contains(SECRET_B)),
+        "credential sent under quick"
+    );
+}
+
+#[test]
+fn only_runs_exactly_the_named_categories() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let o = env.scan(
+        &env.url(),
+        &["--yes", "--format", "json", "--only", "cors,cookies"],
+        &[],
+    );
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert_eq!(
+        finding_ids(&env.dir.path().join("sentihelx-report.json")),
+        ["cors-reflected-credentials", "cookies-flags"]
+    );
+    assert!(err(&o).contains("Scope: only cors, cookies"), "{}", err(&o));
+}
+
+#[test]
+fn checks_lists_the_enabled_checks_on_stdout_with_their_categories() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = bin(dir.path()).arg("checks").output().unwrap();
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    let table = out(&o);
+    let rows: Vec<Vec<&str>> = table
+        .lines()
+        .skip(1)
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    let got: Vec<(&str, &str, &str)> = rows.iter().map(|r| (r[0], r[1], r[r.len() - 1])).collect();
+    assert_eq!(
+        got,
+        [
+            ("headers-csp-script-unsafe", "headers", "no"),
+            ("headers-csp-style-unsafe", "headers", "no"),
+            ("cors-reflected-credentials", "cors", "no"),
+            ("auth-bypass-admin", "auth", "no"),
+            ("idor-second-identity", "idor", "yes"),
+            ("cookies-flags", "cookies", "no"),
+            ("headers-security-basic", "headers", "no"),
+            ("exposed-files", "exposure", "no"),
+        ]
+    );
+    assert!(!table.contains("legacy-probe-disabled"), "{table}");
+}
+
+#[test]
+fn bare_command_shows_short_help_with_examples_and_hides_internal_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = bin(dir.path()).output().unwrap();
+    assert_eq!(code(&o), 2);
+    let help = err(&o);
+    assert!(
+        help.contains("sentihelx init http://localhost:3000"),
+        "{help}"
+    );
+    assert!(
+        help.contains("sentihelx scan https://staging.example.com --profile quick --format json"),
+        "{help}"
+    );
+    assert!(!help.contains("eval"), "{help}");
+    let o = bin(dir.path()).args(["scan", "--help"]).output().unwrap();
+    let help = out(&o);
+    for shown in [
+        "--profile",
+        "--only",
+        "--format",
+        "--report",
+        "--baseline",
+        "--dry-run",
+        "--yes",
+        "--fail-on",
+        "--llm",
+    ] {
+        assert!(help.contains(shown), "{shown} missing: {help}");
+    }
+    for hidden in [
+        "--targets",
+        "--catalog",
+        "--config",
+        "--llm-cmd",
+        "--llm-url",
+        "--llm-model",
+        "--trust-llm-fp",
+        "--target ",
+    ] {
+        assert!(!help.contains(hidden), "{hidden} shown: {help}");
+    }
+}
+
+#[test]
+fn target_flag_still_works_as_a_hidden_alias_and_conflicts_with_the_positional_url() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let o = bin(env.dir.path())
+        .args(["scan", "--target", &env.url(), "--dry-run"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    let o = bin(env.dir.path())
+        .args(["scan", &env.url(), "--target", &env.url(), "--dry-run"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 2, "{}", err(&o));
+    let o = bin(env.dir.path())
+        .args(["scan", "--dry-run"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 2, "{}", err(&o));
+}
+
+#[test]
+fn unlisted_target_message_carries_the_custom_targets_path_into_the_init_command() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let o = env.scan(
+        "http://127.0.0.1:9",
+        &["--yes", "--targets", "other.toml"],
+        &[],
+    );
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(
+        err(&o).contains("is not in other.toml. Ask the owner to run `sentihelx init http://127.0.0.1:9 --targets other.toml` in a terminal."),
+        "{}",
+        err(&o)
+    );
+    assert!(!env.dir.path().join("other.toml").exists());
 }

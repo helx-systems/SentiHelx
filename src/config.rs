@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
+use std::path::Path;
 
 use reqwest::Url;
 use serde::Deserialize;
@@ -49,7 +50,8 @@ fn enabled_default() -> bool {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Targets {
-    #[serde(rename = "target")]
+    /// An empty or comment-only file is a valid empty allowlist (`init` starts from it).
+    #[serde(rename = "target", default)]
     pub targets: Vec<Target>,
 }
 
@@ -189,6 +191,19 @@ pub enum ConfigError {
     DuplicateTarget {
         url: String,
     },
+    /// `user:pass@` in a target URL: credentials belong in `[target.auth]`.
+    UrlHasUserinfo {
+        url: String,
+    },
+    /// `--only` names a category the loaded catalog does not have.
+    UnknownCategory {
+        given: String,
+        valid: Vec<String>,
+    },
+    Io {
+        path: String,
+        detail: String,
+    },
 }
 
 impl fmt::Display for ConfigError {
@@ -225,12 +240,12 @@ impl fmt::Display for ConfigError {
             ),
             Self::MissingOwner { url } => write!(
                 f,
-                "target '{}' does not have owner = true; aborting before any request",
+                "target '{}' does not have owner = true; aborting before any request. Fix: add owner = true to that [[target]] if you own it",
                 redact_urls(url)
             ),
             Self::FollowRedirectsNotAllowed { url } => write!(
                 f,
-                "target {}: follow_redirects = true is not allowed in V0.1 (redirects are never followed)",
+                "target {}: follow_redirects = true is not allowed in V0.1 (redirects are never followed). Fix: remove follow_redirects from that [[target]]",
                 redact_urls(url)
             ),
             Self::PrivateAddress(ip) => write!(
@@ -247,7 +262,7 @@ impl fmt::Display for ConfigError {
                 detail,
             } => write!(
                 f,
-                "target {}: {identity}.expires_at is not a valid RFC 3339 date: {detail}",
+                "target {}: {identity}.expires_at is not a valid RFC 3339 date: {detail}. Fix: use a date like 2026-12-31T00:00:00Z or remove expires_at",
                 redact_urls(url)
             ),
             Self::InvalidResourceId { url, identity, detail } => write!(
@@ -257,29 +272,41 @@ impl fmt::Display for ConfigError {
             ),
             Self::UnknownPathOverrideTest { url, test_id } => write!(
                 f,
-                "target {}: [target.paths] names check '{test_id}', which does not exist in the catalog",
+                "target {}: [target.paths] names check '{test_id}', which does not exist in the catalog. Fix: run `sentihelx checks` for the valid ids or remove that line",
                 redact_urls(url)
             ),
             Self::PathOverrideUnsupported { url, test_id, check } => write!(
                 f,
-                "target {}: check '{test_id}' (check type '{check}') does not support a path override: it probes several paths from the base",
+                "target {}: check '{test_id}' (check type '{check}') does not support a path override: it probes several paths from the base. Fix: remove that line from [target.paths]",
                 redact_urls(url)
             ),
             Self::InvalidPathOverride { url, test_id, path, detail } => write!(
                 f,
-                "target {}: invalid override of '{test_id}' with path '{}': {}",
+                "target {}: invalid override of '{test_id}' with path '{}': {}. Fix: use a path that starts with / and stays on the same host",
                 redact_urls(url),
                 redact_urls(path),
                 redact_urls(detail)
             ),
             Self::InvalidTargetUrl { url, detail } => write!(
                 f,
-                "target {}: invalid URL: {detail}",
+                "target {}: invalid URL: {detail}. Fix: use a full URL such as http://localhost:3000",
                 redact_urls(url)
             ),
+            Self::UrlHasUserinfo { url } => write!(
+                f,
+                "target {}: the URL contains user:pass@ credentials. Fix: move credentials to [target.auth] and remove them from the url",
+                redact_urls(url)
+            ),
+            Self::UnknownCategory { given, valid } => write!(
+                f,
+                "unknown category '{}'. Valid categories: {}. Fix: pass one of them to --only (run `sentihelx checks` to see which check is in each)",
+                crate::redact::strip_ansi(given),
+                valid.join(", ")
+            ),
+            Self::Io { path, detail } => write!(f, "{path}: {detail}"),
             Self::DuplicateTarget { url } => write!(
                 f,
-                "duplicate target in targets.toml: {}",
+                "duplicate target in targets.toml: {}. Fix: delete one of the two [[target]] entries",
                 redact_urls(url)
             ),
         }
@@ -429,27 +456,42 @@ fn check_template(test_id: &str, tpl: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// A target URL: http/https, a host, and no `user:pass@` (credentials go in `[target.auth]`).
+pub(crate) fn validate_target_url(url: &str) -> Result<Url, ConfigError> {
+    let parsed = Url::parse(url).map_err(|e| ConfigError::InvalidTargetUrl {
+        url: url.to_owned(),
+        detail: e.to_string(),
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(ConfigError::InvalidTargetUrl {
+            url: url.to_owned(),
+            detail: "an http/https scheme and a valid host are required".into(),
+        });
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ConfigError::UrlHasUserinfo {
+            url: url.to_owned(),
+        });
+    }
+    Ok(parsed)
+}
+
+/// Same target, however it is spelled: origin, path without trailing slash, query.
+fn canonical_url(parsed: &Url) -> (String, String, String) {
+    (
+        parsed.origin().ascii_serialization(),
+        parsed.path().trim_end_matches('/').to_string(),
+        parsed.query().unwrap_or("").to_string(),
+    )
+}
+
 /// Parses `targets.toml`. Fails if any `expires_at` is not RFC 3339 or any target does not declare `owner = true`; a `type` other than cookie/bearer is rejected by serde.
 pub fn load_targets(src: &str) -> Result<Targets, ConfigError> {
     let targets: Targets = toml::from_str(src).map_err(toml_err)?;
     let mut seen_urls = HashSet::new();
     for t in &targets.targets {
-        let parsed = Url::parse(&t.url).map_err(|e| ConfigError::InvalidTargetUrl {
-            url: t.url.clone(),
-            detail: e.to_string(),
-        })?;
-        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-            return Err(ConfigError::InvalidTargetUrl {
-                url: t.url.clone(),
-                detail: "an http/https scheme and a valid host are required".into(),
-            });
-        }
-        let canon = (
-            parsed.origin().ascii_serialization(),
-            parsed.path().trim_end_matches('/').to_string(),
-            parsed.query().unwrap_or("").to_string(),
-        );
-        if !seen_urls.insert(canon) {
+        let parsed = validate_target_url(&t.url)?;
+        if !seen_urls.insert(canonical_url(&parsed)) {
             return Err(ConfigError::DuplicateTarget { url: t.url.clone() });
         }
         if !t.owner {
@@ -483,6 +525,81 @@ pub fn load_targets(src: &str) -> Result<Targets, ConfigError> {
         }
     }
     Ok(targets)
+}
+
+/// Methods the default catalog sends; `init` allows exactly these (a test keeps both lists in step).
+pub(crate) const INIT_METHODS: [&str; 2] = ["GET", "OPTIONS"];
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum InitResult {
+    Added,
+    AlreadyPresent,
+}
+
+/// `allow_private` is only offered for hosts that are local by their literal: `localhost` or a loopback or
+/// private IP. Never decided by DNS, which an attacker-controlled name could rebind.
+pub(crate) fn host_is_local(parsed: &Url) -> bool {
+    // `Url` has already normalized the host (IPv4 shorthand to dotted, IPv6 in brackets).
+    let Some(host) = parsed.host_str().map(|h| h.trim_matches(['[', ']'])) else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private(),
+        Ok(IpAddr::V6(ip)) => ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00,
+        Err(_) => false,
+    }
+}
+
+/// Appends a `[[target]]` for `url` to `path` (created if missing); the existing text is never rewritten.
+/// The result is validated with `load_targets` before anything is written. Writing is the caller's
+/// ownership decision: this does not ask.
+pub fn init_target(path: &Path, url: &str) -> Result<InitResult, ConfigError> {
+    let url = url.trim();
+    let parsed = validate_target_url(url)?;
+    let io_err = |e: std::io::Error| {
+        ConfigError::Io {
+        path: path.display().to_string(),
+        detail: format!("{e}. Fix: check that the folder exists and is writable, or pass another file with --targets"),
+    }
+    };
+    let existing = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(io_err(e)),
+    };
+    let wanted = canonical_url(&parsed);
+    for t in &load_targets(&existing)?.targets {
+        if canonical_url(&validate_target_url(&t.url)?) == wanted {
+            return Ok(InitResult::AlreadyPresent);
+        }
+    }
+    let quote = |s: &str| toml::Value::String(s.to_owned()).to_string();
+    let methods: Vec<String> = INIT_METHODS.iter().map(|m| quote(m)).collect();
+    let mut block = format!(
+        "[[target]]\nurl = {}\nowner = true\nallowed_methods = [{}]\n",
+        quote(url),
+        methods.join(", ")
+    );
+    if host_is_local(&parsed) {
+        block.push_str("allow_private = true\n");
+    }
+    let sep = match existing.as_str() {
+        "" => "",
+        e if e.ends_with('\n') => "\n",
+        _ => "\n\n",
+    };
+    let addition = format!("{sep}{block}");
+    load_targets(&format!("{existing}{addition}"))?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(io_err)?;
+    std::io::Write::write_all(&mut file, addition.as_bytes()).map_err(io_err)?;
+    Ok(InitResult::Added)
 }
 
 /// Neutral value (alphanumeric, immune to the parser) that replaces `{id}` when checking the canonical form.
@@ -1860,5 +1977,155 @@ resource_id = \"{b}\"
             assert!(!msg.contains("tok999"), "{msg}");
             assert!(!msg.contains("pathsec"), "{msg}");
         }
+    }
+
+    // ---- init / userinfo ----
+
+    fn init_in_tmp(
+        existing: Option<&str>,
+        url: &str,
+    ) -> (tempfile::TempDir, Result<InitResult, ConfigError>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("targets.toml");
+        if let Some(e) = existing {
+            std::fs::write(&path, e).unwrap();
+        }
+        let r = init_target(&path, url);
+        (dir, r)
+    }
+
+    fn read_targets(dir: &tempfile::TempDir) -> String {
+        std::fs::read_to_string(dir.path().join("targets.toml")).unwrap()
+    }
+
+    #[test]
+    fn init_creates_a_file_that_load_targets_accepts() {
+        let (dir, r) = init_in_tmp(None, "https://example.com");
+        assert_eq!(r, Ok(InitResult::Added));
+        let t = load_targets(&read_targets(&dir)).unwrap();
+        assert_eq!(t.targets.len(), 1);
+        assert_eq!(t.targets[0].url, "https://example.com");
+        assert!(t.targets[0].owner);
+        assert_eq!(t.targets[0].allowed_methods, INIT_METHODS);
+        assert!(t.targets[0].auth.is_none());
+    }
+
+    #[test]
+    fn init_methods_cover_every_enabled_check_of_the_default_catalog() {
+        let catalog = load_catalog(DEFAULT_CATALOG).unwrap();
+        for t in catalog.tests.iter().filter(|t| t.enabled) {
+            assert!(
+                INIT_METHODS.contains(&t.method.as_str()),
+                "{} needs {}",
+                t.id,
+                t.method
+            );
+        }
+    }
+
+    #[test]
+    fn init_twice_is_already_present_and_leaves_the_file_untouched() {
+        let (dir, r) = init_in_tmp(None, "http://localhost:3000");
+        assert_eq!(r, Ok(InitResult::Added));
+        let first = read_targets(&dir);
+        let path = dir.path().join("targets.toml");
+        // Same target spelled differently (case, trailing slash) is the same target.
+        for again in ["http://localhost:3000", "HTTP://LOCALHOST:3000/"] {
+            assert_eq!(init_target(&path, again), Ok(InitResult::AlreadyPresent));
+            assert_eq!(read_targets(&dir), first);
+        }
+    }
+
+    #[test]
+    fn init_appends_without_touching_existing_targets_or_their_credentials() {
+        let existing = "# my targets\n[[target]]\nurl = \"https://a.test\"\nowner = true\n\n[target.auth.identity_a]\ntype = \"bearer\"\nvalue = \"tok-a\"\nresource_id = \"1\"\n[target.auth.identity_b]\ntype = \"bearer\"\nvalue = \"tok-b\"\nresource_id = \"2\"";
+        let (dir, r) = init_in_tmp(Some(existing), "https://b.test");
+        assert_eq!(r, Ok(InitResult::Added));
+        let after = read_targets(&dir);
+        assert!(after.starts_with(existing), "{after}");
+        let t = load_targets(&after).unwrap();
+        assert_eq!(t.targets.len(), 2);
+        assert!(t.targets[0].auth.is_some());
+        assert!(t.targets[1].auth.is_none());
+    }
+
+    #[test]
+    fn init_on_a_comment_only_file_adds_the_first_target() {
+        let (dir, r) = init_in_tmp(Some("# nothing yet\n"), "https://a.test");
+        assert_eq!(r, Ok(InitResult::Added));
+        assert_eq!(load_targets(&read_targets(&dir)).unwrap().targets.len(), 1);
+    }
+
+    #[test]
+    fn init_sets_allow_private_only_for_a_local_literal_host() {
+        for url in [
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://[::1]:3000",
+            "http://192.168.1.5",
+            "http://10.0.0.7:8080",
+            "http://[fd00::1]",
+        ] {
+            let (dir, r) = init_in_tmp(None, url);
+            assert_eq!(r, Ok(InitResult::Added), "{url}");
+            assert!(
+                load_targets(&read_targets(&dir)).unwrap().targets[0].allow_private,
+                "{url}"
+            );
+        }
+        // Public literals and names that merely look local: never by resolution, never by suffix.
+        for url in [
+            "https://example.com",
+            "http://8.8.8.8",
+            "http://localhost.evil.com",
+            "http://127.0.0.1.nip.io",
+            "http://169.254.169.254",
+        ] {
+            let (dir, r) = init_in_tmp(None, url);
+            assert_eq!(r, Ok(InitResult::Added), "{url}");
+            assert!(
+                !load_targets(&read_targets(&dir)).unwrap().targets[0].allow_private,
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn init_rejects_userinfo_and_invalid_urls_without_creating_the_file() {
+        for url in [
+            "http://u:p@localhost",
+            "http://user@localhost",
+            "ftp://a.test",
+            "nope",
+        ] {
+            let (dir, r) = init_in_tmp(None, url);
+            assert!(r.is_err(), "{url}");
+            assert!(!dir.path().join("targets.toml").exists(), "{url}");
+        }
+    }
+
+    #[test]
+    fn init_on_an_invalid_existing_file_fails_and_does_not_touch_it() {
+        let bad = "[[target]]\nurl = \"https://a.test\"\n";
+        let (dir, r) = init_in_tmp(Some(bad), "https://b.test");
+        assert!(matches!(r, Err(ConfigError::MissingOwner { .. })), "{r:?}");
+        assert_eq!(read_targets(&dir), bad);
+    }
+
+    #[test]
+    fn load_targets_rejects_userinfo_without_echoing_the_password() {
+        let e =
+            load_targets("[[target]]\nurl = \"https://u:hunter2secret@a.test\"\nowner = true\n")
+                .unwrap_err();
+        assert!(matches!(e, ConfigError::UrlHasUserinfo { .. }));
+        let msg = e.to_string();
+        assert!(msg.contains("[target.auth]"), "{msg}");
+        assert!(!msg.contains("hunter2secret"), "{msg}");
+    }
+
+    #[test]
+    fn load_targets_accepts_an_empty_or_comment_only_file() {
+        assert!(load_targets("").unwrap().targets.is_empty());
+        assert!(load_targets("# none\n").unwrap().targets.is_empty());
     }
 }
