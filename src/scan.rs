@@ -1,5 +1,5 @@
-//! Single scan route shared by the CLI and (T6) the MCP server: authorization, path-override validation,
-//! category filter, one-shot DNS pinning, the run, and the G3.3 id assertion.
+//! Single scan route shared by the CLI and the MCP server: authorization, path-override validation,
+//! category filter, one-shot DNS pinning, the run, and the verdict-id assertion.
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -24,7 +24,7 @@ impl fmt::Display for AuthError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "target no autorizado en targets.toml: {}",
+            "target not authorized in targets.toml: {}",
             redact_urls(&self.0)
         )
     }
@@ -49,7 +49,7 @@ pub enum ScanError {
     /// DNS or IP policy rejected the target; no request was sent.
     Resolve(RunnerError),
     Clock(time::error::Format),
-    /// The G3.3 assertion failed: verdict ids do not match finding ids.
+    /// The id assertion failed: verdict ids do not match finding ids.
     Triage(TriageError),
 }
 
@@ -116,7 +116,7 @@ pub fn execute(
     })
 }
 
-#[allow(dead_code)] // consumed by the MCP server (T6)
+#[allow(dead_code)] // consumed by the MCP server
 pub struct ScanOutcome {
     pub findings: Vec<Finding>,
     pub verdicts: Vec<Verdict>,
@@ -128,7 +128,7 @@ pub struct ScanOutcome {
 /// Full no-LLM scan: `prepare` + `execute` + `triage::merge(.., Ok(vec![]))` + `assert_ids`.
 /// The CLI runs `prepare`/`execute` itself because it prints the plan, confirms and triages with an LLM
 /// in between; `triage::publish` makes the same `assert_ids` check before it renders.
-#[allow(dead_code)] // consumed by the MCP server (T6); covered by the unit tests below
+#[allow(dead_code)] // consumed by the MCP server; covered by the unit tests below
 pub fn scan_core(
     catalog: &Catalog,
     target: &Target,
@@ -188,7 +188,7 @@ mod tests {
         let msg = authorize(&t, "https://u:hunter2secret@x.example.com")
             .unwrap_err()
             .to_string();
-        assert!(msg.contains("target no autorizado"), "{msg}");
+        assert!(msg.contains("target not authorized"), "{msg}");
         assert!(!msg.contains("hunter2secret"), "{msg}");
     }
 

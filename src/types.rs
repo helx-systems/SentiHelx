@@ -1,4 +1,4 @@
-//! Tipos núcleo compartidos (specs/02_TRD.md §2). Contrato fijo: los módulos consumen estas firmas.
+//! Core types shared across modules. Fixed contract: other modules consume these signatures.
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -15,21 +15,21 @@ pub enum Status {
     Ran,
     NotRun(String),
     TimedOut(String),
-    /// p. ej. 429 del target: nunca cuenta como "prueba superada"
+    /// e.g. a 429 from the target: never counts as "check passed"
     Degraded(String),
 }
 
-/// Se construye solo en el runner; NO implementa Deserialize.
+/// Built only in the runner; does NOT implement Deserialize.
 #[derive(Debug, Clone)]
 pub struct Finding {
-    pub id: String, // determinista: "<test_id>#<n>"
+    pub id: String, // deterministic: "<test_id>#<n>"
     pub test_id: String,
     pub category: String,
-    pub severity: Severity, // del catálogo, nunca del LLM
-    pub order: usize,       // posición en el catálogo
+    pub severity: Severity, // from the catalog, never from the LLM
+    pub order: usize,       // position in the catalog
     pub status: Status,
-    pub request: String,  // ya redactado
-    pub response: String, // ya redactado
+    pub request: String,  // already redacted
+    pub response: String, // already redacted
     pub evidence: String,
     pub fix: Option<String>,
     pub reference: Option<String>,
@@ -43,7 +43,7 @@ pub enum Label {
     NeedsReview,
 }
 
-/// Lo que se deserializa de la respuesta del LLM. Sin `severity`.
+/// What is deserialized from the LLM response. No `severity`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LlmVerdict {

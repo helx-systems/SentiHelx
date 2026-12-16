@@ -1,7 +1,7 @@
-//! Runner de pruebas HTTP (specs/01_PRD.md §3, specs/02_TRD.md §3; GATES G2.1 y G2.3).
+//! HTTP check runner.
 //!
-//! Secuencial y bloqueante. DNS resuelto una vez (`resolve_target`) y fijado en el cliente;
-//! sin redirects, sin proxy de entorno, body con tope de 1 MB, TLS siempre verificado.
+//! Sequential and blocking. DNS is resolved once (`resolve_target`) and pinned in the client;
+//! no redirects, no environment proxy, body capped at 1 MB, TLS always verified.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -22,7 +22,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BODY: u64 = 1024 * 1024;
 const SNIPPET_CHARS: usize = 2000;
 const EVIL_ORIGIN: &str = "https://evil.example";
-/// Checks que `dispatch` sabe correr; `config::load_catalog` rechaza cualquier otro en pruebas habilitadas.
+/// Checks that `dispatch` knows how to run; `config::load_catalog` rejects any other on enabled checks.
 pub const CHECKS: [&str; 8] = [
     "csp_script_unsafe_inline",
     "csp_style_unsafe_inline",
@@ -34,15 +34,15 @@ pub const CHECKS: [&str; 8] = [
     "exposed_files",
 ];
 
-/// Checks que no toman su ruta de un único `path`/`path_template` (`exposed_files` usa `path` como base de
-/// tres sondas más un baseline): `[target.paths]` no puede sustituirlos, sin inventar semántica de prefijo.
+/// Checks that do not take their path from a single `path`/`path_template` (`exposed_files` uses `path` as the base of
+/// three probes plus a baseline): `[target.paths]` cannot replace them, to avoid inventing prefix semantics.
 pub const NO_PATH_OVERRIDE: [&str; 1] = ["exposed_files"];
 
-/// Checks que leen `path_template` (con `{id}`); todos los demás leen `path`. Única fuente de verdad de qué campo
-/// de la prueba consume el check: la usan `with_path_override`, `config::validate_path_overrides` y el plan.
+/// Checks that read `path_template` (with `{id}`); all others read `path`. Single source of truth for which field
+/// of the test a check consumes: used by `with_path_override`, `config::validate_path_overrides` and the plan.
 pub const TEMPLATE_CHECKS: [&str; 1] = ["idor_cross_identity"];
 
-/// La evidencia de una prueba que corrió empieza por `VULNERABLE` o `OK`; este es el único criterio.
+/// The evidence of a check that ran starts with `VULNERABLE` or `OK`; this is the only criterion.
 pub fn is_vulnerable(evidence: &str) -> bool {
     evidence.starts_with("VULNERABLE")
 }
@@ -61,12 +61,12 @@ impl fmt::Display for RunnerError {
             Self::InvalidUrl { url, detail } => {
                 write!(
                     f,
-                    "URL de target inválida '{}': {detail}",
+                    "invalid target URL '{}': {detail}",
                     redact::redact_urls(url)
                 )
             }
-            Self::Resolve { host, detail } => write!(f, "no se pudo resolver '{host}': {detail}"),
-            Self::NoAddress(host) => write!(f, "'{host}' no resolvió a ninguna IP"),
+            Self::Resolve { host, detail } => write!(f, "could not resolve '{host}': {detail}"),
+            Self::NoAddress(host) => write!(f, "'{host}' did not resolve to any IP"),
             Self::Config(e) => write!(f, "{e}"),
         }
     }
@@ -80,7 +80,7 @@ impl From<config::ConfigError> for RunnerError {
     }
 }
 
-/// Resuelve el DNS UNA vez, toma la primera IP y la valida. Ningún request sale antes.
+/// Resolves DNS ONCE, takes the first IP and validates it. No request leaves before that.
 pub fn resolve_target(target: &Target) -> Result<SocketAddr, RunnerError> {
     let url = Url::parse(&target.url).map_err(|e| RunnerError::InvalidUrl {
         url: target.url.clone(),
@@ -88,13 +88,13 @@ pub fn resolve_target(target: &Target) -> Result<SocketAddr, RunnerError> {
     })?;
     let host = url.host_str().ok_or_else(|| RunnerError::InvalidUrl {
         url: target.url.clone(),
-        detail: "sin host".into(),
+        detail: "no host".into(),
     })?;
     let port = url
         .port_or_known_default()
         .ok_or_else(|| RunnerError::InvalidUrl {
             url: target.url.clone(),
-            detail: "sin puerto conocido".into(),
+            detail: "no known port".into(),
         })?;
     let addr = if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
         SocketAddr::new(ip, port)
@@ -112,12 +112,12 @@ pub fn resolve_target(target: &Target) -> Result<SocketAddr, RunnerError> {
     Ok(addr)
 }
 
-/// Un hallazgo por prueba del catálogo, en orden. `on_finding` se invoca una vez por prueba, en orden, justo
-/// al terminarla (incluidas las que quedan sin correr o con timeout): es el progreso en vivo.
+/// One finding per catalog check, in order. `on_finding` is invoked once per check, in order, right
+/// when it finishes (including those left unrun or timed out): this is the live progress.
 ///
-/// Cambio de IP a mitad de corrida: no hay test con un resolver falso porque la garantía es estructural.
-/// `addr` viene de `resolve_target` y `run` no recibe ni un nombre ni un resolver, así que no puede re-resolver.
-/// Si esta firma pasa a recibir algo que resuelva, hay que reabrir esa decisión (#16).
+/// IP change mid-run: there is no test with a fake resolver because the guarantee is structural.
+/// `addr` comes from `resolve_target` and `run` receives neither a name nor a resolver, so it cannot re-resolve.
+/// If this signature ever takes something that resolves, that decision must be reopened.
 pub fn run(
     catalog: &Catalog,
     target: &Target,
@@ -152,11 +152,11 @@ fn run_with_timeout(
         .map(|(order, t)| {
             let mut log = Log::default();
             let result = if crate::is_interrupted() {
-                Err(Stop::NotRun("interrumpido por Ctrl+C".into()))
+                Err(Stop::NotRun("interrupted by Ctrl+C".into()))
             } else if !t.enabled {
                 Err(Stop::NotRun(t.reason.clone().unwrap_or_default()))
             } else if !config::method_allowed(target, &t.method) {
-                Err(Stop::NotRun("método no permitido".into()))
+                Err(Stop::NotRun("method not allowed".into()))
             } else {
                 match &ctx {
                     Ok(c) => c.dispatch(&with_path_override(target, t), now, &mut log),
@@ -170,8 +170,8 @@ fn run_with_timeout(
         .collect()
 }
 
-/// `t` con la ruta de `[target.paths]` en lugar de la del catálogo, en el campo que lee su check
-/// (`TEMPLATE_CHECKS`: `path_template`; los demás: `path`); `Cow::Borrowed` si el target no la sustituye. Nada más de la prueba cambia (#20).
+/// `t` with the `[target.paths]` path instead of the catalog's, in the field its check reads
+/// (`TEMPLATE_CHECKS`: `path_template`; the others: `path`); `Cow::Borrowed` if the target does not replace it. Nothing else of the check changes.
 pub fn with_path_override<'a>(target: &Target, t: &'a TestDef) -> Cow<'a, TestDef> {
     let Some(path) = target.paths.get(&t.id) else {
         return Cow::Borrowed(t);
@@ -185,10 +185,10 @@ pub fn with_path_override<'a>(target: &Target, t: &'a TestDef) -> Cow<'a, TestDe
     Cow::Owned(o)
 }
 
-/// Formas en que una credencial puede reaparecer en el target: el valor completo, cada par `n=v` de un
-/// valor `a=1; b=2`, cada `v` de 8 o más caracteres y las formas `%`-codificadas de todo eso.
-/// Largo primero, para que un secreto contenido en otro no deje resto. Un `v` corto solo se enmascara como par.
-// ponytail: no cubre base64; escapes JSON y \/ se derivan para evitar fugas si el target los refleja.
+/// Forms in which a credential can reappear in the target: the whole value, each `n=v` pair of a
+/// `a=1; b=2` value, each `v` of 8 or more characters and the `%`-encoded forms of all that.
+/// Longest first, so a secret contained in another leaves no remainder. A short `v` is only masked as a pair.
+// ponytail: base64 is not covered; JSON and \/ escapes are derived to avoid leaks if the target reflects them.
 fn secrets(target: &Target) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for value in target
@@ -229,7 +229,7 @@ fn secrets(target: &Target) -> Vec<String> {
     out
 }
 
-/// Escapa caracteres especiales según JSON (RFC 8259) sin las comillas envolventes.
+/// Escapes special characters per JSON (RFC 8259) without the surrounding quotes.
 fn json_escape(s: &str) -> String {
     if let Ok(json) = serde_json::to_string(s) {
         if json.len() >= 2 && json.starts_with('"') && json.ends_with('"') {
@@ -239,7 +239,7 @@ fn json_escape(s: &str) -> String {
     s.to_owned()
 }
 
-/// `%XX` para todo byte fuera de los no reservados (RFC 3986); el espacio sale como `%20`.
+/// `%XX` for every byte outside the unreserved set (RFC 3986); the space comes out as `%20`.
 fn percent_encode(s: &str) -> String {
     s.bytes().fold(String::new(), |mut out, b| {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
@@ -251,7 +251,7 @@ fn percent_encode(s: &str) -> String {
     })
 }
 
-/// Última barrera: aunque el target repita una credencial en texto plano, no sale en el Finding.
+/// Last barrier: even if the target repeats a credential in plain text, it does not reach the Finding.
 fn scrub(text: &str, secrets: &[String]) -> String {
     let mut out = redact::strip_ansi(text);
     for s in secrets {
@@ -295,7 +295,7 @@ fn finish(
     }
 }
 
-/// Por qué una prueba no llegó a veredicto.
+/// Why a check did not reach a verdict.
 enum Stop {
     NotRun(String),
     TimedOut(String),
@@ -339,18 +339,18 @@ fn build_client(host: &str, addr: SocketAddr, timeout: Duration) -> Result<Clien
         .no_proxy()
         .timeout(timeout)
         .build()
-        .map_err(|e| format!("cliente HTTP no construible: {}", e.without_url()))
+        .map_err(|e| format!("HTTP client cannot be built: {}", e.without_url()))
 }
 
 fn net_err(e: reqwest::Error) -> Stop {
     if e.is_timeout() {
-        Stop::TimedOut("el request agotó su timeout".into())
+        Stop::TimedOut("the request timed out".into())
     } else {
-        Stop::NotRun(format!("error de red: {}", e.without_url()))
+        Stop::NotRun(format!("network error: {}", e.without_url()))
     }
 }
 
-/// Un request con lectura del body acotada por `Read::take` (no confía en Content-Length).
+/// A request with the body read bounded by `Read::take` (does not trust Content-Length).
 fn fetch(
     client: &Client,
     method: &str,
@@ -358,7 +358,7 @@ fn fetch(
     headers: &[(String, String)],
 ) -> Result<Resp, Stop> {
     let m = Method::from_bytes(method.to_ascii_uppercase().as_bytes())
-        .map_err(|_| Stop::NotRun(format!("método HTTP inválido '{method}'")))?;
+        .map_err(|_| Stop::NotRun(format!("invalid HTTP method '{method}'")))?;
     let mut rb = client.request(m, url);
     for (k, v) in headers {
         rb = rb.header(k.as_str(), v.as_str());
@@ -382,9 +382,9 @@ fn fetch(
                 .and_then(|i| i.downcast_ref::<reqwest::Error>())
                 .is_some_and(reqwest::Error::is_timeout);
         if timed_out {
-            Stop::TimedOut("la lectura del body agotó su timeout".into())
+            Stop::TimedOut("reading the body timed out".into())
         } else {
-            Stop::NotRun(format!("error leyendo el body: {e}"))
+            Stop::NotRun(format!("error reading the body: {e}"))
         }
     })?;
     Ok(Resp {
@@ -400,13 +400,13 @@ struct Ctx<'a> {
     target: &'a Target,
 }
 
-/// Cadenas de directivas por contexto de CSP3: manda la primera presente (la más específica).
+/// CSP3 directive chains per context: the first present one wins (the most specific).
 const CSP_SCRIPT_ELEM: &[&str] = &["script-src-elem", "script-src", "default-src"];
 const CSP_SCRIPT_ATTR: &[&str] = &["script-src-attr", "script-src", "default-src"];
 const CSP_SCRIPT_EVAL: &[&str] = &["script-src", "default-src"];
 const CSP_STYLE_ELEM: &[&str] = &["style-src-elem", "style-src", "default-src"];
 
-/// Valores de la primera aparición de `name` en la política (CSP ignora las repetidas).
+/// Values of the first occurrence of `name` in the policy (CSP ignores repeats).
 fn csp_directive<'a>(policy: &'a str, name: &str) -> Option<Vec<&'a str>> {
     policy.split(';').find_map(|d| {
         let mut parts = d.split_whitespace();
@@ -417,7 +417,7 @@ fn csp_directive<'a>(policy: &'a str, name: &str) -> Option<Vec<&'a str>> {
     })
 }
 
-/// `'nonce-<b64>'` o `'sha256|384|512-<b64>'` completo: base64 de 1 o más caracteres y hasta 2 `=`.
+/// Full `'nonce-<b64>'` or `'sha256|384|512-<b64>'`: base64 of 1 or more characters and up to 2 `=`.
 fn csp_is_nonce_or_hash(v: &str) -> bool {
     let Some(inner) = v.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) else {
         return false;
@@ -437,8 +437,8 @@ fn csp_is_nonce_or_hash(v: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"+/_-".contains(&c))
 }
 
-/// ¿Esta directiva permite `kind`? Un nonce/hash válido anula `'unsafe-inline'` (CSP3), también en
-/// estilos; `'strict-dynamic'` lo anula solo en scripts.
+/// Does this directive allow `kind`? A valid nonce/hash overrides `'unsafe-inline'` (CSP3), also in
+/// styles; `'strict-dynamic'` overrides it only in scripts.
 fn csp_permits(values: &[&str], kind: &str, script: bool) -> bool {
     if !values.iter().any(|v| v.eq_ignore_ascii_case(kind)) {
         return false;
@@ -452,8 +452,8 @@ fn csp_permits(values: &[&str], kind: &str, script: bool) -> bool {
 
 impl<'a> Ctx<'a> {
     fn new(target: &'a Target, addr: SocketAddr, timeout: Duration) -> Result<Self, String> {
-        let url = Url::parse(&target.url).map_err(|e| format!("URL de target inválida: {e}"))?;
-        let host = url.host_str().ok_or("URL de target sin host")?.to_string();
+        let url = Url::parse(&target.url).map_err(|e| format!("invalid target URL: {e}"))?;
+        let host = url.host_str().ok_or("target URL has no host")?.to_string();
         Ok(Self {
             client: build_client(&host, addr, timeout)?,
             origin: url.origin().ascii_serialization(),
@@ -461,7 +461,7 @@ impl<'a> Ctx<'a> {
         })
     }
 
-    /// Manda un request, lo registra redactado y corta ante 429.
+    /// Sends a request, records it redacted and stops on 429.
     fn exec(
         &self,
         log: &mut Log,
@@ -472,8 +472,8 @@ impl<'a> Ctx<'a> {
         self.exec_with(log, method, path, headers, true)
     }
 
-    /// Igual que `exec`; con `show_body = false` el body no entra al `Finding` (archivos del target que
-    /// pueden traer secretos reales).
+    /// Same as `exec`; with `show_body = false` the body does not enter the `Finding` (target files that
+    /// may carry real secrets).
     fn exec_with(
         &self,
         log: &mut Log,
@@ -485,7 +485,7 @@ impl<'a> Ctx<'a> {
         let url = format!("{}{}", self.origin, path);
         // Per-request too: a multi-probe check must not keep sending after the first Ctrl+C.
         if crate::is_interrupted() {
-            return Err(Stop::NotRun("interrumpido por Ctrl+C".into()));
+            return Err(Stop::NotRun("interrupted by Ctrl+C".into()));
         }
         if let Some(msg) = config::path_origin_error(&self.origin, path) {
             return Err(Stop::NotRun(msg));
@@ -501,7 +501,7 @@ impl<'a> Ctx<'a> {
             let body = redact::strip_ansi(&redact::redact_body(&resp.body));
             body.chars().take(SNIPPET_CHARS).collect()
         } else {
-            format!("(body omitido, {} bytes)", resp.body.len())
+            format!("(body omitted, {} bytes)", resp.body.len())
         };
         log.response.push_str(&format!(
             "HTTP {}\n{}\n\n{}\n\n",
@@ -510,16 +510,16 @@ impl<'a> Ctx<'a> {
             snippet
         ));
         if (300..400).contains(&resp.status) {
-            let loc = resp.header("location").unwrap_or("(sin Location)");
+            let loc = resp.header("location").unwrap_or("(no Location)");
             log.notes.push(format!(
-                "redirect {} no seguido, Location: {}",
+                "redirect {} not followed, Location: {}",
                 resp.status,
                 redact::redact_urls(&redact::strip_ansi(loc))
             ));
         }
         if resp.status == 429 {
             return Err(Stop::Degraded(
-                "el target respondió 429 (rate limit)".into(),
+                "the target answered 429 (rate limit)".into(),
             ));
         }
         Ok(resp)
@@ -535,13 +535,13 @@ impl<'a> Ctx<'a> {
             "cookie_flags" => self.cookie_flags(t, log),
             "security_headers" => self.security_headers(t, log),
             "exposed_files" => self.exposed_files(t, log),
-            _ => Err(Stop::NotRun("check desconocido".into())),
+            _ => Err(Stop::NotRun("unknown check".into())),
         }
     }
 
-    /// Un check por prueba: `exec` registra el request en el `Log` de cada una, así que cada check hace su
-    /// propio GET.
-    // ponytail: dos GET / por corrida (script y style); techo: 1 request de más. Mejora: cachear Resp en Ctx.
+    /// One check per test: `exec` records the request in each one's `Log`, so each check makes its
+    /// own GET.
+    // ponytail: two GET / per run (script and style); ceiling: 1 extra request. Improvement: cache Resp in Ctx.
     fn csp(&self, t: &TestDef, log: &mut Log, script: bool) -> Result<String, Stop> {
         let r = self.exec(log, &t.method, path_of(t)?, vec![])?;
         let policies: Vec<&str> = r
@@ -550,15 +550,15 @@ impl<'a> Ctx<'a> {
             .collect();
         if policies.is_empty() {
             return Ok(if script {
-                "VULNERABLE: falta el header Content-Security-Policy".into()
+                "VULNERABLE: Content-Security-Policy header is missing".into()
             } else {
-                "OK: sin CSP, cubierto por headers-csp-script-unsafe".into()
+                "OK: no CSP, covered by headers-csp-script-unsafe".into()
             });
         }
-        // Por capacidad (inline en elementos, inline en atributos, eval) manda la primera directiva
-        // presente de su cadena; con varias cabeceras el navegador aplica todas, así que la
-        // capacidad existe solo si TODAS las políticas la permiten (una sin directiva aplicable la
-        // permite). `style-src-attr` no se evalúa.
+        // Per capability (inline in elements, inline in attributes, eval) the first present directive
+        // of its chain wins; with several headers the browser applies all of them, so the
+        // capability exists only if ALL policies allow it (one without an applicable directive
+        // allows it). `style-src-attr` is not evaluated.
         let caps: &[(&str, &[&str])] = if script {
             &[
                 ("'unsafe-inline'", CSP_SCRIPT_ELEM),
@@ -580,7 +580,7 @@ impl<'a> Ctx<'a> {
             let Some((name, _)) = governing.iter().flatten().next() else {
                 if script {
                     return Ok(
-                        "VULNERABLE: la CSP no restringe scripts (sin script-src ni default-src)"
+                        "VULNERABLE: the CSP does not restrict scripts (no script-src or default-src)"
                             .into(),
                     );
                 }
@@ -590,7 +590,7 @@ impl<'a> Ctx<'a> {
                 .iter()
                 .all(|g| g.as_ref().is_none_or(|(_, v)| csp_permits(v, kind, script)))
             {
-                return Ok(format!("VULNERABLE: {name} permite {kind}"));
+                return Ok(format!("VULNERABLE: {name} allows {kind}"));
             }
         }
         let (own, kinds): (&str, &[&str]) = if script {
@@ -599,7 +599,7 @@ impl<'a> Ctx<'a> {
             ("style-src", &["'unsafe-inline'"])
         };
         Ok(format!(
-            "OK: la CSP no permite {} en {own}/default-src",
+            "OK: the CSP does not allow {} in {own}/default-src",
             kinds.join(" ni ")
         ))
     }
@@ -613,8 +613,8 @@ impl<'a> Ctx<'a> {
                 ("Access-Control-Request-Method".into(), "GET".into()),
             ];
             let r = self.exec(log, &t.method, path, headers)?;
-            // El navegador recorta OWS pero compara byte a byte (sin casing) y
-            // rechaza varias ACAO: una sola cabecera cuenta como reflejo.
+            // The browser trims OWS but compares byte by byte (case-sensitive) and
+            // rejects multiple ACAO: a single header counts as a reflection.
             let mut acao = r.headers_named("access-control-allow-origin");
             let reflected =
                 matches!((acao.next(), acao.next()), (Some(v), None) if v.trim() == origin);
@@ -626,9 +626,9 @@ impl<'a> Ctx<'a> {
         }
         Ok(match found {
             Some(o) => format!(
-                "VULNERABLE: refleja el origen '{o}' con Access-Control-Allow-Credentials: true"
+                "VULNERABLE: reflects the origin '{o}' with Access-Control-Allow-Credentials: true"
             ),
-            None => "OK: no refleja orígenes ajenos ni null junto con credenciales".into(),
+            None => "OK: does not reflect foreign origins or null together with credentials".into(),
         })
     }
 
@@ -639,12 +639,12 @@ impl<'a> Ctx<'a> {
         let distinct = !baseline.is_2xx() || protected.body != baseline.body;
         Ok(if protected.is_2xx() && distinct {
             format!(
-                "VULNERABLE: la ruta protegida responde {} con contenido distinto del baseline ({}); un 200 distinto del baseline puede ser una pantalla de login: verificar a mano",
+                "VULNERABLE: the protected path answers {} with content different from the baseline ({}); a 200 different from the baseline may be a login screen: verify by hand",
                 protected.status, baseline.status
             )
         } else {
             format!(
-                "OK: la ruta protegida responde {} y el baseline {}",
+                "OK: the protected path answers {} and the baseline {}",
                 protected.status, baseline.status
             )
         })
@@ -652,33 +652,30 @@ impl<'a> Ctx<'a> {
 
     fn idor(&self, t: &TestDef, now: &str, log: &mut Log) -> Result<String, Stop> {
         let Some(auth) = &self.target.auth else {
-            return Err(Stop::NotRun("falta segunda identidad".into()));
+            return Err(Stop::NotRun("second identity missing".into()));
         };
         let expired = config::identity_expired(&auth.identity_b, now)
-            .map_err(|e| Stop::NotRun(format!("fecha de credencial inválida: {e}")))?;
+            .map_err(|e| Stop::NotRun(format!("invalid credential date: {e}")))?;
         if expired {
-            return Err(Stop::NotRun("credencial vencida".into()));
+            return Err(Stop::NotRun("credential expired".into()));
         }
         let tpl = t
             .path_template
             .as_deref()
-            .ok_or_else(|| Stop::NotRun("la prueba no define path_template".into()))?;
+            .ok_or_else(|| Stop::NotRun("the check does not define path_template".into()))?;
         let path = tpl.replace("{id}", &auth.identity_a.resource_id);
         let r = self.exec(log, &t.method, &path, vec![credential(&auth.identity_b)])?;
         Ok(if r.is_2xx() && !r.body.trim().is_empty() {
             format!(
-                "VULNERABLE: la identidad B leyó el recurso de la identidad A ({})",
+                "VULNERABLE: identity B read identity A's resource ({})",
                 r.status
             )
         } else {
-            format!(
-                "OK: la identidad B recibió {} sobre el recurso de A",
-                r.status
-            )
+            format!("OK: identity B received {} on A's resource", r.status)
         })
     }
 
-    /// Solo nombres y flags de cada `Set-Cookie`: el valor nunca sale de esta función.
+    /// Only names and flags of each `Set-Cookie`: the value never leaves this function.
     fn cookie_flags(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
         let r = self.exec(log, &t.method, path_of(t)?, vec![])?;
         let lines: Vec<&str> = r.headers_named("set-cookie").collect();
@@ -694,7 +691,7 @@ impl<'a> Ctx<'a> {
         }) {
             missing.push("X-Content-Type-Options: nosniff");
         }
-        // Efectiva = el último token reconocido de todas las cabeceras (así lo aplica el navegador).
+        // Effective = the last recognized token across all headers (that is how the browser applies it).
         let referrer = r
             .headers_named("referrer-policy")
             .flat_map(|v| v.split(','))
@@ -706,24 +703,24 @@ impl<'a> Ctx<'a> {
         }
         let framing = framing_protected(&r);
         if !framing {
-            missing.push("X-Frame-Options o frame-ancestors en la CSP");
+            missing.push("X-Frame-Options or frame-ancestors in the CSP");
         }
         let mut issues = Vec::new();
         if !missing.is_empty() {
-            issues.push(format!("faltan {}", missing.join(", ")));
+            issues.push(format!("missing {}", missing.join(", ")));
         }
         if self.origin.starts_with("https://") {
             issues.extend(hsts_issue(&r));
         }
         issues.extend(version_disclosure(&r));
         Ok(if issues.is_empty() {
-            "OK: X-Content-Type-Options, Referrer-Policy y protección anti-framing presentes".into()
+            "OK: X-Content-Type-Options, Referrer-Policy and anti-framing protection present".into()
         } else {
             format!("VULNERABLE: {}", issues.join("; "))
         })
     }
 
-    /// `path` es la base (p. ej. `/`). El body de los archivos no entra al `Finding`: solo marcador y largo.
+    /// `path` is the base (e.g. `/`). The body of the files does not enter the `Finding`: only marker and length.
     fn exposed_files(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
         let base = path_of(t)?.trim_end_matches('/');
         let random = nonce();
@@ -737,7 +734,7 @@ impl<'a> Ctx<'a> {
         for (rel, default_marker) in [
             (GIT_HEAD, "ref: "),
             (GIT_CONFIG, "[core]"),
-            ("/.env", "línea KEY="),
+            ("/.env", "KEY= line"),
             (DS_STORE, "Bud1"),
             (BACKUP_ZIP, "PK"),
             ("/actuator/env", "\"propertySources\""),
@@ -749,12 +746,12 @@ impl<'a> Ctx<'a> {
         ] {
             let r = match self.exec_with(log, &t.method, &format!("{base}{rel}"), vec![], false) {
                 Ok(r) => r,
-                // No se insiste ante un 429 o un timeout: la exposición ya confirmada no se pierde.
+                // No retry on a 429 or a timeout: an already confirmed exposure is not lost.
                 Err(Stop::NotRun(m) | Stop::TimedOut(m) | Stop::Degraded(m))
                     if !found.is_empty() =>
                 {
                     return Ok(format!(
-                        "VULNERABLE: {}; sondas incompletas: {rel} ({m})",
+                        "VULNERABLE: {}; incomplete probes: {rel} ({m})",
                         found.join("; ")
                     ));
                 }
@@ -762,10 +759,10 @@ impl<'a> Ctx<'a> {
             };
             let distinct = !baseline.is_2xx() || r.body != baseline.body;
             let marked = has_marker(rel, &r.body);
-            // Hecho observable (sin body) para quien lea el log; no es el veredicto.
+            // Observable fact (no body) for whoever reads the log; it is not the verdict.
             log.response.push_str(&format!(
-                "marcador de {rel}: {}\n\n",
-                if marked { "presente" } else { "ausente" }
+                "marker of {rel}: {}\n\n",
+                if marked { "present" } else { "absent" }
             ));
             if r.is_2xx() && distinct && marked {
                 let marker = if rel == GIT_HEAD && !r.body.trim_start().starts_with("ref: ") {
@@ -778,7 +775,7 @@ impl<'a> Ctx<'a> {
                     default_marker
                 };
                 found.push(format!(
-                    "{rel} responde {} y contiene el marcador '{marker}' ({} bytes)",
+                    "{rel} answers {} and contains the marker '{marker}' ({} bytes)",
                     r.status,
                     r.body.len()
                 ));
@@ -786,7 +783,7 @@ impl<'a> Ctx<'a> {
         }
         Ok(if found.is_empty() {
             format!(
-                "OK: sin archivos sensibles expuestos (.git/HEAD, .git/config, .env, .DS_Store, backup.zip, endpoints de depuración y docs) (baseline {})",
+                "OK: no sensitive files exposed (.git/HEAD, .git/config, .env, .DS_Store, backup.zip, debug endpoints and docs) (baseline {})",
                 baseline.status
             )
         } else {
@@ -795,10 +792,10 @@ impl<'a> Ctx<'a> {
     }
 }
 
-/// Anti-framing efectivo. Si alguna CSP trae `frame-ancestors` decide la CSP (el HTML ignora
-/// `X-Frame-Options` entonces): protege si alguna política lo trae sin `*`, `http:` ni `https:`.
-/// Si no, decide `X-Frame-Options`: un token (`deny`/`sameorigin`) protege; con varios, la regla
-/// de conflicto de HTML protege si hay `deny`, `sameorigin` o `allowall`.
+/// Effective anti-framing. If any CSP carries `frame-ancestors`, the CSP decides (HTML then ignores
+/// `X-Frame-Options`): it protects if any policy has it without `*`, `http:` or `https:`.
+/// Otherwise `X-Frame-Options` decides: one token (`deny`/`sameorigin`) protects; with several, the HTML
+/// conflict rule protects if there is `deny`, `sameorigin` or `allowall`.
 fn framing_protected(r: &Resp) -> bool {
     let ancestors: Vec<Vec<&str>> = r
         .headers_named("content-security-policy")
@@ -831,11 +828,11 @@ fn framing_protected(r: &Resp) -> bool {
     }
 }
 
-/// Cookies que Laravel/Django dejan legibles por JavaScript a propósito (doble envío CSRF).
+/// Cookies that Laravel/Django leave readable by JavaScript on purpose (CSRF double submit).
 const CSRF_COOKIES: [&str; 2] = ["XSRF-TOKEN", "csrftoken"];
 
-/// Veredicto de `cookie_flags` sobre las líneas `Set-Cookie`. `Secure` solo se exige en https;
-/// `HttpOnly` no se exige a las cookies de `CSRF_COOKIES` (nombre exacto).
+/// `cookie_flags` verdict over the `Set-Cookie` lines. `Secure` is only required on https;
+/// `HttpOnly` is not required of the `CSRF_COOKIES` cookies (exact name).
 fn cookie_verdict(lines: &[&str], https: bool) -> String {
     let mut weak = Vec::new();
     let mut no_samesite = Vec::new();
@@ -843,7 +840,7 @@ fn cookie_verdict(lines: &[&str], https: bool) -> String {
     let mut insecure_http = false;
     for line in lines {
         let mut parts = line.split(';');
-        // Sin `=` válido el segmento es el valor de la cookie: nunca sale en la evidencia.
+        // Without a valid `=` the segment is the cookie's value: it never reaches the evidence.
         let name = parts
             .next()
             .and_then(|c| c.split_once('='))
@@ -851,7 +848,7 @@ fn cookie_verdict(lines: &[&str], https: bool) -> String {
             .filter(|n| redact::is_cookie_name(n))
             .unwrap_or(redact::MASK);
         let attrs: Vec<String> = parts.map(|a| a.trim().to_ascii_lowercase()).collect();
-        // RFC 6265 §5.2: el atributo se reconoce por su nombre; el valor de `HttpOnly=x` se ignora.
+        // RFC 6265 5.2: the attribute is recognized by its name; the value of `HttpOnly=x` is ignored.
         let has = |flag: &str| {
             attrs
                 .iter()
@@ -874,51 +871,51 @@ fn cookie_verdict(lines: &[&str], https: bool) -> String {
             }
         }
         if !missing.is_empty() {
-            weak.push(format!("'{name}' sin {}", missing.join(" ni ")));
+            weak.push(format!("'{name}' without {}", missing.join(" or ")));
         }
         if !has("samesite") {
             no_samesite.push(format!("'{name}'"));
         }
     }
     if lines.is_empty() {
-        return "OK: sin cookies".into();
+        return "OK: no cookies".into();
     }
     let mut info = String::new();
     if !no_samesite.is_empty() {
         info += &format!(
-            " | SameSite ausente (solo informativo): {}",
+            " | SameSite absent (informational only): {}",
             no_samesite.join(", ")
         );
     }
     if !csrf_exempt.is_empty() {
         info += &format!(
-            " | HttpOnly no exigido (cookie CSRF legible por diseño): {}",
+            " | HttpOnly not required (CSRF cookie readable by design): {}",
             csrf_exempt.join(", ")
         );
     }
     if insecure_http {
-        info += " | Secure no evaluable sobre http";
+        info += " | Secure cannot be evaluated over http";
     }
     if weak.is_empty() {
         let flags = if https {
-            "HttpOnly y Secure"
+            "HttpOnly and Secure"
         } else {
             "HttpOnly"
         };
-        format!("OK: {} cookie(s) con {flags}{info}", lines.len())
+        format!("OK: {} cookie(s) with {flags}{info}", lines.len())
     } else {
         format!("VULNERABLE: cookie {}{info}", weak.join("; "))
     }
 }
 
-/// `max-age` mínimo de HSTS: 180 días (15552000 s), el piso que usan MDN Observatory y OWASP para "suficiente".
+/// Minimum HSTS `max-age`: 180 days (15552000 s), the floor MDN Observatory and OWASP use for "sufficient".
 const HSTS_MIN_MAX_AGE: u64 = 15_552_000;
 
-/// Solo se llama si el target es https. Como el navegador, solo cuenta la primera cabecera
-/// `Strict-Transport-Security`; `includeSubDomains` y `preload` no se exigen (son decisión del operador).
+/// Only called if the target is https. Like the browser, only the first
+/// `Strict-Transport-Security` header counts; `includeSubDomains` and `preload` are not required (operator's decision).
 fn hsts_issue(r: &Resp) -> Option<String> {
     let Some(v) = r.header("strict-transport-security") else {
-        return Some("falta Strict-Transport-Security".into());
+        return Some("Strict-Transport-Security is missing".into());
     };
     let max_age = v.split(';').find_map(|d| {
         let (k, val) = d.split_once('=')?;
@@ -927,16 +924,16 @@ fn hsts_issue(r: &Resp) -> Option<String> {
             .then(|| val.trim().trim_matches('"').parse::<u64>().ok())
     });
     match max_age.flatten() {
-        None => Some("Strict-Transport-Security sin max-age válido".into()),
+        None => Some("Strict-Transport-Security without a valid max-age".into()),
         Some(n) if n < HSTS_MIN_MAX_AGE => Some(format!(
-            "Strict-Transport-Security débil (max-age={n} s, mínimo {HSTS_MIN_MAX_AGE})"
+            "Strict-Transport-Security weak (max-age={n} s, minimum {HSTS_MIN_MAX_AGE})"
         )),
         Some(_) => None,
     }
 }
 
-/// Banner con versión en `Server` o `X-Powered-By`. Solo se marca si el valor trae un número `N.N`
-/// (`nginx/1.18.0`); `Server: nginx` o `X-Powered-By: Express` no se marcan (falso positivo bajo).
+/// Banner with a version in `Server` or `X-Powered-By`. Only flagged if the value carries an `N.N` number
+/// (`nginx/1.18.0`); `Server: nginx` or `X-Powered-By: Express` are not flagged (low false positive).
 fn version_disclosure(r: &Resp) -> Option<String> {
     let has_version = |v: &str| {
         v.as_bytes()
@@ -953,7 +950,7 @@ fn version_disclosure(r: &Resp) -> Option<String> {
             format!("{name}: {banner}")
         })
         .collect();
-    (!leaks.is_empty()).then(|| format!("divulga versión en {}", leaks.join(", ")))
+    (!leaks.is_empty()).then(|| format!("discloses version in {}", leaks.join(", ")))
 }
 
 const GIT_HEAD: &str = "/.git/HEAD";
@@ -961,7 +958,7 @@ const GIT_CONFIG: &str = "/.git/config";
 const DS_STORE: &str = "/.DS_Store";
 const BACKUP_ZIP: &str = "/backup.zip";
 
-/// Valores de `Referrer-Policy` que limitan la fuga del referrer (`unsafe-url` y los desconocidos no cuentan).
+/// `Referrer-Policy` values that limit referrer leakage (`unsafe-url` and unknown ones do not count).
 const VALID_REFERRER_POLICIES: [&str; 7] = [
     "no-referrer",
     "no-referrer-when-downgrade",
@@ -972,8 +969,8 @@ const VALID_REFERRER_POLICIES: [&str; 7] = [
     "strict-origin-when-cross-origin",
 ];
 
-/// Marcador esperado según el archivo sondeado (texto o firma binaria; el body ya viene decodificado con pérdida,
-/// y las firmas son ASCII/control, así que sobreviven).
+/// Expected marker per probed file (text or binary signature; the body is already lossily decoded,
+/// and the signatures are ASCII/control, so they survive).
 fn has_marker(rel: &str, body: &str) -> bool {
     let t = body.trim();
     if rel == GIT_HEAD {
@@ -982,10 +979,10 @@ fn has_marker(rel: &str, body: &str) -> bool {
     } else if rel == GIT_CONFIG {
         t.lines().any(|l| l.trim_start().starts_with("[core]"))
     } else if rel == DS_STORE {
-        // Firma de archivo `.DS_Store` (alineación 0x00000001 + "Bud1"); sin `trim`, los NUL son parte de la firma.
+        // `.DS_Store` file signature (alignment 0x00000001 + "Bud1"); without `trim`, the NULs are part of the signature.
         body.starts_with("\0\0\0\u{1}Bud1")
     } else if rel == BACKUP_ZIP {
-        // Local file header, fin de directorio (zip vacío) o spanned: PK\x03\x04, PK\x05\x06, PK\x07\x08.
+        // Local file header, end of directory (empty zip) or spanned: PK\x03\x04, PK\x05\x06, PK\x07\x08.
         ["\u{3}\u{4}", "\u{5}\u{6}", "\u{7}\u{8}"]
             .iter()
             .any(|sig| body.strip_prefix("PK").is_some_and(|r| r.starts_with(sig)))
@@ -1006,8 +1003,8 @@ fn has_marker(rel: &str, body: &str) -> bool {
     }
 }
 
-/// Body JSON objeto con `"key":` como clave (heurística de texto, sin parsear: el contenido no se guarda).
-/// Exige que empiece por `{`, así un HTML o un texto que solo menciona la palabra no cuenta.
+/// JSON object body with `"key":` as a key (text heuristic, not parsed: the content is not stored).
+/// Requires it to start with `{`, so an HTML or text that merely mentions the word does not count.
 fn json_has_key(body: &str, key: &str) -> bool {
     let needle = format!("\"{key}\"");
     body.trim_start().starts_with('{')
@@ -1016,7 +1013,7 @@ fn json_has_key(body: &str, key: &str) -> bool {
             .any(|(i, _)| body[i + needle.len()..].trim_start().starts_with(':'))
 }
 
-/// Alguna línea `KEY=...` con identificador válido (admite `export`).
+/// Any `KEY=...` line with a valid identifier (allows `export`).
 fn has_env_line(body: &str) -> bool {
     body.lines().any(|l| {
         let l = l.trim_start();
@@ -1031,7 +1028,7 @@ fn has_env_line(body: &str) -> bool {
     })
 }
 
-/// Sufijo aleatorio de 16 caracteres para rutas que no deben existir en el target.
+/// Random 16-character suffix for paths that must not exist on the target.
 fn nonce() -> String {
     rand::thread_rng()
         .sample_iter(&Alphanumeric)
@@ -1043,7 +1040,7 @@ fn nonce() -> String {
 fn path_of(t: &TestDef) -> Result<&str, Stop> {
     t.path
         .as_deref()
-        .ok_or_else(|| Stop::NotRun("la prueba no define path".into()))
+        .ok_or_else(|| Stop::NotRun("the check does not define path".into()))
 }
 
 fn credential(id: &Identity) -> (String, String) {
@@ -1113,7 +1110,7 @@ mod tests {
         }
     }
 
-    /// Servidor mínimo: `None` del handler = no responder (mantiene la conexión abierta).
+    /// Minimal server: handler `None` = do not answer (keeps the connection open).
     fn spawn(handler: impl Fn(&Req) -> Option<Reply> + Send + Sync + 'static) -> Fixture {
         spawn_at("127.0.0.1:0", handler)
     }
@@ -1172,7 +1169,7 @@ mod tests {
                     .bytes(),
                 );
                 out.extend(&r.body);
-                let _ = stream.write_all(&out); // el cliente puede cortar la lectura (tope 1 MB)
+                let _ = stream.write_all(&out); // the client may cut the read short (1 MB cap)
             }
             None => thread::sleep(Duration::from_secs(3)),
         }
@@ -1250,7 +1247,7 @@ mod tests {
     const SCRIPT: &str = "csp_script_unsafe_inline";
     const STYLE: &str = "csp_style_unsafe_inline";
 
-    /// (script vulnerable, style vulnerable) para una CSP dada.
+    /// (vulnerable script, vulnerable style) for a given CSP.
     fn csp_pair(value: Option<&'static str>) -> (bool, bool) {
         let (a, b) = (csp_with(SCRIPT, value), csp_with(STYLE, value));
         assert_eq!((&a.status, &b.status), (&Status::Ran, &Status::Ran));
@@ -1261,7 +1258,7 @@ mod tests {
     }
 
     #[test]
-    fn runner_csp_script_inseguro_solo_marca_script() {
+    fn runner_csp_unsafe_script_flags_only_script() {
         assert_eq!(
             csp_pair(Some(
                 "default-src 'self'; script-src 'self' 'UNSAFE-INLINE'"
@@ -1275,14 +1272,14 @@ mod tests {
     }
 
     #[test]
-    fn runner_csp_tolera_unsafe_inline_con_nonce_o_strict_dynamic_pero_no_eval() {
+    fn runner_csp_tolerates_unsafe_inline_with_nonce_or_strict_dynamic_but_not_eval() {
         assert_eq!(
             csp_pair(Some(
                 "default-src 'self'; script-src 'self' 'nonce-abc123' 'unsafe-inline'"
             )),
             (false, false)
         );
-        // Case-insensitive ('NONCE-') y hashes ('sha256-'):
+        // Case-insensitive ('NONCE-') and hashes ('sha256-'):
         assert_eq!(
             csp_pair(Some(
                 "default-src 'self'; script-src 'self' 'NONCE-ABC123' 'unsafe-inline'"
@@ -1310,8 +1307,8 @@ mod tests {
     }
 
     #[test]
-    fn runner_csp_style_inseguro_solo_marca_style() {
-        // helx.page: script estricto, style con unsafe-inline.
+    fn runner_csp_unsafe_style_flags_only_style() {
+        // helx.page: strict script, style with unsafe-inline.
         assert_eq!(
             csp_pair(Some("script-src 'self'; style-src 'self' 'unsafe-inline'")),
             (false, true)
@@ -1319,7 +1316,7 @@ mod tests {
     }
 
     #[test]
-    fn runner_csp_estricta_ambas_ok() {
+    fn runner_csp_strict_both_ok() {
         let strict = "default-src 'self'; style-src-attr 'unsafe-inline'; script-src 'self'";
         assert_eq!(csp_pair(Some(strict)), (false, false));
         let f = csp_with(SCRIPT, Some(strict));
@@ -1327,23 +1324,23 @@ mod tests {
     }
 
     #[test]
-    fn runner_csp_ausente_script_vulnerable_y_style_ok_cubierto() {
+    fn runner_csp_absent_script_vulnerable_and_style_ok_covered() {
         assert_eq!(csp_pair(None), (true, false));
         let f = csp_with(STYLE, None);
         assert_eq!(
             f.evidence,
-            "OK: sin CSP, cubierto por headers-csp-script-unsafe"
+            "OK: no CSP, covered by headers-csp-script-unsafe"
         );
     }
 
     #[test]
-    fn runner_csp_default_src_inseguro_sin_directiva_propia() {
+    fn runner_csp_unsafe_default_src_without_own_directive() {
         assert_eq!(csp_pair(Some("default-src 'unsafe-inline'")), (true, true));
-        // sin script-src ni default-src los scripts no estan restringidos; style no es hallazgo
+        // without script-src or default-src scripts are not restricted; style is not a finding
         assert_eq!(csp_pair(Some("frame-ancestors 'self'")), (true, false));
     }
 
-    /// Como `csp_with`, pero con una cabecera `Content-Security-Policy` por política.
+    /// Like `csp_with`, but with one `Content-Security-Policy` header per policy.
     fn csp_headers(check: &str, values: &'static [&'static str]) -> Finding {
         let fx = spawn(move |_| {
             let headers: Vec<(&str, &str)> = values
@@ -1362,7 +1359,7 @@ mod tests {
     }
 
     #[test]
-    fn runner_csp_script_src_elem_y_attr_con_unsafe_inline_son_vulnerables() {
+    fn runner_csp_script_src_elem_and_attr_with_unsafe_inline_are_vulnerable() {
         assert!(csp_vuln(
             SCRIPT,
             "script-src 'self'; script-src-elem 'self' 'unsafe-inline'"
@@ -1371,7 +1368,7 @@ mod tests {
             SCRIPT,
             "script-src 'self'; script-src-attr 'unsafe-inline'"
         ));
-        // una directiva específica estricta manda sobre script-src permisivo
+        // a stricter specific directive wins over a permissive script-src
         assert!(!csp_vuln(
             SCRIPT,
             "script-src 'unsafe-inline'; script-src-elem 'self'; script-src-attr 'none'"
@@ -1379,7 +1376,7 @@ mod tests {
     }
 
     #[test]
-    fn runner_csp_style_src_elem_con_unsafe_inline_es_vulnerable() {
+    fn runner_csp_style_src_elem_with_unsafe_inline_is_vulnerable() {
         assert!(csp_vuln(
             STYLE,
             "default-src 'self'; style-src 'self'; style-src-elem 'unsafe-inline'"
@@ -1391,7 +1388,7 @@ mod tests {
     }
 
     #[test]
-    fn runner_csp_usa_la_primera_aparicion_de_cada_directiva() {
+    fn runner_csp_uses_the_first_occurrence_of_each_directive() {
         assert!(!csp_vuln(
             SCRIPT,
             "script-src 'self'; script-src 'unsafe-inline'"
@@ -1403,7 +1400,7 @@ mod tests {
     }
 
     #[test]
-    fn runner_csp_nonce_o_hash_mal_formado_no_suprime_unsafe_inline() {
+    fn runner_csp_malformed_nonce_or_hash_does_not_suppress_unsafe_inline() {
         assert!(csp_vuln(SCRIPT, "script-src 'nonce-' 'unsafe-inline'"));
         assert!(csp_vuln(SCRIPT, "script-src 'sha256-' 'unsafe-inline'"));
         assert!(csp_vuln(SCRIPT, "script-src nonce-abc 'unsafe-inline'"));
@@ -1414,7 +1411,7 @@ mod tests {
     }
 
     #[test]
-    fn runner_csp_nonce_suprime_unsafe_inline_en_estilos_pero_strict_dynamic_no() {
+    fn runner_csp_nonce_suppresses_unsafe_inline_in_styles_but_strict_dynamic_does_not() {
         assert!(!csp_vuln(
             STYLE,
             "style-src 'self' 'nonce-abc123' 'unsafe-inline'"
@@ -1426,8 +1423,8 @@ mod tests {
     }
 
     #[test]
-    fn runner_csp_varias_cabeceras_se_intersectan() {
-        // frame-ancestors no restringe scripts, pero la otra política sí
+    fn runner_csp_multiple_headers_intersect() {
+        // frame-ancestors does not restrict scripts, but the other policy does
         let f = csp_headers(SCRIPT, &["frame-ancestors 'none'", "default-src 'self'"]);
         assert!(f.evidence.starts_with("OK"), "{}", f.evidence);
         let f = csp_headers(SCRIPT, &["script-src 'unsafe-inline'", "script-src 'self'"]);
@@ -1461,7 +1458,7 @@ mod tests {
     }
 
     #[test]
-    fn runner_cors_refleja_origen_ajeno_con_credenciales() {
+    fn runner_cors_reflects_foreign_origin_with_credentials() {
         let f = run_one(
             "cors_matrix",
             "OPTIONS",
@@ -1478,7 +1475,7 @@ mod tests {
     }
 
     #[test]
-    fn runner_cors_solo_origen_propio_no_es_hallazgo() {
+    fn runner_cors_own_origin_only_is_not_a_finding() {
         let f = run_one(
             "cors_matrix",
             "OPTIONS",
@@ -1491,12 +1488,12 @@ mod tests {
     }
 
     #[test]
-    fn runner_auth_bypass_detecta_ruta_abierta_contra_baseline() {
+    fn runner_auth_bypass_detects_open_path_against_baseline() {
         let fx = spawn(|r| {
             if r.path == "/admin" {
                 reply(200, &[], "panel")
             } else {
-                reply(404, &[], "nada")
+                reply(404, &[], "nothing")
             }
         });
         let f = run_one(
@@ -1511,7 +1508,7 @@ mod tests {
     }
 
     #[test]
-    fn runner_auth_bypass_redirect_y_catch_all_no_son_hallazgo() {
+    fn runner_auth_bypass_redirect_and_catch_all_are_not_findings() {
         let redir = spawn(|r| {
             if r.path == "/admin" {
                 reply(302, &[("Location", "/login")], "")
@@ -1528,7 +1525,7 @@ mod tests {
         );
         assert!(f.evidence.starts_with("OK"), "{}", f.evidence);
         assert!(f.evidence.contains("Location: /login"));
-        // SPA: todo responde 200 con el mismo cuerpo, no hay contenido distinto del baseline
+        // SPA: everything answers 200 with the same body, there is no content different from the baseline
         let spa = spawn(|_| reply(200, &[], "<html>app</html>"));
         let f = run_one(
             "auth_bypass_baseline",
@@ -1543,7 +1540,7 @@ mod tests {
     const IDOR_LINE: &str = "path_template = \"/api/resource/{id}\"";
 
     #[test]
-    fn runner_idor_detecta_lectura_cruzada() {
+    fn runner_idor_detects_cross_read() {
         let fx = spawn(|_| reply(200, &[], "{\"owner\":\"a\",\"email\":\"a@x.test\"}"));
         let f = run_one(
             "idor_cross_identity",
@@ -1556,7 +1553,7 @@ mod tests {
         assert!(f.request.contains("/api/resource/42"));
     }
 
-    /// Servidor que registra las rutas recibidas; responde 200 "panel" a `open` y 404 al resto.
+    /// Server that records the received paths; answers 200 "panel" to `open` and 404 to the rest.
     fn recording(open: &'static [&'static str]) -> (Fixture, Arc<std::sync::Mutex<Vec<String>>>) {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let s = seen.clone();
@@ -1565,7 +1562,7 @@ mod tests {
             if open.contains(&r.path.as_str()) {
                 reply(200, &[], "panel")
             } else {
-                reply(404, &[], "nada")
+                reply(404, &[], "nothing")
             }
         });
         (fx, seen)
@@ -1593,7 +1590,7 @@ mod tests {
     }
 
     #[test]
-    fn runner_override_auth_bypass_pide_la_ruta_nueva_y_no_la_del_catalogo() {
+    fn runner_override_auth_bypass_requests_the_new_path_not_the_catalog_one() {
         let (fx, seen) = recording(&["/panel"]);
         let f = run_paths(
             "auth_bypass_baseline",
@@ -1612,7 +1609,7 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert!(seen.contains(&"/panel".to_string()), "{seen:?}");
         assert!(!seen.contains(&"/admin".to_string()), "{seen:?}");
-        // el baseline sigue siendo la ruta aleatoria
+        // the baseline is still the random path
         assert!(
             seen.iter().any(|p| p.starts_with("/sentihelx-")),
             "{seen:?}"
@@ -1620,7 +1617,7 @@ mod tests {
     }
 
     #[test]
-    fn runner_sin_override_auth_bypass_pide_la_ruta_del_catalogo() {
+    fn runner_without_override_auth_bypass_requests_the_catalog_path() {
         let (fx, seen) = recording(&["/admin"]);
         let f = run_paths("auth_bypass_baseline", "path = \"/admin\"", &fx, None, &[]);
         assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
@@ -1630,7 +1627,7 @@ mod tests {
     }
 
     #[test]
-    fn runner_override_idor_usa_la_plantilla_nueva_con_el_id_de_a() {
+    fn runner_override_idor_uses_the_new_template_with_id_of_a() {
         let (fx, seen) = recording(&["/v1/orders/42"]);
         let f = run_paths(
             "idor_cross_identity",
@@ -1646,27 +1643,27 @@ mod tests {
     }
 
     #[test]
-    fn runner_sin_override_idor_usa_la_plantilla_del_catalogo() {
+    fn runner_without_override_idor_uses_the_catalog_template() {
         let (fx, seen) = recording(&["/api/resource/42"]);
         run_paths("idor_cross_identity", IDOR_LINE, &fx, Some(auth(None)), &[]);
         assert_eq!(*seen.lock().unwrap(), vec!["/api/resource/42".to_string()]);
     }
 
     #[test]
-    fn runner_override_de_otra_prueba_no_afecta_a_esta() {
+    fn runner_override_of_another_check_does_not_affect_this_one() {
         let (fx, seen) = recording(&[]);
         run_paths(
             "auth_bypass_baseline",
             "path = \"/admin\"",
             &fx,
             None,
-            &[("otra", "/panel")],
+            &[("other", "/panel")],
         );
         assert!(seen.lock().unwrap().contains(&"/admin".to_string()));
     }
 
     #[test]
-    fn runner_override_en_prueba_con_path_y_path_template_sustituye_lo_que_el_check_lee() {
+    fn runner_override_on_check_with_path_and_path_template_replaces_what_the_check_reads() {
         let cat = load_catalog(
             "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"low\"\nmethod = \"GET\"\npath = \"/old\"\npath_template = \"/unused/{id}\"\ncheck = \"security_headers\"\ncriterion = \"x\"\n",
         )
@@ -1679,8 +1676,8 @@ mod tests {
     }
 
     #[test]
-    fn runner_idor_403_no_es_hallazgo() {
-        let fx = spawn(|_| reply(403, &[], "prohibido"));
+    fn runner_idor_403_is_not_a_finding() {
+        let fx = spawn(|_| reply(403, &[], "forbidden"));
         let f = run_one(
             "idor_cross_identity",
             "GET",
@@ -1693,10 +1690,10 @@ mod tests {
     }
 
     #[test]
-    fn runner_idor_sin_identidad_o_vencida_es_not_run_sin_request() {
-        let fx = spawn(|_| reply(200, &[], "datos"));
+    fn runner_idor_without_identity_or_expired_is_not_run_without_request() {
+        let fx = spawn(|_| reply(200, &[], "data"));
         let f = run_one("idor_cross_identity", "GET", IDOR_LINE, &fx, None);
-        assert_eq!(f.status, Status::NotRun("falta segunda identidad".into()));
+        assert_eq!(f.status, Status::NotRun("second identity missing".into()));
         let f = run_one(
             "idor_cross_identity",
             "GET",
@@ -1704,25 +1701,25 @@ mod tests {
             &fx,
             Some(auth(Some("2026-11-01T00:00:00Z"))),
         );
-        assert_eq!(f.status, Status::NotRun("credencial vencida".into()));
+        assert_eq!(f.status, Status::NotRun("credential expired".into()));
         assert_eq!(fx.hits(), 0);
     }
 
     #[test]
-    fn runner_path_que_cambia_el_origen_es_not_run_sin_request() {
-        let fx = spawn(|_| reply(200, &[], "datos"));
-        // Con el puerto del fixture, `.evil.example/x` ni siquiera parsea (el host se pega a los dígitos del
-        // puerto); contra un origen sin puerto daría `app.example.evil.example`, que cubre la misma comprobación.
+    fn runner_path_that_changes_the_origin_is_not_run_without_request() {
+        let fx = spawn(|_| reply(200, &[], "data"));
+        // With the fixture's port, `.evil.example/x` does not even parse (the host sticks to the port
+        // digits); against an origin without a port it would give `app.example.evil.example`, which covers the same check.
         for (path, msg) in [
             (
                 "@evil.example/x",
-                "la ruta '@evil.example/x' cambia el origen del target",
+                "path '@evil.example/x' changes the target's origin",
             ),
             (
                 ".evil.example/x",
-                "ruta inválida '.evil.example/x': invalid port number",
+                "invalid path '.evil.example/x': invalid port number",
             ),
-            (":8443/x", "ruta inválida ':8443/x': invalid port number"),
+            (":8443/x", "invalid path ':8443/x': invalid port number"),
         ] {
             let f = run_one(
                 "security_headers",
@@ -1737,40 +1734,40 @@ mod tests {
     }
 
     #[test]
-    fn runner_path_que_cambia_host_o_puerto_de_un_origen_sin_puerto_es_not_run() {
-        let fx = spawn(|_| reply(200, &[], "datos"));
+    fn runner_path_that_changes_host_or_port_of_a_portless_origin_is_not_run() {
+        let fx = spawn(|_| reply(200, &[], "data"));
         for path in [".evil.example/x", ":8443/x"] {
             let t = target("http://app.example".into(), None);
             let cat = catalog("security_headers", "GET", &format!("path = \"{path}\""));
             let f = run(&cat, &t, fx.addr, NOW, &mut |_| {}).remove(0);
             assert_eq!(
                 f.status,
-                Status::NotRun(format!("la ruta '{path}' cambia el origen del target"))
+                Status::NotRun(format!("path '{path}' changes the target's origin"))
             );
         }
         assert_eq!(fx.hits(), 0);
     }
 
     #[test]
-    fn runner_idor_con_template_que_cambia_el_origen_no_envia_la_credencial() {
-        let fx = spawn(|_| reply(200, &[], "datos"));
+    fn runner_idor_with_template_that_changes_the_origin_does_not_send_the_credential() {
+        let fx = spawn(|_| reply(200, &[], "data"));
         let f = run_one(
             "idor_cross_identity",
             "GET",
-            "path_template = \"@otro.host/{id}\"",
+            "path_template = \"@other.host/{id}\"",
             &fx,
             Some(auth(None)),
         );
         assert_eq!(
             f.status,
-            Status::NotRun("la ruta '@otro.host/42' cambia el origen del target".into())
+            Status::NotRun("path '@other.host/42' changes the target's origin".into())
         );
         assert_eq!(fx.hits(), 0);
         assert_eq!(f.request, "");
     }
 
     #[test]
-    fn runner_path_normal_sigue_funcionando() {
+    fn runner_normal_path_still_works() {
         let fx = spawn(|_| reply(200, &[], "ok"));
         let f = run_one("security_headers", "GET", "path = \"/x\"", &fx, None);
         assert_eq!(f.status, Status::Ran);
@@ -1778,14 +1775,14 @@ mod tests {
     }
 
     #[test]
-    fn runner_429_es_degraded() {
+    fn runner_429_is_degraded() {
         let fx = spawn(|_| reply(429, &[], "slow down"));
         let f = run_one("csp_script_unsafe_inline", "GET", "path = \"/\"", &fx, None);
         assert!(matches!(f.status, Status::Degraded(_)), "{:?}", f.status);
     }
 
     #[test]
-    fn runner_timeout_es_timed_out_y_la_corrida_sigue() {
+    fn runner_timeout_is_timed_out_and_the_run_continues() {
         let hang = spawn(|r| {
             if r.path == "/" {
                 None
@@ -1816,7 +1813,7 @@ mod tests {
     }
 
     #[test]
-    fn runner_metodo_no_permitido_no_llega_al_servidor() {
+    fn runner_disallowed_method_never_reaches_the_server() {
         let fx = spawn(|_| reply(200, &[], "x"));
         let f = run_one(
             "csp_script_unsafe_inline",
@@ -1825,13 +1822,13 @@ mod tests {
             &fx,
             None,
         );
-        assert_eq!(f.status, Status::NotRun("método no permitido".into()));
+        assert_eq!(f.status, Status::NotRun("method not allowed".into()));
         assert_eq!(fx.hits(), 0);
     }
 
     #[test]
-    fn runner_redirect_no_se_sigue_y_deja_location() {
-        let dest = spawn(|_| reply(200, &[], "destino"));
+    fn runner_redirect_is_not_followed_and_keeps_location() {
+        let dest = spawn(|_| reply(200, &[], "destination"));
         let loc = format!("http://{}/landing", dest.addr);
         let loc2 = loc.clone();
         let src = spawn(move |_| reply(302, &[("Location", &loc2)], ""));
@@ -1846,7 +1843,7 @@ mod tests {
         assert!(f.evidence.contains(&loc), "{}", f.evidence);
     }
 
-    /// Fija variables de entorno y las restaura al salir, también si el test entra en pánico.
+    /// Sets environment variables and restores them on exit, also if the test panics.
     struct EnvGuard(Vec<(String, Option<std::ffi::OsString>)>);
 
     impl EnvGuard {
@@ -1874,22 +1871,22 @@ mod tests {
     }
 
     #[test]
-    fn runner_env_guard_restaura_aunque_haya_panico() {
+    fn runner_env_guard_restores_even_on_panic() {
         const VAR: &str = "SENTIHELX_TEST_ENV_GUARD";
-        std::env::set_var(VAR, "antes");
+        std::env::set_var(VAR, "before");
         let r = std::panic::catch_unwind(|| {
-            let _g = EnvGuard::set(&[VAR, "SENTIHELX_TEST_ENV_GUARD_NUEVA"], "durante");
-            assert_eq!(std::env::var(VAR).unwrap(), "durante");
-            panic!("a propósito");
+            let _g = EnvGuard::set(&[VAR, "SENTIHELX_TEST_ENV_GUARD_NEW"], "during");
+            assert_eq!(std::env::var(VAR).unwrap(), "during");
+            panic!("on purpose");
         });
         assert!(r.is_err());
-        assert_eq!(std::env::var(VAR).unwrap(), "antes");
-        assert_eq!(std::env::var_os("SENTIHELX_TEST_ENV_GUARD_NUEVA"), None);
+        assert_eq!(std::env::var(VAR).unwrap(), "before");
+        assert_eq!(std::env::var_os("SENTIHELX_TEST_ENV_GUARD_NEW"), None);
         std::env::remove_var(VAR);
     }
 
     #[test]
-    fn runner_ignora_proxy_de_entorno() {
+    fn runner_ignores_env_proxy() {
         let proxy = spawn(|_| reply(200, &[], "proxy"));
         let real = spawn(|_| {
             reply(
@@ -1916,8 +1913,8 @@ mod tests {
     }
 
     #[test]
-    fn runner_ip_fijada_no_se_vuelve_a_resolver() {
-        // El host no resuelve en DNS: solo responde si el cliente usa la IP fijada.
+    fn runner_pinned_ip_is_not_resolved_again() {
+        // The host does not resolve in DNS: it only answers if the client uses the pinned IP.
         let fx = spawn(|_| {
             reply(
                 200,
@@ -1939,7 +1936,7 @@ mod tests {
     }
 
     #[test]
-    fn runner_body_se_corta_en_1_mb() {
+    fn runner_body_is_cut_at_1_mb() {
         let big = "a".repeat(2 * 1024 * 1024);
         let fx = spawn(move |_| reply(200, &[], &big));
         let client = build_client("127.0.0.1", fx.addr, Duration::from_secs(5)).unwrap();
@@ -1956,55 +1953,55 @@ mod tests {
     }
 
     #[test]
-    fn runner_cookies_sin_flags_es_hallazgo_sin_valores() {
+    fn runner_cookies_without_flags_is_a_finding_without_values() {
         let f = root_with(
             "cookie_flags",
             &[
-                ("Set-Cookie", "sid=VALOR-SECRETO-1; Path=/"),
+                ("Set-Cookie", "sid=SECRET-VALUE-1; Path=/"),
                 ("Set-Cookie", "ok=v2; Secure; HttpOnly; SameSite=Lax"),
             ],
         );
         assert_eq!(f.status, Status::Ran);
         assert!(
             f.evidence
-                .starts_with("VULNERABLE: cookie 'sid' sin HttpOnly"),
+                .starts_with("VULNERABLE: cookie 'sid' without HttpOnly"),
             "{}",
             f.evidence
         );
-        assert!(f.evidence.contains("SameSite ausente"), "{}", f.evidence);
-        assert!(!f.evidence.contains("'ok' sin"));
-        assert!(!format!("{f:?}").contains("VALOR-SECRETO"));
+        assert!(f.evidence.contains("SameSite absent"), "{}", f.evidence);
+        assert!(!f.evidence.contains("'ok' without"));
+        assert!(!format!("{f:?}").contains("SECRET-VALUE"));
     }
 
     #[test]
-    fn runner_cookies_completas_o_ausentes_son_ok() {
+    fn runner_cookies_complete_or_absent_are_ok() {
         let f = root_with(
             "cookie_flags",
             &[("Set-Cookie", "a=1; secure; httponly; samesite=strict")],
         );
         assert!(f.evidence.starts_with("OK: 1 cookie"), "{}", f.evidence);
-        assert_eq!(root_with("cookie_flags", &[]).evidence, "OK: sin cookies");
+        assert_eq!(root_with("cookie_flags", &[]).evidence, "OK: no cookies");
     }
 
     #[test]
-    fn runner_cookies_429_no_es_ok() {
+    fn runner_cookies_429_is_not_ok() {
         let fx = spawn(|_| reply(429, &[], "x"));
         let f = run_one("cookie_flags", "GET", "path = \"/\"", &fx, None);
         assert!(matches!(f.status, Status::Degraded(_)), "{:?}", f.status);
     }
 
     #[test]
-    fn runner_security_headers_faltantes_se_listan() {
+    fn runner_security_headers_missing_are_listed() {
         let f = root_with("security_headers", &[("X-Content-Type-Options", "sniff")]);
         assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
-        for falta in ["nosniff", "Referrer-Policy", "frame-ancestors"] {
-            assert!(f.evidence.contains(falta), "{}", f.evidence);
+        for missing in ["nosniff", "Referrer-Policy", "frame-ancestors"] {
+            assert!(f.evidence.contains(missing), "{}", f.evidence);
         }
     }
 
     #[test]
-    fn runner_security_headers_completos_son_ok_con_csp_o_xfo() {
-        let con_csp = root_with(
+    fn runner_security_headers_complete_are_ok_with_csp_or_xfo() {
+        let with_csp = root_with(
             "security_headers",
             &[
                 ("X-Content-Type-Options", "nosniff"),
@@ -2015,8 +2012,8 @@ mod tests {
                 ),
             ],
         );
-        assert!(con_csp.evidence.starts_with("OK"), "{}", con_csp.evidence);
-        let con_xfo = root_with(
+        assert!(with_csp.evidence.starts_with("OK"), "{}", with_csp.evidence);
+        let with_xfo = root_with(
             "security_headers",
             &[
                 ("x-content-type-options", "NOSNIFF"),
@@ -2024,7 +2021,7 @@ mod tests {
                 ("X-Frame-Options", "DENY"),
             ],
         );
-        assert!(con_xfo.evidence.starts_with("OK"), "{}", con_xfo.evidence);
+        assert!(with_xfo.evidence.starts_with("OK"), "{}", with_xfo.evidence);
     }
 
     fn resp_with(headers: &[(&str, &str)]) -> Resp {
@@ -2039,9 +2036,12 @@ mod tests {
     }
 
     #[test]
-    fn runner_hsts_ausente_o_debil_es_hallazgo() {
-        let sin = hsts_issue(&resp_with(&[])).unwrap();
-        assert!(sin.contains("falta Strict-Transport-Security"), "{sin}");
+    fn runner_hsts_absent_or_weak_is_a_finding() {
+        let missing = hsts_issue(&resp_with(&[])).unwrap();
+        assert!(
+            missing.contains("Strict-Transport-Security is missing"),
+            "{missing}"
+        );
         for v in [
             "max-age=0",
             "max-age=15551999",
@@ -2051,15 +2051,12 @@ mod tests {
             "max-age=",
         ] {
             let m = hsts_issue(&resp_with(&[("Strict-Transport-Security", v)]));
-            assert!(m.is_some(), "{v:?} debió marcarse");
+            assert!(m.is_some(), "{v:?} should have been flagged");
         }
-        let debil = hsts_issue(&resp_with(&[("strict-transport-security", "max-age=3600")]));
-        let debil = debil.unwrap();
-        assert!(
-            debil.contains("3600") && debil.contains("15552000"),
-            "{debil}"
-        );
-        // el navegador solo mira la primera cabecera
+        let weak = hsts_issue(&resp_with(&[("strict-transport-security", "max-age=3600")]));
+        let weak = weak.unwrap();
+        assert!(weak.contains("3600") && weak.contains("15552000"), "{weak}");
+        // the browser only looks at the first header
         assert!(hsts_issue(&resp_with(&[
             ("Strict-Transport-Security", "max-age=60"),
             ("Strict-Transport-Security", "max-age=31536000"),
@@ -2068,7 +2065,7 @@ mod tests {
     }
 
     #[test]
-    fn runner_hsts_suficiente_no_es_hallazgo() {
+    fn runner_hsts_sufficient_is_not_a_finding() {
         for v in [
             "max-age=15552000",
             "max-age=31536000; includeSubDomains; preload",
@@ -2084,8 +2081,8 @@ mod tests {
     }
 
     #[test]
-    fn runner_hsts_no_se_exige_en_http() {
-        // el fixture es http plano: sin HSTS y con todo lo demás, sigue OK
+    fn runner_hsts_not_required_on_http() {
+        // the fixture is plain http: no HSTS and everything else present, still OK
         let f = root_with(
             "security_headers",
             &[
@@ -2111,49 +2108,52 @@ mod tests {
         });
         let f = run_one("security_headers", "GET", "path = \"/\"", &fx, None);
         assert_eq!(f.status, Status::Ran);
-        assert_eq!(fx.hits(), 1, "sin petición extra");
+        assert_eq!(fx.hits(), 1, "no extra request");
         f.evidence
     }
 
     #[test]
-    fn runner_version_en_server_o_x_powered_by_es_hallazgo() {
-        let casos: [&'static [(&'static str, &'static str)]; 4] = [
+    fn runner_version_in_server_or_x_powered_by_is_a_finding() {
+        let cases: [&'static [(&'static str, &'static str)]; 4] = [
             &[("Server", "nginx/1.18.0 (Ubuntu)")],
             &[("Server", "Apache/2.4.41")],
             &[("X-Powered-By", "PHP/7.4.3")],
             &[("Server", "nginx"), ("X-Powered-By", "ASP.NET 4.0")],
         ];
-        for extra in casos {
+        for extra in cases {
             let ev = banner_evidence(extra);
             assert!(ev.starts_with("VULNERABLE: "), "{extra:?}: {ev}");
-            assert!(ev.contains("versión"), "{ev}");
+            assert!(ev.contains("version"), "{ev}");
         }
         let ev = banner_evidence(&[("Server", "nginx/1.18.0")]);
         assert!(ev.contains("Server") && ev.contains("nginx/1.18.0"), "{ev}");
     }
 
     #[test]
-    fn runner_banner_sin_numero_de_version_no_es_hallazgo() {
-        let casos: [&'static [(&'static str, &'static str)]; 4] = [
+    fn runner_banner_without_version_number_is_not_a_finding() {
+        let cases: [&'static [(&'static str, &'static str)]; 4] = [
             &[("Server", "nginx")],
             &[("Server", "cloudflare")],
             &[("X-Powered-By", "Express")],
             &[("Server", "ECS (nyb/1D2A)")],
         ];
-        for extra in casos {
+        for extra in cases {
             let ev = banner_evidence(extra);
             assert!(ev.starts_with("OK"), "{extra:?}: {ev}");
         }
     }
 
     #[test]
-    fn runner_version_se_suma_a_las_cabeceras_faltantes() {
+    fn runner_version_adds_to_the_missing_headers() {
         let ev = root_with("security_headers", &[("Server", "nginx/1.18.0")]).evidence;
-        assert!(ev.contains("faltan") && ev.contains("nginx/1.18.0"), "{ev}");
+        assert!(
+            ev.contains("missing") && ev.contains("nginx/1.18.0"),
+            "{ev}"
+        );
     }
 
     #[test]
-    fn runner_security_headers_429_no_es_ok() {
+    fn runner_security_headers_429_is_not_ok() {
         let fx = spawn(|_| reply(429, &[("Server", "nginx/1.18.0")], "x"));
         let f = run_one("security_headers", "GET", "path = \"/\"", &fx, None);
         assert!(matches!(f.status, Status::Degraded(_)), "{:?}", f.status);
@@ -2164,78 +2164,78 @@ mod tests {
     }
 
     #[test]
-    fn runner_archivos_expuestos_detecta_marcadores_sin_guardar_contenido() {
+    fn runner_exposed_files_detects_markers_without_storing_content() {
         let fx = spawn(|r| match r.path.as_str() {
             "/.git/HEAD" => reply(200, &[], "ref: refs/heads/main\n"),
             "/.env" => reply(200, &[], "# conf\nDB_PASSWORD=hunter2-real\n"),
-            _ => reply(404, &[], "nada"),
+            _ => reply(404, &[], "nothing"),
         });
         let f = exposed(&fx);
         assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
         assert!(f.evidence.contains("/.git/HEAD") && f.evidence.contains("/.env"));
         let dump = format!("{f:?}");
-        for secreto in ["hunter2", "DB_PASSWORD", "refs/heads"] {
-            assert!(!dump.contains(secreto), "{secreto} en {dump}");
+        for secret in ["hunter2", "DB_PASSWORD", "refs/heads"] {
+            assert!(!dump.contains(secret), "{secret} in {dump}");
         }
-        assert!(f.response.contains("body omitido"));
-        assert!(f.response.contains("marcador de /.git/HEAD: presente"));
-        assert!(f.response.contains("marcador de /metrics: ausente"));
+        assert!(f.response.contains("body omitted"));
+        assert!(f.response.contains("marker of /.git/HEAD: present"));
+        assert!(f.response.contains("marker of /metrics: absent"));
     }
 
     #[test]
-    fn runner_archivos_expuestos_detecta_detached_head_y_git_config() {
+    fn runner_exposed_files_detects_detached_head_and_git_config() {
         let fx = spawn(|r| match r.path.as_str() {
             "/.git/HEAD" => reply(200, &[], "0123456789abcdef0123456789abcdef01234567\n"),
             "/.git/config" => reply(200, &[], "[core]\n\trepositoryformatversion = 0\n"),
-            _ => reply(404, &[], "nada"),
+            _ => reply(404, &[], "nothing"),
         });
         let f = exposed(&fx);
         assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
         assert!(f.evidence.contains("/.git/HEAD") && f.evidence.contains("/.git/config"));
         assert!(f.evidence.contains("'40 hex'"));
 
-        // Repositorio sha256 con commit hash de 64 hex:
+        // sha256 repository with a 64-hex commit hash:
         let fx_sha256 = spawn(|r| match r.path.as_str() {
             "/.git/HEAD" => reply(
                 200,
                 &[],
                 "0123456789abcdef0123456789abcdef012345670123456789abcdef01234567\n",
             ),
-            _ => reply(404, &[], "nada"),
+            _ => reply(404, &[], "nothing"),
         });
         let ev_sha256 = exposed(&fx_sha256).evidence;
         assert!(ev_sha256.starts_with("VULNERABLE"));
         assert!(
             ev_sha256.contains("'64 hex'"),
-            "evidencia esperada con '64 hex', obtenida: {ev_sha256}"
+            "expected evidence with '64 hex', got: {ev_sha256}"
         );
 
-        // Negativos: 38 hex o texto no hexadecimal no se consideran commit hash
+        // Negatives: 38 hex or non-hexadecimal text are not considered a commit hash
         let fx_neg = spawn(|r| match r.path.as_str() {
             "/.git/HEAD" => reply(200, &[], "0123456789abcdef0123456789abcdef012345\n"), // 38 hex
-            _ => reply(404, &[], "nada"),
+            _ => reply(404, &[], "nothing"),
         });
         assert!(exposed(&fx_neg).evidence.starts_with("OK"));
 
         let fx_not_hex = spawn(|r| match r.path.as_str() {
-            "/.git/HEAD" => reply(200, &[], "0123456789abcdef0123456789abcdef0123456Z\n"), // 40 chars pero con 'Z'
-            _ => reply(404, &[], "nada"),
+            "/.git/HEAD" => reply(200, &[], "0123456789abcdef0123456789abcdef0123456Z\n"), // 40 chars but with 'Z'
+            _ => reply(404, &[], "nothing"),
         });
         assert!(exposed(&fx_not_hex).evidence.starts_with("OK"));
     }
 
     #[test]
-    fn runner_archivos_expuestos_spa_404_y_sin_marcador_no_son_hallazgo() {
-        // SPA: todo responde 200 con el mismo body (aunque parezca un .env, igual al baseline)
+    fn runner_exposed_files_spa_404_and_no_marker_are_not_findings() {
+        // SPA: everything answers 200 with the same body (even if it looks like a .env, identical to the baseline)
         let spa = spawn(|_| reply(200, &[], "A=1\nref: x"));
         assert!(exposed(&spa).evidence.starts_with("OK"));
-        // 2xx distinto del baseline pero sin marcador
+        // 2xx different from the baseline but without a marker
         let html = spawn(|r| match r.path.as_str() {
-            "/.env" | "/.git/HEAD" => reply(200, &[], "<html>prohibido</html>"),
+            "/.env" | "/.git/HEAD" => reply(200, &[], "<html>forbidden</html>"),
             _ => reply(404, &[], "x"),
         });
         assert!(exposed(&html).evidence.starts_with("OK"));
-        // redirect y 403
+        // redirect and 403
         let redir = spawn(|_| reply(302, &[("Location", "/login")], ""));
         assert!(exposed(&redir).evidence.starts_with("OK"));
         let ok403 = spawn(|_| reply(403, &[], "no"));
@@ -2243,7 +2243,7 @@ mod tests {
     }
 
     #[test]
-    fn runner_archivos_expuestos_429_y_timeout_no_son_ok() {
+    fn runner_exposed_files_429_and_timeout_are_not_ok() {
         let rl = spawn(|r| {
             if r.path == "/.env" {
                 reply(429, &[], "x")
@@ -2276,81 +2276,81 @@ mod tests {
         );
     }
 
-    const DS_STORE: &str = "\u{0}\u{0}\u{0}\u{1}Bud1\u{0}\u{0}secreto-del-listado";
-    const ZIP: &str = "PK\u{3}\u{4}contenido-privado.sql";
+    const DS_STORE: &str = "\u{0}\u{0}\u{0}\u{1}Bud1\u{0}\u{0}secret-from-the-listing";
+    const ZIP: &str = "PK\u{3}\u{4}private-content.sql";
 
     #[test]
-    fn runner_archivos_expuestos_detecta_ds_store_y_backup_zip_sin_guardar_contenido() {
+    fn runner_exposed_files_detects_ds_store_and_backup_zip_without_storing_content() {
         let fx = spawn(|r| match r.path.as_str() {
             "/.DS_Store" => reply(200, &[], DS_STORE),
             "/backup.zip" => reply(200, &[], ZIP),
-            _ => reply(404, &[], "nada"),
+            _ => reply(404, &[], "nothing"),
         });
         let f = exposed(&fx);
         assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
         assert!(f.evidence.contains("/.DS_Store") && f.evidence.contains("/backup.zip"));
         let dump = format!("{f:?}");
-        for secreto in ["secreto-del-listado", "contenido-privado"] {
-            assert!(!dump.contains(secreto), "{secreto} en {dump}");
+        for secret in ["secret-from-the-listing", "private-content"] {
+            assert!(!dump.contains(secret), "{secret} in {dump}");
         }
-        // un zip vacio empieza por la firma de fin de directorio
+        // an empty zip starts with the end-of-directory signature
         let vacio = spawn(|r| match r.path.as_str() {
             "/backup.zip" => reply(200, &[], "PK\u{5}\u{6}"),
-            _ => reply(404, &[], "nada"),
+            _ => reply(404, &[], "nothing"),
         });
         assert!(exposed(&vacio).evidence.starts_with("VULNERABLE"));
     }
 
     #[test]
-    fn runner_archivos_expuestos_ds_store_y_zip_spa_o_sin_firma_no_son_hallazgo() {
-        // SPA catch-all: todo 200 con el mismo body, aunque ese body traiga la firma
+    fn runner_exposed_files_ds_store_and_zip_spa_or_no_signature_are_not_findings() {
+        // SPA catch-all: everything 200 with the same body, even if that body carries the signature
         let spa = spawn(|_| reply(200, &[], DS_STORE));
         assert!(exposed(&spa).evidence.starts_with("OK"));
         let spa_zip = spawn(|_| reply(200, &[], ZIP));
         assert!(exposed(&spa_zip).evidence.starts_with("OK"));
-        // 200 distinto del baseline pero sin firma (pagina HTML de error)
+        // 200 different from the baseline but without a signature (HTML error page)
         let html = spawn(|r| match r.path.as_str() {
-            "/.DS_Store" | "/backup.zip" => reply(200, &[], "<html>no disponible</html>"),
+            "/.DS_Store" | "/backup.zip" => reply(200, &[], "<html>unavailable</html>"),
             _ => reply(404, &[], "x"),
         });
         assert!(exposed(&html).evidence.starts_with("OK"));
-        // firma presente pero 403
-        let prohibido = spawn(|r| match r.path.as_str() {
+        // signature present but 403
+        let forbidden = spawn(|r| match r.path.as_str() {
             "/.DS_Store" | "/backup.zip" => reply(403, &[], ZIP),
             _ => reply(404, &[], "x"),
         });
-        assert!(exposed(&prohibido).evidence.starts_with("OK"));
+        assert!(exposed(&forbidden).evidence.starts_with("OK"));
     }
 
     #[test]
-    fn runner_archivos_expuestos_429_en_backup_zip_no_es_ok_y_conserva_lo_hallado() {
-        let solo_429 = spawn(|r| match r.path.as_str() {
+    fn runner_exposed_files_429_on_backup_zip_is_not_ok_and_keeps_what_was_found() {
+        let only_429 = spawn(|r| match r.path.as_str() {
             "/backup.zip" => reply(429, &[], "x"),
             _ => reply(404, &[], "x"),
         });
-        assert!(matches!(exposed(&solo_429).status, Status::Degraded(_)));
-        let con_hallazgo = spawn(|r| match r.path.as_str() {
+        assert!(matches!(exposed(&only_429).status, Status::Degraded(_)));
+        let with_finding = spawn(|r| match r.path.as_str() {
             "/.DS_Store" => reply(200, &[], DS_STORE),
             "/backup.zip" => reply(429, &[], "x"),
             _ => reply(404, &[], "x"),
         });
-        let f = exposed(&con_hallazgo);
+        let f = exposed(&with_finding);
         assert_eq!(f.status, Status::Ran, "{:?}", f.status);
         assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
-        assert!(f.evidence.contains("/.DS_Store") && f.evidence.contains("sondas incompletas"));
+        assert!(f.evidence.contains("/.DS_Store") && f.evidence.contains("incomplete probes"));
     }
 
-    const ENV_JSON: &str = r#"{"activeProfiles":[],"propertySources":[{"name":"systemEnvironment","properties":{"DB_PASS":{"value":"clave-secreta-9"}}}]}"#;
-    const OPENAPI_JSON: &str = r#"{"openapi":"3.0.1","info":{"title":"interna-privada"}}"#;
-    const SWAGGER_JSON: &str = r#"{"swagger":"2.0","info":{"title":"interna-privada"}}"#;
+    const ENV_JSON: &str = r#"{"activeProfiles":[],"propertySources":[{"name":"systemEnvironment","properties":{"DB_PASS":{"value":"secret-key-9"}}}]}"#;
+    const OPENAPI_JSON: &str = r#"{"openapi":"3.0.1","info":{"title":"internal-private"}}"#;
+    const SWAGGER_JSON: &str = r#"{"swagger":"2.0","info":{"title":"internal-private"}}"#;
     const METRICS: &str = "# HELP http_requests_total total
 # TYPE http_requests_total counter
-http_requests_total{user=\"u-secreto\"} 7
+http_requests_total{user=\"u-secret\"} 7
 ";
-    const STATUS: &str = "<html><h1>Apache Server Status for host-interno</h1></html>";
+    const STATUS: &str = "<html><h1>Apache Server Status for internal-host</h1></html>";
 
     #[test]
-    fn runner_archivos_expuestos_detecta_endpoints_de_depuracion_y_docs_sin_guardar_contenido() {
+    fn runner_exposed_files_detects_debug_endpoints_and_docs_without_storing_content() {
         let fx = spawn(|r| match r.path.as_str() {
             "/actuator/env" => reply(200, &[], ENV_JSON),
             "/openapi.json" => reply(200, &[], OPENAPI_JSON),
@@ -2358,11 +2358,11 @@ http_requests_total{user=\"u-secreto\"} 7
             "/api-docs" => reply(200, &[], OPENAPI_JSON),
             "/metrics" => reply(200, &[], METRICS),
             "/server-status" => reply(200, &[], STATUS),
-            _ => reply(404, &[], "nada"),
+            _ => reply(404, &[], "nothing"),
         });
         let f = exposed(&fx);
         assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
-        for ruta in [
+        for route in [
             "/actuator/env",
             "/openapi.json",
             "/swagger.json",
@@ -2370,28 +2370,28 @@ http_requests_total{user=\"u-secreto\"} 7
             "/metrics",
             "/server-status",
         ] {
-            assert!(f.evidence.contains(ruta), "{ruta} en {}", f.evidence);
+            assert!(f.evidence.contains(route), "{route} in {}", f.evidence);
         }
         let dump = format!("{f:?}");
-        for secreto in [
-            "clave-secreta-9",
-            "interna-privada",
-            "u-secreto",
-            "host-interno",
+        for secret in [
+            "secret-key-9",
+            "internal-private",
+            "u-secret",
+            "internal-host",
         ] {
-            assert!(!dump.contains(secreto), "{secreto} en {dump}");
+            assert!(!dump.contains(secret), "{secret} in {dump}");
         }
     }
 
     #[test]
-    fn runner_archivos_expuestos_endpoints_spa_o_sin_marcador_no_son_hallazgo() {
-        // SPA catch-all: mismo body en todo, aunque traiga el marcador
+    fn runner_exposed_files_endpoints_spa_or_no_marker_are_not_findings() {
+        // SPA catch-all: same body everywhere, even if it carries the marker
         for body in [ENV_JSON, OPENAPI_JSON, METRICS, STATUS] {
             let spa = spawn(move |_| reply(200, &[], body));
             assert!(exposed(&spa).evidence.starts_with("OK"), "{body}");
         }
-        // 200 distinto del baseline pero sin marcador (HTML, JSON ajeno, texto plano)
-        let sin = spawn(|r| match r.path.as_str() {
+        // 200 different from the baseline but without a marker (HTML, foreign JSON, text plain)
+        let without = spawn(|r| match r.path.as_str() {
             "/actuator/env" | "/openapi.json" | "/swagger.json" | "/api-docs" => reply(
                 200,
                 &[],
@@ -2401,33 +2401,33 @@ http_requests_total{user=\"u-secreto\"} 7
             _ => reply(404, &[], "x"),
         });
         assert!(
-            exposed(&sin).evidence.starts_with("OK"),
+            exposed(&without).evidence.starts_with("OK"),
             "{}",
-            exposed(&sin).evidence
+            exposed(&without).evidence
         );
-        // marcador presente pero 403
-        let prohibido = spawn(|r| match r.path.as_str() {
+        // marker present but 403
+        let forbidden = spawn(|r| match r.path.as_str() {
             "/actuator/env" | "/openapi.json" | "/metrics" => reply(403, &[], OPENAPI_JSON),
             _ => reply(404, &[], "x"),
         });
-        assert!(exposed(&prohibido).evidence.starts_with("OK"));
+        assert!(exposed(&forbidden).evidence.starts_with("OK"));
     }
 
     #[test]
-    fn runner_archivos_expuestos_429_en_endpoint_de_depuracion_conserva_lo_hallado() {
-        let solo_429 = spawn(|r| match r.path.as_str() {
+    fn runner_exposed_files_429_on_debug_endpoint_keeps_what_was_found() {
+        let only_429 = spawn(|r| match r.path.as_str() {
             "/server-status" => reply(429, &[], "x"),
             _ => reply(404, &[], "x"),
         });
-        assert!(matches!(exposed(&solo_429).status, Status::Degraded(_)));
-        let con_hallazgo = spawn(|r| match r.path.as_str() {
+        assert!(matches!(exposed(&only_429).status, Status::Degraded(_)));
+        let with_finding = spawn(|r| match r.path.as_str() {
             "/actuator/env" => reply(200, &[], ENV_JSON),
             "/server-status" => reply(429, &[], "x"),
             _ => reply(404, &[], "x"),
         });
-        let f = exposed(&con_hallazgo);
+        let f = exposed(&with_finding);
         assert_eq!(f.status, Status::Ran, "{:?}", f.status);
-        assert!(f.evidence.contains("/actuator/env") && f.evidence.contains("sondas incompletas"));
+        assert!(f.evidence.contains("/actuator/env") && f.evidence.contains("incomplete probes"));
     }
 
     fn auth_of(a: &str, b: (IdentityType, &str)) -> Target {
@@ -2443,7 +2443,7 @@ http_requests_total{user=\"u-secreto\"} 7
     }
 
     #[test]
-    fn runner_scrub_cookie_enmascara_valor_completo_pares_y_valores_largos() {
+    fn runner_scrub_cookie_masks_full_value_pairs_and_long_values() {
         let t = auth_of(
             "session=abc123XYZ; a=1; b=2",
             (IdentityType::Bearer, "tok_abcdefgh12345678"),
@@ -2465,58 +2465,58 @@ http_requests_total{user=\"u-secreto\"} 7
             scrubbed(&t, "q=session%3Dabc123XYZ%3B+a%3D1%3B+b%3D2"),
             "q=[REDACTED]"
         );
-        assert_eq!(scrubbed(&t, "b=2 y a=1"), "[REDACTED] y [REDACTED]");
+        assert_eq!(scrubbed(&t, "b=2 and a=1"), "[REDACTED] and [REDACTED]");
     }
 
     #[test]
-    fn runner_scrub_valor_corto_suelto_no_se_enmascara() {
+    fn runner_scrub_short_loose_value_is_not_masked() {
         let t = auth_of(
             "session=abc123XYZ; a=1; b=2",
             (IdentityType::Bearer, "tok_abcdefgh12345678"),
         );
         assert_eq!(
-            scrubbed(&t, "el valor 1 y el 2 sueltos"),
-            "el valor 1 y el 2 sueltos"
+            scrubbed(&t, "the value 1 and the 2 loose"),
+            "the value 1 and the 2 loose"
         );
-        // Frontera: 8 caracteres se enmascaran, 7 no.
+        // Boundary: 8 characters are masked, 7 are not.
         let t = auth_of("k=1234567; j=12345678", (IdentityType::Bearer, "zzzzzzzz"));
         assert_eq!(scrubbed(&t, "1234567 12345678"), "1234567 [REDACTED]");
     }
 
     #[test]
-    fn runner_scrub_bearer_suelto_y_secretos_anidados_largo_primero() {
+    fn runner_scrub_loose_bearer_and_nested_secrets_longest_first() {
         let t = auth_of(
             "session=abc123XYZ",
             (IdentityType::Bearer, "tok_abcdefgh12345678"),
         );
         assert_eq!(
-            scrubbed(&t, "token tok_abcdefgh12345678 fin"),
-            "token [REDACTED] fin"
+            scrubbed(&t, "token tok_abcdefgh12345678 end"),
+            "token [REDACTED] end"
         );
-        // Un secreto contiene al otro: el largo se reemplaza primero y no queda resto.
+        // One secret contains the other: the longer one is replaced first and nothing remains.
         let t = auth_of(
             "tok_abcdefgh12345678",
             (IdentityType::Bearer, "tok_abcdefgh12345678XYZ"),
         );
         assert_eq!(
-            scrubbed(&t, "x tok_abcdefgh12345678XYZ y tok_abcdefgh12345678 z"),
-            "x [REDACTED] y [REDACTED] z"
+            scrubbed(&t, "x tok_abcdefgh12345678XYZ and tok_abcdefgh12345678 z"),
+            "x [REDACTED] and [REDACTED] z"
         );
     }
 
     #[test]
-    fn runner_scrub_enmascara_credencial_con_escapes_json() {
+    fn runner_scrub_masks_credential_with_json_escapes() {
         let t = auth_of(
             "session=tok/abc\"123\\XYZ",
             (IdentityType::Bearer, "tok/abc\"123\\XYZ"),
         );
-        // Respuesta del servidor serializada con escape JSON estándar y solidus escape \/ (PHP/Laravel).
+        // Server response serialized with standard JSON escaping and the solidus escape \/ (PHP/Laravel).
         let json_body = r#"{"echo":"tok\/abc\"123\\XYZ"}"#;
         assert_eq!(scrubbed(&t, json_body), r#"{"echo":"[REDACTED]"}"#);
     }
 
     #[test]
-    fn runner_secrets_va_de_mayor_a_menor_largo_sin_duplicados() {
+    fn runner_secrets_sorted_longest_first_without_duplicates() {
         let t = auth_of(
             "session=abc123XYZ",
             (IdentityType::Bearer, "session=abc123XYZ"),
@@ -2532,38 +2532,38 @@ http_requests_total{user=\"u-secreto\"} 7
     }
 
     #[test]
-    fn runner_display_de_runner_error_es_exacto() {
-        let casos = [
+    fn runner_error_display_is_exact() {
+        let cases = [
             (
                 RunnerError::InvalidUrl {
                     url: "x".into(),
                     detail: "d".into(),
                 },
-                "URL de target inválida 'x': d",
+                "invalid target URL 'x': d",
             ),
             (
                 RunnerError::Resolve {
                     host: "h".into(),
                     detail: "d".into(),
                 },
-                "no se pudo resolver 'h': d",
+                "could not resolve 'h': d",
             ),
             (
                 RunnerError::NoAddress("h".into()),
-                "'h' no resolvió a ninguna IP",
+                "'h' did not resolve to any IP",
             ),
             (
                 RunnerError::Config(config::ConfigError::DuplicateId("t".into())),
-                "id de prueba duplicado: 't'",
+                "duplicate check id: 't'",
             ),
         ];
-        for (e, esperado) in casos {
-            assert_eq!(e.to_string(), esperado);
+        for (e, expected_msg) in cases {
+            assert_eq!(e.to_string(), expected_msg);
         }
     }
 
     #[test]
-    fn runner_finish_une_veredicto_y_notas_con_barra() {
+    fn runner_finish_joins_verdict_and_notes_with_a_slash() {
         let cat = catalog("exposed_files", "GET", "path = \"/\"");
         let t = &cat.tests[0];
         let log = || Log {
@@ -2577,7 +2577,7 @@ http_requests_total{user=\"u-secreto\"} 7
         assert_eq!(f.evidence, "n1 | n2");
     }
 
-    /// Servidor crudo: manda la cabecera con Content-Length 100 y solo `partial`; luego cierra o se cuelga.
+    /// Raw server: sends the header with Content-Length 100 and only `partial`; then closes or hangs.
     fn raw_server(partial: &'static str, hang: bool) -> SocketAddr {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
@@ -2613,19 +2613,19 @@ http_requests_total{user=\"u-secreto\"} 7
     }
 
     #[test]
-    fn runner_fetch_body_cortado_por_el_servidor_no_es_timeout() {
+    fn runner_fetch_body_cut_by_the_server_is_not_a_timeout() {
         let r = fetch_from(raw_server("0123456789", false), Duration::from_secs(5));
-        assert!(r.starts_with("NotRun(error leyendo el body"), "{r}");
+        assert!(r.starts_with("NotRun(error reading the body"), "{r}");
     }
 
     #[test]
-    fn runner_fetch_body_colgado_es_timed_out_de_lectura() {
+    fn runner_fetch_hung_body_is_a_read_timed_out() {
         let r = fetch_from(raw_server("0123456789", true), Duration::from_millis(400));
-        assert_eq!(r, "TimedOut(la lectura del body agotó su timeout)");
+        assert_eq!(r, "TimedOut(reading the body timed out)");
     }
 
-    /// Una prueba que no llegó a veredicto: ni `Ran`, ni evidencia `OK`/`VULNERABLE`, ni secretos.
-    fn assert_sin_veredicto_y_sin_secretos(f: &Finding) {
+    /// A check that did not reach a verdict: neither `Ran`, nor `OK`/`VULNERABLE` evidence, nor secrets.
+    fn assert_no_verdict_and_no_secrets(f: &Finding) {
         assert!(matches!(f.status, Status::NotRun(_)), "{:?}", f.status);
         assert!(
             !f.evidence.starts_with("OK") && !is_vulnerable(&f.evidence),
@@ -2636,7 +2636,7 @@ http_requests_total{user=\"u-secreto\"} 7
     }
 
     #[test]
-    fn runner_callback_una_vez_por_prueba_en_orden_incluso_sin_correr_o_con_timeout() {
+    fn runner_callback_once_per_check_in_order_even_when_not_run_or_timed_out() {
         let hang = spawn(|r| {
             if r.path == "/" {
                 None
@@ -2674,7 +2674,7 @@ http_requests_total{user=\"u-secreto\"} 7
     }
 
     #[test]
-    fn runner_callback_se_invoca_al_terminar_cada_prueba_no_al_final() {
+    fn runner_callback_fires_as_each_check_ends_not_at_the_end() {
         let fx = spawn(|_| reply(200, &[], "ok"));
         let t = target(format!("http://{}", fx.addr), None);
         let src: String = ["a", "b", "c"]
@@ -2686,12 +2686,12 @@ http_requests_total{user=\"u-secreto\"} 7
         run(&cat, &t, fx.addr, NOW, &mut |_| {
             hits_at_callback.push(fx.hits())
         });
-        // Cada prueba hace 1 request: al terminar la k-ésima el servidor lleva exactamente k.
+        // Each check makes 1 request: when the k-th finishes the server has exactly k.
         assert_eq!(hits_at_callback, vec![1, 2, 3]);
     }
 
     #[test]
-    fn runner_3xx_sin_location_se_anota_y_no_es_hallazgo() {
+    fn runner_3xx_without_location_is_noted_and_not_a_finding() {
         let fx = spawn(|_| reply(302, &[], ""));
         let f = run_one(
             "auth_bypass_baseline",
@@ -2703,7 +2703,7 @@ http_requests_total{user=\"u-secreto\"} 7
         assert_eq!(f.status, Status::Ran);
         assert!(
             f.evidence
-                .contains("redirect 302 no seguido, Location: (sin Location)"),
+                .contains("redirect 302 not followed, Location: (no Location)"),
             "{}",
             f.evidence
         );
@@ -2711,11 +2711,11 @@ http_requests_total{user=\"u-secreto\"} 7
     }
 
     #[test]
-    fn runner_conexion_rechazada_es_not_run_y_la_corrida_sigue() {
+    fn runner_refused_connection_is_not_run_and_the_run_continues() {
         let addr = {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap()
-        }; // el listener se suelta: nadie escucha en ese puerto
+        }; // the listener is dropped: nobody listens on that port
         let t = target(format!("http://{addr}"), Some(auth(None)));
         let cat = load_catalog(
             "[[test]]\nid=\"a\"\ncategory=\"c\"\nseverity=\"low\"\nmethod=\"GET\"\npath=\"/\"\ncheck=\"csp_script_unsafe_inline\"\ncriterion = \"x\"\n\
@@ -2725,16 +2725,16 @@ http_requests_total{user=\"u-secreto\"} 7
         let out = run(&cat, &t, addr, NOW, &mut |_| {});
         assert_eq!(out.len(), 2);
         for f in &out {
-            assert_sin_veredicto_y_sin_secretos(f);
+            assert_no_verdict_and_no_secrets(f);
             let Status::NotRun(r) = &f.status else {
                 unreachable!()
             };
-            assert!(r.starts_with("error de red"), "{r}");
+            assert!(r.starts_with("network error"), "{r}");
         }
     }
 
     #[test]
-    fn runner_body_truncado_es_not_run_sin_veredicto() {
+    fn runner_truncated_body_is_not_run_without_verdict() {
         let addr = raw_server("0123456789", false);
         let t = target(format!("http://{addr}"), Some(auth(None)));
         let f = run(
@@ -2745,15 +2745,15 @@ http_requests_total{user=\"u-secreto\"} 7
             &mut |_| {},
         )
         .remove(0);
-        assert_sin_veredicto_y_sin_secretos(&f);
+        assert_no_verdict_and_no_secrets(&f);
         let Status::NotRun(r) = &f.status else {
             unreachable!()
         };
-        assert!(r.starts_with("error leyendo el body"), "{r}");
+        assert!(r.starts_with("error reading the body"), "{r}");
     }
 
     #[test]
-    fn runner_https_contra_servidor_plano_falla_el_handshake_y_no_pasa() {
+    fn runner_https_against_plain_server_fails_the_handshake() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         thread::spawn(move || {
@@ -2774,19 +2774,19 @@ http_requests_total{user=\"u-secreto\"} 7
             &mut |_| {},
         )
         .remove(0);
-        assert_sin_veredicto_y_sin_secretos(&f);
+        assert_no_verdict_and_no_secrets(&f);
         let Status::NotRun(r) = &f.status else {
             unreachable!()
         };
-        assert!(r.starts_with("error de red"), "{r}");
+        assert!(r.starts_with("network error"), "{r}");
         assert!(!format!("{f:?}").contains("PLAIN-OK"), "{f:?}");
     }
 
     #[test]
-    fn runner_auth_bypass_catch_all_200_con_contenido_distinto_es_hallazgo() {
-        let bypass = |protegida: (u16, &'static str), resto: (u16, &'static str)| {
+    fn runner_auth_bypass_catch_all_200_with_different_content_is_a_finding() {
+        let bypass = |protected: (u16, &'static str), rest: (u16, &'static str)| {
             let fx = spawn(move |r| {
-                let (s, b) = if r.path == "/admin" { protegida } else { resto };
+                let (s, b) = if r.path == "/admin" { protected } else { rest };
                 reply(s, &[], b)
             });
             run_one(
@@ -2798,88 +2798,88 @@ http_requests_total{user=\"u-secreto\"} 7
             )
             .evidence
         };
-        // Baseline 200 pero con otro cuerpo: la ruta protegida tiene contenido propio.
+        // Baseline 200 but with a different body: the protected path has its own content.
         assert_eq!(
             bypass((200, "panel"), (200, "home")),
-            "VULNERABLE: la ruta protegida responde 200 con contenido distinto del baseline (200); un 200 distinto del baseline puede ser una pantalla de login: verificar a mano"
+            "VULNERABLE: the protected path answers 200 with content different from the baseline (200); a 200 different from the baseline may be a login screen: verify by hand"
         );
-        // Baseline 404 con el mismo cuerpo: un 200 sigue siendo distinto de un 404.
+        // Baseline 404 with the same body: a 200 is still different from a 404.
         assert_eq!(
-            bypass((200, "igual"), (404, "igual")),
-            "VULNERABLE: la ruta protegida responde 200 con contenido distinto del baseline (404); un 200 distinto del baseline puede ser una pantalla de login: verificar a mano"
+            bypass((200, "same"), (404, "same")),
+            "VULNERABLE: the protected path answers 200 with content different from the baseline (404); a 200 different from the baseline may be a login screen: verify by hand"
         );
-        // Baseline 200 con el mismo cuerpo: no hay contenido distinto.
+        // Baseline 200 with the same body: there is no different content.
         assert_eq!(
-            bypass((200, "igual"), (200, "igual")),
-            "OK: la ruta protegida responde 200 y el baseline 200"
+            bypass((200, "same"), (200, "same")),
+            "OK: the protected path answers 200 and the baseline 200"
         );
     }
 
     #[test]
-    fn runner_cookies_samesite_presente_o_ausente_se_lista_exacto() {
+    fn runner_cookies_samesite_present_or_absent_is_listed_exactly() {
         let ev = |c: &'static str| {
             let fx = spawn(move |_| reply(200, &[("Set-Cookie", c)], "ok"));
             run_one("cookie_flags", "GET", "path = \"/\"", &fx, None).evidence
         };
         assert_eq!(
             ev("sid=v; Path=/; HttpOnly; SameSite=Lax"),
-            "OK: 1 cookie(s) con HttpOnly | Secure no evaluable sobre http"
+            "OK: 1 cookie(s) with HttpOnly | Secure cannot be evaluated over http"
         );
         assert_eq!(
             ev("sid=v; SameSite=Lax"),
-            "VULNERABLE: cookie 'sid' sin HttpOnly | Secure no evaluable sobre http"
+            "VULNERABLE: cookie 'sid' without HttpOnly | Secure cannot be evaluated over http"
         );
         assert_eq!(
             ev("a=1; Secure; HttpOnly"),
-            "OK: 1 cookie(s) con HttpOnly | SameSite ausente (solo informativo): 'a'"
+            "OK: 1 cookie(s) with HttpOnly | SameSite absent (informational only): 'a'"
         );
         assert_eq!(
             ev("b=1; Path=/"),
-            "VULNERABLE: cookie 'b' sin HttpOnly | SameSite ausente (solo informativo): 'b' | Secure no evaluable sobre http"
+            "VULNERABLE: cookie 'b' without HttpOnly | SameSite absent (informational only): 'b' | Secure cannot be evaluated over http"
         );
     }
 
     #[test]
-    fn runner_archivos_expuestos_conserva_la_exposicion_si_una_sonda_posterior_falla() {
+    fn runner_exposed_files_keeps_the_exposure_if_a_later_probe_fails() {
         let fx = spawn(|r| match r.path.as_str() {
             "/.git/HEAD" => reply(200, &[], "ref: refs/heads/main\n"),
             "/.env" => reply(429, &[], "x"),
-            _ => reply(404, &[], "nada"),
+            _ => reply(404, &[], "nothing"),
         });
         let f = exposed(&fx);
         assert_eq!(f.status, Status::Ran, "{:?}", f.status);
         assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
         assert!(f.evidence.contains("/.git/HEAD"), "{}", f.evidence);
         assert!(
-            f.evidence.contains("sondas incompletas: /.env"),
+            f.evidence.contains("incomplete probes: /.env"),
             "{}",
             f.evidence
         );
     }
 
     #[test]
-    fn runner_archivos_expuestos_baseline_200_con_otro_cuerpo_no_oculta_el_hallazgo() {
+    fn runner_exposed_files_baseline_200_with_another_body_does_not_hide_the_finding() {
         let fx = spawn(|r| match r.path.as_str() {
             "/.env" => reply(200, &[], "DB_PASSWORD=x\n"),
             _ => reply(200, &[], "home"),
         });
         assert_eq!(
             exposed(&fx).evidence,
-            "VULNERABLE: /.env responde 200 y contiene el marcador 'línea KEY=' (14 bytes)"
+            "VULNERABLE: /.env answers 200 and contains the marker 'KEY= line' (14 bytes)"
         );
-        // Baseline 404 con el mismo cuerpo que el archivo: un 200 sigue siendo distinto de un 404.
+        // Baseline 404 with the same body as the file: a 200 is still different from a 404.
         let fx = spawn(|r| match r.path.as_str() {
             "/.git/HEAD" => reply(200, &[], "ref: refs/heads/main"),
             _ => reply(404, &[], "ref: refs/heads/main"),
         });
         assert_eq!(
             exposed(&fx).evidence,
-            "VULNERABLE: /.git/HEAD responde 200 y contiene el marcador 'ref: ' (20 bytes)"
+            "VULNERABLE: /.git/HEAD answers 200 and contains the marker 'ref: ' (20 bytes)"
         );
     }
 
     #[test]
-    fn runner_idor_200_con_cuerpo_vacio_es_ok() {
+    fn runner_idor_200_with_empty_body_is_ok() {
         for body in ["", "  \n"] {
             let fx = spawn(move |_| reply(200, &[], body));
             let f = run_one(
@@ -2890,14 +2890,14 @@ http_requests_total{user=\"u-secreto\"} 7
                 Some(auth(None)),
             );
             assert_eq!(
-                f.evidence, "OK: la identidad B recibió 200 sobre el recurso de A",
+                f.evidence, "OK: identity B received 200 on A's resource",
                 "{body:?}"
             );
         }
     }
 
     #[test]
-    fn runner_cors_origen_ajeno_sin_credenciales_es_ok() {
+    fn runner_cors_foreign_origin_without_credentials_is_ok() {
         let fx = spawn(|r| {
             let origin = r.h("origin").unwrap_or("").to_string();
             reply(204, &[("Access-Control-Allow-Origin", &origin)], "")
@@ -2905,12 +2905,12 @@ http_requests_total{user=\"u-secreto\"} 7
         let f = run_one("cors_matrix", "OPTIONS", "path = \"/api/*\"", &fx, None);
         assert_eq!(
             f.evidence,
-            "OK: no refleja orígenes ajenos ni null junto con credenciales"
+            "OK: does not reflect foreign origins or null together with credentials"
         );
     }
 
     #[test]
-    fn runner_cors_solo_null_con_credenciales_es_vulnerable() {
+    fn runner_cors_null_only_with_credentials_is_vulnerable() {
         let fx = spawn(|r| match r.h("origin") {
             Some("null") => reply(
                 204,
@@ -2925,7 +2925,7 @@ http_requests_total{user=\"u-secreto\"} 7
         let f = run_one("cors_matrix", "OPTIONS", "path = \"/api/*\"", &fx, None);
         assert_eq!(
             f.evidence,
-            "VULNERABLE: refleja el origen 'null' con Access-Control-Allow-Credentials: true"
+            "VULNERABLE: reflects the origin 'null' with Access-Control-Allow-Credentials: true"
         );
     }
 
@@ -2945,27 +2945,27 @@ http_requests_total{user=\"u-secreto\"} 7
     }
 
     #[test]
-    fn runner_cors_tolera_espacios_ows_pero_no_casing() {
-        // Los navegadores recortan OWS pero comparan origen y `true` byte a byte.
+    fn runner_cors_tolerates_ows_spaces_but_not_casing() {
+        // Browsers trim OWS but compare origin and `true` byte by byte.
         let ows = cors_evidence(&[" https://evil.example "], " true ");
         assert!(ows.starts_with("VULNERABLE"), "OWS: {ows}");
-        let origen = cors_evidence(&["HTTPS://EVIL.EXAMPLE"], "true");
-        assert!(origen.starts_with("OK"), "casing origen: {origen}");
+        let origin = cors_evidence(&["HTTPS://EVIL.EXAMPLE"], "true");
+        assert!(origin.starts_with("OK"), "origin casing: {origin}");
         let creds = cors_evidence(&["https://evil.example"], "TRUE");
         assert!(creds.starts_with("OK"), "casing creds: {creds}");
         let dup = cors_evidence(&["https://evil.example", "https://evil.example"], "true");
-        assert!(dup.starts_with("OK"), "ACAO repetida: {dup}");
+        assert!(dup.starts_with("OK"), "repeated ACAO: {dup}");
     }
 
     #[test]
-    fn runner_cookie_con_secure_y_samesite_sin_httponly_nombra_httponly() {
+    fn runner_cookie_with_secure_and_samesite_without_httponly_names_httponly() {
         let fx = spawn(|_| reply(200, &[("Set-Cookie", "c=v; Secure; SameSite=Strict")], "ok"));
         let f = run_one("cookie_flags", "GET", "path = \"/\"", &fx, None);
-        assert_eq!(f.evidence, "VULNERABLE: cookie 'c' sin HttpOnly");
+        assert_eq!(f.evidence, "VULNERABLE: cookie 'c' without HttpOnly");
     }
 
     #[test]
-    fn cookie_verdict_no_publica_el_valor_de_una_cookie_sin_nombre() {
+    fn cookie_verdict_does_not_publish_the_value_of_a_nameless_cookie() {
         for raw in [
             "SECRETO; Path=/",
             "SECRETO",
@@ -2980,55 +2980,55 @@ http_requests_total{user=\"u-secreto\"} 7
     }
 
     #[test]
-    fn cookie_verdict_un_flag_con_valor_cuenta_como_flag() {
-        // RFC 6265 §5.2.5-5.2.6: `HttpOnly=x` y `Secure=y` aplican; la redacción los muestra sin valor.
+    fn cookie_verdict_a_flag_with_a_value_counts_as_a_flag() {
+        // RFC 6265 5.2.5-5.2.6: `HttpOnly=x` and `Secure=y` apply; the redaction shows them without a value.
         assert_eq!(
             cookie_verdict(&["a=1; HttpOnly=x; Secure=y"], true),
-            "OK: 1 cookie(s) con HttpOnly y Secure | SameSite ausente (solo informativo): 'a'"
+            "OK: 1 cookie(s) with HttpOnly and Secure | SameSite absent (informational only): 'a'"
         );
         assert!(cookie_verdict(&["a=1; HttpOnlyX; Secure"], true).starts_with("VULNERABLE"));
     }
 
     #[test]
-    fn cookie_verdict_secure_solo_en_https() {
+    fn cookie_verdict_secure_only_on_https() {
         let l = ["sid=v; HttpOnly; SameSite=Lax"];
         assert_eq!(
             cookie_verdict(&l, false),
-            "OK: 1 cookie(s) con HttpOnly | Secure no evaluable sobre http"
+            "OK: 1 cookie(s) with HttpOnly | Secure cannot be evaluated over http"
         );
         assert_eq!(
             cookie_verdict(&l, true),
-            "VULNERABLE: cookie 'sid' sin Secure"
+            "VULNERABLE: cookie 'sid' without Secure"
         );
         assert_eq!(
             cookie_verdict(&["sid=v; HttpOnly; Secure; SameSite=Lax"], true),
-            "OK: 1 cookie(s) con HttpOnly y Secure"
+            "OK: 1 cookie(s) with HttpOnly and Secure"
         );
     }
 
     #[test]
-    fn cookie_verdict_httponly_exento_solo_para_cookies_csrf() {
-        let nota = " | HttpOnly no exigido (cookie CSRF legible por diseño)";
+    fn cookie_verdict_httponly_exempt_only_for_csrf_cookies() {
+        let note = " | HttpOnly not required (CSRF cookie readable by design)";
         for name in ["XSRF-TOKEN", "xsrf-token", "csrftoken"] {
             assert_eq!(
                 cookie_verdict(&[&format!("{name}=v; Secure; SameSite=Lax")], true),
-                format!("OK: 1 cookie(s) con HttpOnly y Secure{nota}: '{name}'")
+                format!("OK: 1 cookie(s) with HttpOnly and Secure{note}: '{name}'")
             );
         }
         assert_eq!(
             cookie_verdict(&["XSRF-TOKEN-X=v; Secure; SameSite=Lax"], true),
-            "VULNERABLE: cookie 'XSRF-TOKEN-X' sin HttpOnly"
+            "VULNERABLE: cookie 'XSRF-TOKEN-X' without HttpOnly"
         );
         assert_eq!(
             cookie_verdict(&["session=v; Secure; SameSite=Lax"], true),
-            "VULNERABLE: cookie 'session' sin HttpOnly"
+            "VULNERABLE: cookie 'session' without HttpOnly"
         );
-        // La exención no exime de Secure ni tapa a otra cookie.
+        // The exemption does not exempt Secure nor cover another cookie.
         assert_eq!(
             cookie_verdict(&["XSRF-TOKEN=v; SameSite=Lax", "session=v; Secure"], true),
-            format!("VULNERABLE: cookie 'XSRF-TOKEN' sin Secure; 'session' sin HttpOnly | SameSite ausente (solo informativo): 'session'{nota}: 'XSRF-TOKEN'")
+            format!("VULNERABLE: cookie 'XSRF-TOKEN' without Secure; 'session' without HttpOnly | SameSite absent (informational only): 'session'{note}: 'XSRF-TOKEN'")
         );
-        assert_eq!(cookie_verdict(&[], true), "OK: sin cookies");
+        assert_eq!(cookie_verdict(&[], true), "OK: no cookies");
     }
 
     fn referrer_evidence(value: &'static str) -> String {
@@ -3047,18 +3047,18 @@ http_requests_total{user=\"u-secreto\"} 7
     }
 
     #[test]
-    fn runner_referrer_policy_invalida_o_unsafe_url_cuenta_como_faltante() {
+    fn runner_referrer_policy_invalid_or_unsafe_url_counts_as_missing() {
         for value in ["banana", "unsafe-url", "", "unsafe-url, banana"] {
             assert_eq!(
                 referrer_evidence(value),
-                "VULNERABLE: faltan Referrer-Policy",
+                "VULNERABLE: missing Referrer-Policy",
                 "{value:?}"
             );
         }
     }
 
     #[test]
-    fn runner_referrer_policy_con_algun_token_valido_es_ok() {
+    fn runner_referrer_policy_with_any_valid_token_is_ok() {
         for value in [
             "no-referrer, strict-origin-when-cross-origin",
             "same-origin",
@@ -3067,13 +3067,13 @@ http_requests_total{user=\"u-secreto\"} 7
         ] {
             assert_eq!(
                 referrer_evidence(value),
-                "OK: X-Content-Type-Options, Referrer-Policy y protección anti-framing presentes",
+                "OK: X-Content-Type-Options, Referrer-Policy and anti-framing protection present",
                 "{value:?}"
             );
         }
     }
 
-    /// Evidencia de `security_headers` con nosniff y Referrer-Policy válidos más `extra`.
+    /// `security_headers` evidence with valid nosniff and Referrer-Policy plus `extra`.
     fn framing_evidence(extra: &'static [(&'static str, &'static str)]) -> String {
         let fx = spawn(move |_| {
             let mut headers = vec![
@@ -3086,25 +3086,26 @@ http_requests_total{user=\"u-secreto\"} 7
         run_one("security_headers", "GET", "path = \"/\"", &fx, None).evidence
     }
 
-    const FRAMING_FALTA: &str = "VULNERABLE: faltan X-Frame-Options o frame-ancestors en la CSP";
+    const FRAMING_MISSING: &str =
+        "VULNERABLE: missing X-Frame-Options or frame-ancestors in the CSP";
 
     #[test]
-    fn runner_anti_framing_solo_cuenta_si_es_efectivo() {
-        let casos: [&'static [(&'static str, &'static str)]; 5] = [
+    fn runner_anti_framing_counts_only_if_effective() {
+        let cases: [&'static [(&'static str, &'static str)]; 5] = [
             &[("X-Frame-Options", "ALLOWALL")],
             &[("X-Frame-Options", "banana")],
             &[("Content-Security-Policy", "frame-ancestors *")],
             &[("Content-Security-Policy", "frame-ancestors https:")],
-            // con frame-ancestors en la CSP el HTML ignora X-Frame-Options
+            // with frame-ancestors in the CSP, HTML ignores X-Frame-Options
             &[
                 ("Content-Security-Policy", "frame-ancestors *"),
                 ("X-Frame-Options", "DENY"),
             ],
         ];
-        for extra in casos {
-            assert_eq!(framing_evidence(extra), FRAMING_FALTA, "{extra:?}");
+        for extra in cases {
+            assert_eq!(framing_evidence(extra), FRAMING_MISSING, "{extra:?}");
         }
-        let casos: [&'static [(&'static str, &'static str)]; 4] = [
+        let cases: [&'static [(&'static str, &'static str)]; 4] = [
             &[("X-Frame-Options", "sameorigin")],
             &[("X-Frame-Options", "DENY")],
             &[("Content-Security-Policy", "frame-ancestors 'self'")],
@@ -3113,16 +3114,16 @@ http_requests_total{user=\"u-secreto\"} 7
                 ("Content-Security-Policy", "frame-ancestors 'none'"),
             ],
         ];
-        for extra in casos {
+        for extra in cases {
             assert!(framing_evidence(extra).starts_with("OK"), "{extra:?}");
         }
     }
 
     #[test]
-    fn runner_referrer_policy_efectiva_es_la_ultima_conocida() {
+    fn runner_effective_referrer_policy_is_the_last_known() {
         assert_eq!(
             referrer_evidence("strict-origin, unsafe-url"),
-            "VULNERABLE: faltan Referrer-Policy"
+            "VULNERABLE: missing Referrer-Policy"
         );
         let fx = spawn(|_| {
             reply(
@@ -3137,13 +3138,13 @@ http_requests_total{user=\"u-secreto\"} 7
             )
         });
         let f = run_one("security_headers", "GET", "path = \"/\"", &fx, None);
-        assert_eq!(f.evidence, "VULNERABLE: faltan Referrer-Policy");
+        assert_eq!(f.evidence, "VULNERABLE: missing Referrer-Policy");
     }
 
     #[test]
-    fn runner_has_env_line_exige_identificador() {
+    fn runner_has_env_line_requires_identifier() {
         assert!(has_env_line("x\nexport API_KEY=abc"));
-        assert!(!has_env_line("<a href=\"x\">\nuna frase = rara"));
+        assert!(!has_env_line("<a href=\"x\">\na phrase = odd"));
         assert!(has_env_line("_SECRET=1"));
         assert!(has_env_line("  export _k2=v"));
         assert!(!has_env_line("1KEY=v"));
@@ -3153,10 +3154,10 @@ http_requests_total{user=\"u-secreto\"} 7
     }
 
     #[test]
-    fn runner_secreto_idor_no_aparece_en_el_finding() {
+    fn runner_idor_secret_does_not_appear_in_the_finding() {
         let fx = spawn(|r| {
             let echoed = r.h("cookie").unwrap_or("").to_string();
-            reply(200, &[("Set-Cookie", &echoed)], &format!("hola {echoed}"))
+            reply(200, &[("Set-Cookie", &echoed)], &format!("hello {echoed}"))
         });
         let f = run_one(
             "idor_cross_identity",
@@ -3172,7 +3173,7 @@ http_requests_total{user=\"u-secreto\"} 7
     }
 
     #[test]
-    fn runner_resolve_target_rechaza_loopback_sin_allow_private() {
+    fn runner_resolve_target_rejects_loopback_without_allow_private() {
         let mut t = target("http://127.0.0.1:9".into(), None);
         t.allow_private = false;
         assert!(matches!(resolve_target(&t), Err(RunnerError::Config(_))));
@@ -3181,7 +3182,7 @@ http_requests_total{user=\"u-secreto\"} 7
     }
 
     #[test]
-    fn runner_catalogo_real_un_finding_por_prueba_en_orden() {
+    fn runner_real_catalog_one_finding_per_check_in_order() {
         let fx = spawn(|_| reply(404, &[], "x"));
         let cat = load_catalog(include_str!("../catalog.toml")).unwrap();
         let t = target(format!("http://{}", fx.addr), None);
@@ -3191,22 +3192,22 @@ http_requests_total{user=\"u-secreto\"} 7
             assert_eq!(f.order, i);
             assert_eq!(f.id, format!("{}#1", f.test_id));
         }
-        assert!(matches!(out[5].status, Status::NotRun(_))); // deshabilitada
+        assert!(matches!(out[5].status, Status::NotRun(_))); // disabled
         assert_eq!(
             out[4].status,
-            Status::NotRun("falta segunda identidad".into())
+            Status::NotRun("second identity missing".into())
         );
     }
 
     #[test]
-    fn runner_is_vulnerable_exige_el_prefijo() {
+    fn runner_is_vulnerable_requires_the_prefix() {
         assert!(is_vulnerable("VULNERABLE: x"));
         assert!(!is_vulnerable("OK: x"));
         assert!(!is_vulnerable("x VULNERABLE: y"));
     }
 
     #[test]
-    fn runner_toda_evidencia_de_prueba_ran_empieza_por_vulnerable_u_ok() {
+    fn runner_all_evidence_of_a_ran_check_starts_with_vulnerable_or_ok() {
         let servers = [
             spawn(|_| {
                 reply(
@@ -3250,20 +3251,16 @@ path_template = \"/r/{id}\"",
     }
 
     #[test]
-    fn runner_checks_y_dispatch_no_divergen() {
+    fn runner_checks_and_dispatch_do_not_diverge() {
         let fx = spawn(|_| reply(200, &[], "x"));
         for check in CHECKS {
             let f = run_one(check, "GET", "path = \"/\"", &fx, None);
-            assert_ne!(
-                f.status,
-                Status::NotRun("check desconocido".into()),
-                "{check}"
-            );
+            assert_ne!(f.status, Status::NotRun("unknown check".into()), "{check}");
         }
     }
 
     #[test]
-    fn runner_soporta_ipv6_literal_y_rechaza_privado_sin_allow_private() {
+    fn runner_supports_ipv6_literal_and_rejects_private_without_allow_private() {
         for priv_url in [
             "http://[::1]:8080",
             "http://[fc00::1]:8080",
@@ -3290,7 +3287,7 @@ path_template = \"/r/{id}\"",
         });
         let url = format!("http://[::1]:{}", fx.addr.port());
         let t = target(url, None);
-        let resolved = resolve_target(&t).expect("debe resolver literal IPv6");
+        let resolved = resolve_target(&t).expect("must resolve a literal IPv6");
         let f = run(
             &catalog("csp_script_unsafe_inline", "GET", "path = \"/\""),
             &t,
@@ -3306,16 +3303,16 @@ path_template = \"/r/{id}\"",
     #[test]
     fn runner_error_invalid_url_redacts_url() {
         let msg = RunnerError::InvalidUrl {
-            url: "ftp://u:mi_clave@h.test/?token=mi_tok".into(),
+            url: "ftp://u:my_key@h.test/?token=my_tok".into(),
             detail: "bad".into(),
         }
         .to_string();
-        assert!(!msg.contains("mi_clave"), "{msg}");
-        assert!(!msg.contains("mi_tok"), "{msg}");
+        assert!(!msg.contains("my_key"), "{msg}");
+        assert!(!msg.contains("my_tok"), "{msg}");
     }
 
     #[test]
-    fn runner_csp_divide_politicas_separadas_por_coma() {
+    fn runner_csp_splits_comma_separated_policies() {
         let f_script = csp_with(
             "csp_script_unsafe_inline",
             Some("script-src 'unsafe-inline', script-src 'self'"),
@@ -3341,7 +3338,7 @@ path_template = \"/r/{id}\"",
     }
 
     #[test]
-    fn runner_cors_rechaza_multiples_cabeceras_allow_credentials() {
+    fn runner_cors_rejects_multiple_allow_credentials_headers() {
         let fx = spawn(|_| {
             reply(
                 200,
@@ -3358,7 +3355,7 @@ path_template = \"/r/{id}\"",
     }
 
     #[test]
-    fn runner_version_disclosure_enmascara_secretos_en_server() {
+    fn runner_version_disclosure_masks_secrets_in_server() {
         let fx = spawn(|_| {
             reply(
                 200,
@@ -3375,7 +3372,7 @@ path_template = \"/r/{id}\"",
     }
 
     #[test]
-    fn runner_exec_with_limpia_ansi_de_location_antes_de_redactar() {
+    fn runner_exec_with_cleans_ansi_from_location_before_redacting() {
         let fx = spawn(|_| {
             reply(
                 302,

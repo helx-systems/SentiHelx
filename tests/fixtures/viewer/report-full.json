@@ -6,63 +6,63 @@
     {
       "id": "auth-bypass-admin", "test_id": "auth-bypass-admin", "category": "auth", "severity": "critical",
       "status": "ran", "status_reason": null, "vulnerable": true,
-      "verdict": "VULNERABLE: GET /admin sin credenciales respondió 200 y devolvió el panel (4.1 KB).",
+      "verdict": "VULNERABLE: GET /admin without credentials answered 200 and returned the panel (4.1 KB).",
       "label": "confirmed", "source": "llm",
-      "rationale": "La ruta administrativa responde 200 sin sesión y el cuerpo contiene el panel real, no una página de login.",
-      "fix": "Exigir sesión y rol en el middleware de /admin y responder 401/302 a anónimos.",
+      "rationale": "The admin path answers 200 without a session and the body contains the real panel, not a login page.",
+      "fix": "Require session and role in the /admin middleware and answer 401/302 to anonymous users.",
       "reference": "OWASP A01:2021 Broken Access Control"
     },
     {
       "id": "idor-second-identity", "test_id": "idor-second-identity", "category": "idor", "severity": "critical",
       "status": "ran", "status_reason": null, "vulnerable": true,
-      "verdict": "VULNERABLE: la identidad B leyó /api/orders/IDPROBE0 que pertenece a la identidad A (200, 312 bytes).",
+      "verdict": "VULNERABLE: identity B read /api/orders/IDPROBE0 which belongs to identity A (200, 312 bytes).",
       "label": "confirmed", "source": "llm",
-      "rationale": "El recurso de A se sirvió a B sin comprobación de propietario; el cuerpo coincide con el pedido de A.",
-      "fix": "Comprobar que el recurso pertenece al usuario autenticado antes de responder.",
+      "rationale": "A's resource was served to B without an ownership check; the body matches A's order.",
+      "fix": "Check that the resource belongs to the authenticated user before answering.",
       "reference": "OWASP A01:2021 Broken Access Control"
     },
     {
       "id": "cors-reflected-credentials", "test_id": "cors-reflected-credentials", "category": "cors", "severity": "high",
       "status": "ran", "status_reason": null, "vulnerable": true,
-      "verdict": "VULNERABLE: Origin https://evil.example fue reflejado en Access-Control-Allow-Origin con Allow-Credentials: true.",
+      "verdict": "VULNERABLE: Origin https://evil.example was reflected in Access-Control-Allow-Origin with Allow-Credentials: true.",
       "label": "needs_review", "source": "degraded_missing",
-      "rationale": "El LLM no devolvió etiqueta; se conserva el veredicto del runner y queda para revisión humana.",
-      "fix": "Lista cerrada de orígenes; nunca reflejar Origin junto con credenciales.",
+      "rationale": "The LLM returned no label; the runner verdict is kept and it is left for human review.",
+      "fix": "Closed list of origins; never reflect Origin together with credentials.",
       "reference": "CWE-942"
     },
     {
       "id": "exposed-files", "test_id": "exposed-files", "category": "exposure", "severity": "high",
       "status": "ran", "status_reason": null, "vulnerable": true,
-      "verdict": "VULNERABLE: /.env respondió 200 (238 bytes) con líneas CLAVE=valor; valores enmascarados en este reporte.",
+      "verdict": "VULNERABLE: /.env answered 200 (238 bytes) with KEY=value lines; values masked in this report.",
       "label": "confirmed", "source": "llm",
-      "rationale": "El archivo es accesible y su estructura es la de un .env real. Rotar los secretos que contenga.",
-      "fix": "Bloquear dotfiles en el servidor web y mover los secretos fuera del directorio público.",
+      "rationale": "The file is accessible and its structure is that of a real .env. Rotate any secrets it contains.",
+      "fix": "Block dotfiles on the web server and move secrets out of the public directory.",
       "reference": "CWE-538"
     },
     {
       "id": "cookies-flags", "test_id": "cookies-flags", "category": "cookies", "severity": "medium",
       "status": "ran", "status_reason": null, "vulnerable": true,
-      "verdict": "VULNERABLE: la cookie de sesión no tiene HttpOnly ni SameSite.",
+      "verdict": "VULNERABLE: the session cookie has neither HttpOnly nor SameSite.",
       "label": "likely_fp", "source": "llm",
-      "rationale": "La cookie marcada es un identificador de interfaz (tema), no la sesión; probable falso positivo.",
-      "fix": "Añadir HttpOnly; Secure; SameSite=Lax a las cookies de sesión.",
+      "rationale": "The flagged cookie is a UI identifier (theme), not the session; likely false positive.",
+      "fix": "Add HttpOnly; Secure; SameSite=Lax to session cookies.",
       "reference": "CWE-1004"
     },
     {
       "id": "headers-csp-script-unsafe", "test_id": "headers-csp-script-unsafe", "category": "headers", "severity": "medium",
       "status": "ran", "status_reason": null, "vulnerable": false,
-      "verdict": "NO VULNERABLE: script-src ya no permite 'unsafe-inline'.",
+      "verdict": "NO VULNERABLE: script-src no longer allows 'unsafe-inline'.",
       "label": null, "source": null, "rationale": null, "fix": null, "reference": null
     },
     {
       "id": "headers-csp-style-unsafe", "test_id": "headers-csp-style-unsafe", "category": "headers", "severity": "low",
       "status": "ran", "status_reason": null, "vulnerable": false,
-      "verdict": "NO VULNERABLE: style-src no permite 'unsafe-inline'.",
+      "verdict": "NO VULNERABLE: style-src does not allow 'unsafe-inline'.",
       "label": null, "source": null, "rationale": null, "fix": null, "reference": null
     },
     {
       "id": "headers-security-basic", "test_id": "headers-security-basic", "category": "headers", "severity": "low",
-      "status": "timed_out", "status_reason": "sin respuesta en 10 s", "vulnerable": false,
+      "status": "timed_out", "status_reason": "no response in 10 s", "vulnerable": false,
       "verdict": "",
       "label": null, "source": null, "rationale": null, "fix": null, "reference": null
     }

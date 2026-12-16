@@ -1,4 +1,4 @@
-//! Redacción de secretos en tránsito (TRD §3, G2.2) y saneo de control ANSI (G4.2).
+//! In-transit secret redaction and ANSI control sanitizing.
 
 use serde_json::Value;
 use std::iter::Peekable;
@@ -21,9 +21,9 @@ const PATTERNS: [&str; 14] = [
     "signature",
     "sessid",
 ];
-/// Palabras que solo cuentan como segmento entero (`bypass`, `compass` no).
+/// Words that only count as a whole segment (`bypass`, `compass` do not).
 const SEGMENTS: [&str; 3] = ["pass", "otp", "passcode"];
-/// Claves de `clave=valor` en texto libre: lista estricta, sin subcadenas.
+/// Keys of `key=value` in free text: strict list, no substrings.
 const KV_KEYS: [&str; 13] = [
     "password",
     "passwd",
@@ -40,7 +40,7 @@ const KV_KEYS: [&str; 13] = [
     "session_id",
 ];
 
-/// Decodifica `%XX` para que `sess%69on` no esquive el patrón.
+/// Decodes `%XX` so that `sess%69on` does not dodge the pattern.
 fn pct_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -68,7 +68,7 @@ fn is_sensitive(name: &str) -> bool {
             .any(|seg| SEGMENTS.contains(&seg))
 }
 
-/// En pares de URL, `code` (nombre exacto) también es sensible.
+/// In URL pairs, `code` (exact name) is also sensitive.
 fn is_url_sensitive(name: &str) -> bool {
     is_sensitive(name) || pct_decode(name).eq_ignore_ascii_case("code")
 }
@@ -80,7 +80,7 @@ pub fn redact_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
             let k_clean = strip_ansi_keeping_cr(k);
             let v_clean = strip_ansi_keeping_cr(v);
             let value = if k_clean.eq_ignore_ascii_case("access-control-allow-credentials") {
-                // El nombre contiene `credential`: se exime del enmascarado por nombre, no del valor.
+                // The name contains `credential`: exempt from masking by name, not by value.
                 mask_secrets(&v_clean)
             } else if k_clean.eq_ignore_ascii_case("set-cookie") {
                 mask_set_cookie(&v_clean)
@@ -94,14 +94,14 @@ pub fn redact_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Nombre de cookie válido (token RFC 6265 sin `=`); otro nombre se enmascara entero (fail-closed).
+/// Valid cookie name (RFC 6265 token without `=`); any other name is masked whole (fail-closed).
 pub(crate) fn is_cookie_name(n: &str) -> bool {
     !n.is_empty()
         && n.bytes()
             .all(|c| c.is_ascii_graphic() && !b"()<>@,;:\\\"/[]?={}".contains(&c))
 }
 
-/// Valor de atributo de vocabulario cerrado (el único que sale en claro).
+/// Closed-vocabulary attribute value (the only one that comes out in clear).
 fn attr_value_ok(attr: &str, v: &str) -> bool {
     match attr {
         "samesite" => ["strict", "lax", "none"]
@@ -118,9 +118,9 @@ fn attr_value_ok(attr: &str, v: &str) -> bool {
     }
 }
 
-/// `Set-Cookie` con nombre y atributos de vocabulario cerrado en claro; todo lo demás (valor de la
-/// cookie, `Path`/`Domain`/`Expires`, segmentos desconocidos) sale como `[REDACTED]`.
-/// Parte por `;` sin tratar comillas ni comas, como el navegador: un segmento raro se enmascara.
+/// `Set-Cookie` with name and closed-vocabulary attributes in clear; everything else (cookie
+/// value, `Path`/`Domain`/`Expires`, unknown segments) comes out as `[REDACTED]`.
+/// Splits on `;` without handling quotes or commas, like the browser: an odd segment is masked.
 fn mask_set_cookie(v: &str) -> String {
     let mut parts = v.split(';').map(str::trim);
     let first = match parts.next().and_then(|s| s.split_once('=')) {
@@ -138,7 +138,7 @@ fn mask_set_cookie(v: &str) -> String {
             }
             Some((k, val)) => {
                 let attr = k.trim().to_ascii_lowercase();
-                // RFC 6265 §5.2.5-5.2.6: el navegador ignora el valor de un flag; sale solo el nombre.
+                // RFC 6265 5.2.5-5.2.6: the browser ignores a flag's value; only the name comes out.
                 if ["secure", "httponly", "partitioned"].contains(&attr.as_str()) {
                     k.trim().to_string()
                 } else if ["path", "domain", "expires"].contains(&attr.as_str()) {
@@ -162,14 +162,14 @@ fn is_url_end(c: u8) -> bool {
     c.is_ascii_whitespace() || b">\"',".contains(&c)
 }
 
-/// Cuántas veces se vuelve a escanear el valor de un par como URL (`?next=/cb?code=S`).
-/// ponytail: tope fijo; más allá del tercer nivel el valor pasa tal cual (o se desbordaría la pila
-/// con una entrada hostil). Mejora: iterar con una pila explícita.
+/// How many times the value of a pair is rescanned as a URL (`?next=/cb?code=S`).
+/// ponytail: fixed cap; beyond the third level the value passes as is (otherwise the stack would
+/// overflow on hostile input). Improvement: iterate with an explicit stack.
 const MAX_URL_NESTING: usize = 3;
 
-/// Enmascara en todo el texto el userinfo (`u:p@host`), los pares de cada query (`?`) y los
-/// pares de cada fragmento (`#`, solo si tiene `=`), también dentro del valor de un par. Una ruta
-/// que no es URL queda intacta.
+/// Masks across the whole text the userinfo (`u:p@host`), the pairs of each query (`?`) and the
+/// pairs of each fragment (`#`, only if it has `=`), also inside a pair's value. A path
+/// that is not a URL is left intact.
 pub fn redact_urls(text: &str) -> String {
     let clean = strip_ansi_keeping_cr(text);
     redact_urls_at(&clean, 0)
@@ -200,7 +200,7 @@ fn redact_urls_at(text: &str, depth: usize) -> String {
             let seg = &text[i + 1..i + 1 + n];
             if b[i] == b'?' || seg.contains('=') {
                 out.push_str(&text[last..=i]);
-                // Un prefijo con `=` no es ruta: son pares (`#code=S1&x=1?y=2`).
+                // A prefix with `=` is not a path: they are pairs (`#code=S1&x=1?y=2`).
                 match seg
                     .split_once('?')
                     .filter(|(route, _)| b[i] == b'#' && !route.contains('='))
@@ -229,8 +229,8 @@ fn mask_url_pairs(pairs: &str, depth: usize) -> String {
             match pair.split_once('=') {
                 Some((k, _)) if is_url_sensitive(k) => format!("{k}={MASK}{sep}"),
                 Some((k, v)) if depth < MAX_URL_NESTING => {
-                    // Una URL anidada codificada (`next=https%3A%2F%2F..%3Fcode%3DS`) o un secreto
-                    // codificado dentro del valor: el valor entero sale enmascarado.
+                    // An encoded nested URL (`next=https%3A%2F%2F..%3Fcode%3DS`) or a secret
+                    // encoded inside the value: the whole value comes out masked.
                     let decoded = pct_decode(v);
                     if decoded != v
                         && (redact_urls_at(&decoded, depth + 1) != decoded
@@ -247,7 +247,7 @@ fn mask_url_pairs(pairs: &str, depth: usize) -> String {
         .collect()
 }
 
-/// Enmascara por pares `clave=valor` separados por `&` cuando la clave es sensible.
+/// Masks `key=value` pairs separated by `&` when the key is sensitive.
 fn mask_pairs(pairs: &str) -> String {
     let masked: Vec<String> = pairs
         .split('&')
@@ -259,7 +259,7 @@ fn mask_pairs(pairs: &str) -> String {
     masked.join("&")
 }
 
-/// `a=b&c=d`: todos los pares con `=` y clave no vacía de caracteres de formulario.
+/// `a=b&c=d`: all pairs with `=` and a non-empty key of form characters.
 fn looks_form_encoded(body: &str) -> bool {
     let t = body.trim();
     !t.is_empty()
@@ -273,12 +273,12 @@ fn looks_form_encoded(body: &str) -> bool {
         })
 }
 
-/// Redacta un body de respuesta: JSON por claves, form-encoded por pares y, en todos los casos,
-/// los patrones de alta confianza en el texto libre (`mask_secrets`).
+/// Redacts a response body: JSON by keys, form-encoded by pairs and, in every case,
+/// the high-confidence patterns in free text (`mask_secrets`).
 ///
-/// Límite: mejor esfuerzo. Solo cubre los vectores listados en `mask_secrets` y las claves
-/// sensibles de `PATTERNS`; un secreto emitido por el target con otro formato (HTML con una
-/// cookie reflejada, token opaco sin prefijo, hex/base64 suelto) pasa intacto.
+/// Limit: best effort. Only covers the vectors listed in `mask_secrets` and the sensitive
+/// keys of `PATTERNS`; a secret emitted by the target in another format (HTML with a
+/// reflected cookie, opaque token without prefix, loose hex/base64) passes intact.
 pub fn redact_body(body: &str) -> String {
     if let Ok(mut value) = serde_json::from_str::<Value>(body) {
         mask_json(&mut value);
@@ -300,7 +300,7 @@ fn is_b64url(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'-' || c == b'_'
 }
 
-/// Longitud del tramo inicial de `b` que cumple `pred`.
+/// Length of the leading run of `b` that satisfies `pred`.
 fn run(b: &[u8], pred: impl Fn(u8) -> bool) -> usize {
     b.iter().take_while(|&&c| pred(c)).count()
 }
@@ -316,7 +316,7 @@ fn b64_val(c: u8) -> Option<u32> {
     }
 }
 
-/// Base64 estándar con relleno; `None` si no es válido.
+/// Standard base64 with padding; `None` if not valid.
 fn b64_decode(s: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() / 4 * 3);
     for chunk in s.chunks(4) {
@@ -330,8 +330,8 @@ fn b64_decode(s: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// `Basic <b64>`: base64 de >= 8 caracteres, múltiplo de 4, que decodifica a UTF-8 sin controles
-/// con `:` (usuario:clave). Devuelve el largo de `Basic ` + el tramo.
+/// `Basic <b64>`: base64 of >= 8 characters, multiple of 4, that decodes to UTF-8 without controls
+/// containing `:` (user:password). Returns the length of `Basic ` + the run.
 fn basic_len(b: &[u8]) -> Option<usize> {
     if b.len() < 6 || !b[..5].eq_ignore_ascii_case(b"basic") || !matches!(b[5], b' ' | b'\t') {
         return None;
@@ -347,26 +347,26 @@ fn basic_len(b: &[u8]) -> Option<usize> {
     ok.then_some(ws + total)
 }
 
-/// Solo las dos claves de RFC 1421, no un `Clave: valor` genérico (evita tragarse cabeceras HTTP o prosa).
+/// Only the two RFC 1421 keys, not a generic `Key: value` (avoids swallowing HTTP headers or prose).
 fn is_rfc1421_header(t: &[u8]) -> bool {
-    // Sin `-----`: un marcador BEGIN dentro de una línea saltada se reescanearía todo el resto (O(N^2)).
+    // Without `-----`: a BEGIN marker inside a skipped line would rescan the whole rest (O(N^2)).
     !t.windows(5).any(|w| w == b"-----")
         && [b"proc-type:".as_slice(), b"dek-info:"]
             .iter()
             .any(|k| t.len() >= k.len() && t[..k.len()].eq_ignore_ascii_case(k))
 }
 
-/// Largo del tramo que sigue a la cabecera PEM: el resto vacío de su línea y las líneas de base64 sin
-/// espacios (sin incluir el salto final). Las líneas en blanco se saltan sin sumarse, así que las finales
-/// no entran en la máscara; una línea `-----...` o con texto no base64 corta, para no tragarse el body.
-/// Las cabeceras RFC 1421 del PEM legado (`Proc-Type:`, `DEK-Info:`) se saltan igual que las líneas en
-/// blanco; si no sigue material, quedan visibles (no son secretas).
+/// Length of the run that follows the PEM header: the empty rest of its line and the base64 lines without
+/// spaces (not including the final newline). Blank lines are skipped without being counted, so trailing ones
+/// stay out of the mask; a `-----...` line or one with non-base64 text stops it, so as not to swallow the body.
+/// The RFC 1421 headers of legacy PEM (`Proc-Type:`, `DEK-Info:`) are skipped the same as blank
+/// lines; if no material follows, they stay visible (they are not secret).
 fn pem_material_len(b: &[u8]) -> usize {
     let (mut end, mut pos) = (0, 0);
     for (n, line) in b.split(|&c| c == b'\n').enumerate() {
         let t = line.trim_ascii();
         if n > 0 && (t.is_empty() || is_rfc1421_header(t)) {
-            // En blanco o cabecera RFC 1421 tras la cabecera PEM: se salta sin avanzar `end`.
+            // Blank or RFC 1421 header after the PEM header: skipped without advancing `end`.
             pos += line.len() + 1;
             continue;
         }
@@ -386,7 +386,7 @@ fn pem_material_len(b: &[u8]) -> usize {
     end
 }
 
-/// Largo del secreto que empieza en `b[0]`, si hay un patrón de alta confianza.
+/// Length of the secret starting at `b[0]`, if there is a high-confidence pattern.
 fn secret_len(b: &[u8]) -> Option<usize> {
     if let Some(n) = basic_len(b) {
         return Some(n);
@@ -416,14 +416,16 @@ fn secret_len(b: &[u8]) -> Option<usize> {
     }
     if b.starts_with(b"-----BEGIN ") {
         const TAIL: &[u8] = b"PRIVATE KEY-----";
-        let find = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).position(|w| w == needle);
+        let find = |haystack: &[u8], needle: &[u8]| {
+            haystack.windows(needle.len()).position(|w| w == needle)
+        };
         let head = find(&b[11..b.len().min(11 + 40)], TAIL)?;
         let body = 11 + head + TAIL.len();
-        // ponytail: el cierre se busca en 16 KiB (una RSA-8192 en PEM pesa ~6,5 KiB); sin tope, N cabeceras
-        // seguidas costaban O(N^2). Más allá cae a la rama sin cierre, que sigue enmascarando el material.
-        // Las cabeceras `Proc-Type:`/`DEK-Info:` del PEM legado se saltan en `pem_material_len`.
+        // ponytail: the closing marker is searched within 16 KiB (an RSA-8192 in PEM weighs ~6.5 KiB); without a cap, N headers
+        // in a row cost O(N^2). Beyond it falls to the no-closing branch, which still masks the material.
+        // The `Proc-Type:`/`DEK-Info:` headers of legacy PEM are skipped in `pem_material_len`.
         if let Some(end) = find(&b[body..b.len().min(body + 16 * 1024)], b"-----END ") {
-            // Cierre correcto: `-----END <TIPO> PRIVATE KEY-----`, con el tipo acotado como en la cabecera.
+            // Correct closing: `-----END <TYPE> PRIVATE KEY-----`, with the type bounded as in the header.
             let after = body + end + 9;
             let kind = run(&b[after..b.len().min(after + 40)], |c| {
                 c.is_ascii_uppercase() || c == b' '
@@ -434,28 +436,28 @@ fn secret_len(b: &[u8]) -> Option<usize> {
                 return Some(after + kind + 5);
             }
         }
-        // Sin cierre correcto: la cabecera y las líneas de material base64 que la siguen.
+        // Without a correct closing: the header and the base64 material lines that follow it.
         return Some(body + pem_material_len(&b[body..]));
     }
     None
 }
 
-/// Coincidencia de una clave de `KV_KEYS`, con o sin comillas simples/dobles.
-/// Devuelve el largo consumido por la clave y sus comillas.
+/// Match of a `KV_KEYS` key, with or without single/double quotes.
+/// Returns the length consumed by the key and its quotes.
 fn match_kv_key(b: &[u8], prev: Option<u8>) -> Option<usize> {
     if prev.is_some_and(|p| p.is_ascii_alphanumeric() || p == b'_' || p == b'-') {
         return None;
     }
     for &key in &KV_KEYS {
         let kb = key.as_bytes();
-        // Caso con comilla: "clave" o 'clave'
+        // Quoted case: "key" or 'key'
         if (b.starts_with(b"\"") || b.starts_with(b"'")) && b.len() >= kb.len() + 2 {
             let q = b[0];
             if b[1..1 + kb.len()].eq_ignore_ascii_case(kb) && b[1 + kb.len()] == q {
                 return Some(1 + kb.len() + 1);
             }
         }
-        // Caso sin comilla: clave (requiere límite de palabra)
+        // Unquoted case: key (requires a word boundary)
         if b.len() >= kb.len() && b[..kb.len()].eq_ignore_ascii_case(kb) {
             let next = b.get(kb.len()).copied();
             if next.is_none_or(|c| !c.is_ascii_alphanumeric() && c != b'_' && c != b'-') {
@@ -466,8 +468,8 @@ fn match_kv_key(b: &[u8], prev: Option<u8>) -> Option<usize> {
     None
 }
 
-/// Patrones que conservan su etiqueta: `cookie:`/`set-cookie:` al inicio de línea (resto de la línea) y
-/// `clave=valor` o `"clave": "valor"` de `KV_KEYS`. Devuelve (bytes que se conservan, fin del tramo a enmascarar).
+/// Patterns that keep their label: `cookie:`/`set-cookie:` at line start (rest of the line) and
+/// `key=value` or `"key": "value"` from `KV_KEYS`. Returns (bytes kept, end of the run to mask).
 fn labeled(b: &[u8], before: &[u8]) -> Option<(usize, usize)> {
     let prev = before.last().copied();
     if prev.is_some_and(|p| p.is_ascii_alphanumeric()) {
@@ -477,7 +479,7 @@ fn labeled(b: &[u8], before: &[u8]) -> Option<(usize, usize)> {
         .into_iter()
         .find(|l| b.len() > l.len() && b[..l.len()].eq_ignore_ascii_case(l));
     if let Some(label) = label {
-        // Solo al inicio de línea (espacios opcionales antes).
+        // Only at line start (optional spaces before).
         let blanks = before
             .iter()
             .rev()
@@ -523,9 +525,9 @@ fn labeled(b: &[u8], before: &[u8]) -> Option<(usize, usize)> {
 
     let start = keep;
     let end = if let Some(q) = quote {
-        // Con comilla: consumir hasta la comilla de cierre homóloga o fin de línea (\n, \r),
-        // respetando escapes como `\"`. Si la comilla no cierra antes del fin de línea,
-        // enmascara toda la línea para no dejar bytes del secreto en claro.
+        // Quoted: consume up to the matching closing quote or end of line (\n, \r),
+        // honoring escapes like `\"`. If the quote does not close before the end of line,
+        // mask the whole line so no bytes of the secret are left in clear.
         let rest = &b[start..];
         let mut idx = 0;
         while idx < rest.len() {
@@ -548,7 +550,7 @@ fn labeled(b: &[u8], before: &[u8]) -> Option<(usize, usize)> {
         }
         start + idx
     } else {
-        // Sin comilla: hasta whitespace, fin de línea o delimitadores &;,"'
+        // Unquoted: up to whitespace, end of line or the delimiters &;,"'
         let rest = &b[start..];
         let len = run(rest, |c| {
             !c.is_ascii_whitespace() && !b"&;,\"'".contains(&c)
@@ -559,9 +561,9 @@ fn labeled(b: &[u8], before: &[u8]) -> Option<(usize, usize)> {
     (end > start).then_some((keep, end))
 }
 
-/// Reemplaza por `[REDACTED]` `Bearer <token>`, `Basic <b64>`, JWT (`eyJ..`), `AKIA` + 16 y
-/// bloques `-----BEGIN ... PRIVATE KEY-----`; y el valor de `cookie:` y de `clave=valor`
-/// (lista `KV_KEYS`). Matchers manuales, sin la crate `regex`.
+/// Replaces with `[REDACTED]` `Bearer <token>`, `Basic <b64>`, JWT (`eyJ..`), `AKIA` + 16 and
+/// `-----BEGIN ... PRIVATE KEY-----` blocks; and the value of `cookie:` and of `key=value`
+/// (`KV_KEYS` list). Manual matchers, without the `regex` crate.
 pub(crate) fn mask_secrets(text: &str) -> String {
     scan_secrets(&redact_urls(text))
 }
@@ -573,7 +575,7 @@ fn scan_secrets(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let (mut i, mut last) = (0, 0);
     while i < b.len() {
-        // `-`/`_` no abren un JWT: evita re-recorrer el mismo tramo base64url en cada `eyJ`.
+        // `-`/`_` do not open a JWT: avoids rescanning the same base64url run at every `eyJ`.
         let jwt_blocked = i > 0 && matches!(b[i - 1], b'-' | b'_') && b[i..].starts_with(b"eyJ");
         let boundary = (i == 0 || !b[i - 1].is_ascii_alphanumeric()) && !jwt_blocked;
         if let Some(n) = boundary.then(|| secret_len(&b[i..])).flatten() {
@@ -657,7 +659,7 @@ fn skip_escape(it: &mut Peekable<Chars<'_>>) {
             skip_string(it);
         }
         _ => {
-            // ESC de intermedios (p. ej. ESC ( B) seguido de un byte final.
+            // Intermediate ESC (e.g. ESC ( B) followed by a final byte.
             while matches!(it.peek().copied(), Some(' '..='/')) {
                 it.next();
             }
@@ -666,7 +668,7 @@ fn skip_escape(it: &mut Peekable<Chars<'_>>) {
     }
 }
 
-/// CSI: parámetros e intermedios (0x20-0x3F), luego un byte final (0x40-0x7E).
+/// CSI: parameters and intermediates (0x20-0x3F), then a final byte (0x40-0x7E).
 fn skip_csi(it: &mut Peekable<Chars<'_>>) {
     while matches!(it.peek().copied(), Some(' '..='?')) {
         it.next();
@@ -676,7 +678,7 @@ fn skip_csi(it: &mut Peekable<Chars<'_>>) {
     }
 }
 
-/// OSC, DCS, SOS, PM, APC: termina en BEL, ST (ESC \) o el C1 ST (U+009C).
+/// OSC, DCS, SOS, PM, APC: ends at BEL, ST (ESC \) or the C1 ST (U+009C).
 fn skip_string(it: &mut Peekable<Chars<'_>>) {
     while let Some(c) = it.next() {
         match c {
@@ -707,7 +709,7 @@ mod tests {
     #[test]
     fn set_cookie_keeps_name_and_closed_vocabulary() {
         assert_eq!(
-            sc("sid=SECRETO; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=60; Priority=High; Partitioned"),
+            sc("sid=SECRET; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=60; Priority=High; Partitioned"),
             format!("sid={MASK}; Path={MASK}; HttpOnly; Secure; SameSite=Lax; Max-Age=60; Priority=High; Partitioned")
         );
         assert_eq!(
@@ -720,40 +722,40 @@ mod tests {
 
     #[test]
     fn set_cookie_flag_with_value_keeps_only_the_name() {
-        let out = mask_set_cookie("a=1; HttpOnly=SECRETO; Secure=SECRETO; Partitioned=SECRETO");
+        let out = mask_set_cookie("a=1; HttpOnly=SECRET; Secure=SECRET; Partitioned=SECRET");
         assert_eq!(out, format!("a={MASK}; HttpOnly; Secure; Partitioned"));
     }
 
     #[test]
     fn set_cookie_canaries_never_leak() {
         for (raw, canary) in [
-            ("a=SECRETO; Path=/", "SECRETO"),
-            ("a;b=SECRETO", "SECRETO"),
-            ("a=1; x\"y;z\"SECRETO", "SECRETO"),
-            ("a=b=SECRETO", "SECRETO"),
-            ("a=\"SECRETO; Secure", "SECRETO"),
-            ("a=1; b=SECRETO; HttpOnly", "SECRETO"),
-            ("a=1; HttpOnly=SECRETO", "SECRETO"),
-            ("a=1; Secure=SECRETO", "SECRETO"),
-            ("a=1; SECRETO-HttpOnly", "SECRETO"),
-            ("a=1; Path=/, b=SECRETO", "SECRETO"),
+            ("a=SECRET; Path=/", "SECRET"),
+            ("a;b=SECRET", "SECRET"),
+            ("a=1; x\"y;z\"SECRET", "SECRET"),
+            ("a=b=SECRET", "SECRET"),
+            ("a=\"SECRET; Secure", "SECRET"),
+            ("a=1; b=SECRET; HttpOnly", "SECRET"),
+            ("a=1; HttpOnly=SECRET", "SECRET"),
+            ("a=1; Secure=SECRET", "SECRET"),
+            ("a=1; SECRET-HttpOnly", "SECRET"),
+            ("a=1; Path=/, b=SECRET", "SECRET"),
             (
-                "a=1; Expires=Thu, 01 Jan 2030 00:00:00 GMT, b=SECRETO",
-                "SECRETO",
+                "a=1; Expires=Thu, 01 Jan 2030 00:00:00 GMT, b=SECRET",
+                "SECRET",
             ),
-            ("a=1; Path=/reset/SECRETO", "SECRETO"),
-            ("a=1; Domain=SECRETO.test", "SECRETO"),
-            ("a=1; SameSite=Lax, b=SECRETO", "SECRETO"),
-            ("a=1; Max-Age=60SECRETO", "SECRETO"),
-            ("a=1; Priority=SECRETO", "SECRETO"),
-            ("a b=SECRETO", "SECRETO"),
-            ("a=1, b=SECRETO; Secure", "SECRETO"),
+            ("a=1; Path=/reset/SECRET", "SECRET"),
+            ("a=1; Domain=SECRET.test", "SECRET"),
+            ("a=1; SameSite=Lax, b=SECRET", "SECRET"),
+            ("a=1; Max-Age=60SECRET", "SECRET"),
+            ("a=1; Priority=SECRET", "SECRET"),
+            ("a b=SECRET", "SECRET"),
+            ("a=1, b=SECRET; Secure", "SECRET"),
         ] {
             assert!(!sc(raw).contains(canary), "header {raw:?} -> {}", sc(raw));
             let body = redact_body(&format!(
                 "HTTP/1.1 200
 Set-Cookie: {raw}
-fin"
+end"
             ));
             assert!(!body.contains(canary), "body {raw:?} -> {body}");
         }
@@ -761,7 +763,7 @@ fin"
 
     #[test]
     fn set_cookie_final_secret_scan_masks_a_jwt_shaped_name() {
-        // El nombre pasa la regla de token RFC; solo el scan final lo reconoce como JWT.
+        // The name passes the RFC token rule; only the final scan recognizes it as a JWT.
         let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl";
         assert!(!sc(&format!("{jwt}=x; Secure")).contains("eyJzdWIi"));
         let body = redact_body(&format!(
@@ -847,7 +849,7 @@ y"
 
     #[test]
     fn redact_body_passes_non_json_through() {
-        let body = "texto plano sin claves: x=1";
+        let body = "plain text without keys: x=1";
         assert_eq!(redact_body(body), body);
     }
 
@@ -875,8 +877,8 @@ y"
             format!("https://a.test/cb#access_token={MASK}&state=1")
         );
         assert_eq!(
-            redact_urls("https://a.test/doc#seccion-2"),
-            "https://a.test/doc#seccion-2"
+            redact_urls("https://a.test/doc#section-2"),
+            "https://a.test/doc#section-2"
         );
     }
 
@@ -971,8 +973,8 @@ y"
     #[test]
     fn mask_secrets_strict_key_value_list() {
         assert_eq!(
-            redact_body("hola token=abc fin"),
-            format!("hola token={MASK} fin")
+            redact_body("hello token=abc end"),
+            format!("hello token={MASK} end")
         );
         assert_eq!(
             redact_body("id 1 api_key=KEY;ok y password='hunter2'&x=1"),
@@ -994,7 +996,7 @@ y"
 
     #[test]
     fn strip_ansi_removes_csi_osc_and_st() {
-        let raw = "\u{1b}[31mred\u{1b}[0m \u{1b}]0;titulo\u{7}ok \u{1b}]8;;http://x\u{1b}\\link\u{1b}]8;;\u{1b}\\";
+        let raw = "\u{1b}[31mred\u{1b}[0m \u{1b}]0;title\u{7}ok \u{1b}]8;;http://x\u{1b}\\link\u{1b}]8;;\u{1b}\\";
         assert_eq!(strip_ansi(raw), "red ok link");
     }
 
@@ -1004,8 +1006,8 @@ y"
     }
 
     #[test]
-    fn redact_query_decodifica_porcentajes_en_el_nombre() {
-        let out = redact_urls("http://x/?sess%69on=SECRETO&a=1");
+    fn redact_query_decodes_percent_escapes_in_the_name() {
+        let out = redact_urls("http://x/?sess%69on=SECRET&a=1");
         assert_eq!(out, format!("http://x/?sess%69on={MASK}&a=1"));
     }
 
@@ -1024,8 +1026,8 @@ abc123
 
     #[test]
     fn redact_body_masks_bearer_in_free_text() {
-        let out = redact_body(&format!("ok. Authorization: Bearer {SECRET} fin"));
-        assert_eq!(out, format!("ok. Authorization: {MASK} fin"));
+        let out = redact_body(&format!("ok. Authorization: Bearer {SECRET} end"));
+        assert_eq!(out, format!("ok. Authorization: {MASK} end"));
     }
 
     #[test]
@@ -1048,8 +1050,8 @@ abc123
     #[test]
     fn redact_body_masks_yaml_colon_and_quotes_with_spaces() {
         assert_eq!(
-            redact_body("password: \"secret with spaces\" fin"),
-            format!("password: \"{MASK}\" fin")
+            redact_body("password: \"secret with spaces\" end"),
+            format!("password: \"{MASK}\" end")
         );
         assert_eq!(
             redact_body("session_id: my_session_value\nuser: ana"),
@@ -1063,25 +1065,25 @@ abc123
             redact_body("data: password='hello world 123'&other=1"),
             format!("data: password='{MASK}'&other=1")
         );
-        // Comillas escapadas dentro del valor:
+        // Escaped quotes inside the value:
         assert_eq!(
             mask_secrets(r#"{"password": "pa\"ss word", "next": 1}"#),
             format!(r#"{{"password": "{MASK}", "next": 1}}"#)
         );
-        // Negativos de límite de palabra en texto libre:
-        assert_eq!(redact_body("campo mypassword=123"), "campo mypassword=123");
+        // Word-boundary negatives in free text:
+        assert_eq!(redact_body("field mypassword=123"), "field mypassword=123");
         assert_eq!(redact_body("xpassword: 123"), "xpassword: 123");
     }
 
     #[test]
     fn redact_body_handles_long_and_unclosed_quotes_without_leaks() {
-        // Secreto largo con comilla cerrada: todo el secreto queda enmascarado
-        let long_secret = format!("info: password=\"{}\" fin", "X".repeat(1000));
+        // Long secret with a closed quote: the whole secret is masked
+        let long_secret = format!("info: password=\"{}\" end", "X".repeat(1000));
         let redacted = redact_body(&long_secret);
-        assert_eq!(redacted, format!("info: password=\"{MASK}\" fin"));
+        assert_eq!(redacted, format!("info: password=\"{MASK}\" end"));
         assert!(!redacted.contains('X'));
 
-        // Secreto sin comilla de cierre en una línea: se enmascara hasta el fin de línea
+        // Secret without a closing quote on a line: masked up to the end of the line
         let unclosed = format!("info: password=\"{}\nnext_line=ok", "B".repeat(1000));
         let redacted_unclosed = redact_body(&unclosed);
         assert_eq!(
@@ -1094,16 +1096,16 @@ abc123
     #[test]
     fn redact_body_masks_private_key_block() {
         let out = redact_body(&format!(
-            "antes
+            "before
 {PEM}
-despues"
+after"
         ));
         assert_eq!(
             out,
             format!(
-                "antes
+                "before
 {MASK}
-despues"
+after"
             )
         );
         let json = redact_body(&format!(r#"{{"k":"{PEM}"}}"#));
@@ -1120,14 +1122,14 @@ MIIE",
         let out = redact_body(
             "x -----BEGIN PRIVATE KEY-----
 MIIE
-despues de la clave",
+after the key",
         );
-        assert_eq!(out, format!("x {MASK}\ndespues de la clave"));
+        assert_eq!(out, format!("x {MASK}\nafter the key"));
     }
 
     #[test]
     fn redact_body_keeps_harmless_text_and_unicode() {
-        let body = "Bearer corto, eyJ sin puntos, año ñ AKIA";
+        let body = "Bearer short, eyJ no dots, naïve ß AKIA";
         assert_eq!(redact_body(body), body);
     }
 
@@ -1173,8 +1175,8 @@ despues de la clave",
 
     #[test]
     fn redact_urls_masks_percent_encoded_nested_url_with_secret() {
-        let out = redact_urls("/login?next=https%3A%2F%2Fh.test%2Fcb%3Fcode%3DSECRETO1");
-        assert!(!out.contains("SECRETO1"), "{out}");
+        let out = redact_urls("/login?next=https%3A%2F%2Fh.test%2Fcb%3Fcode%3DSECRET1");
+        assert!(!out.contains("SECRET1"), "{out}");
         assert_eq!(redact_urls("/login?next=%2Fhome"), "/login?next=%2Fhome");
     }
 
@@ -1182,11 +1184,11 @@ despues de la clave",
     fn mask_secrets_cookie_only_at_line_start() {
         let js = "var o={cookie:document.cookie,a:1};function f(){}";
         assert_eq!(redact_body(js), js);
-        let html = "<p>Politica de cookie: usamos cookies</p><script>alert(1)</script>";
+        let html = "<p>Cookie policy: we use cookies</p><script>alert(1)</script>";
         assert_eq!(redact_body(html), html);
         assert_eq!(
-            redact_body("ok\n  Set-Cookie: sid=S; Path=/\nfin"),
-            format!("ok\n  Set-Cookie: sid={MASK}; Path={MASK}\nfin")
+            redact_body("ok\n  Set-Cookie: sid=S; Path=/\nend"),
+            format!("ok\n  Set-Cookie: sid={MASK}; Path={MASK}\nend")
         );
     }
 
@@ -1264,18 +1266,18 @@ despues de la clave",
         assert_eq!(redact_body("Basic YW5hOmNvbnRyYXNlw7Fh"), MASK);
     }
 
-    /// Corre `f` en un hilo: un bucle infinito se vuelve fallo del test en vez de colgar la suite.
+    /// Runs `f` on a thread: an infinite loop becomes a test failure instead of hanging the suite.
     fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(f());
         });
         rx.recv_timeout(std::time::Duration::from_secs(10))
-            .expect("la redacción no terminó en 10 s")
+            .expect("redaction did not finish in 10 s")
     }
 
     #[test]
-    fn pct_decode_decodifica_solo_secuencias_completas() {
+    fn pct_decode_decodes_only_complete_sequences() {
         assert_eq!(pct_decode("sess%69on"), "session");
         assert_eq!(pct_decode("%41"), "A");
         assert_eq!(pct_decode("abcdef%41"), "abcdefA");
@@ -1286,7 +1288,7 @@ despues de la clave",
     }
 
     #[test]
-    fn redact_urls_userinfo_solo_tras_un_inicio_de_url() {
+    fn redact_urls_userinfo_only_after_a_url_start() {
         assert_eq!(
             redact_urls("go //u:p@h.test/x"),
             format!("go //{MASK}@h.test/x")
@@ -1304,7 +1306,7 @@ despues de la clave",
     }
 
     #[test]
-    fn redact_urls_la_query_termina_en_el_fragmento_que_sigue() {
+    fn redact_urls_query_ends_at_the_following_fragment() {
         assert_eq!(
             redact_urls("https://a.test/p?x=1#access_token=S"),
             format!("https://a.test/p?x=1#access_token={MASK}")
@@ -1316,25 +1318,25 @@ despues de la clave",
     }
 
     #[test]
-    fn redact_urls_recorre_valores_anidados_de_la_query() {
-        // #24: el valor de un par es otra URL; se vuelve a escanear.
+    fn redact_urls_walks_nested_query_values() {
+        // The value of a pair is another URL; it is rescanned.
         assert_eq!(
             redact_urls("https://app/cb?next=https://u:p@h/x"),
             format!("https://app/cb?next=https://{MASK}@h/x")
         );
         assert_eq!(
-            redact_urls("https://app/cb?next=/cb?code=SECRETO123"),
+            redact_urls("https://app/cb?next=/cb?code=SECRET123"),
             format!("https://app/cb?next=/cb?code={MASK}")
         );
         assert_eq!(
-            redact_urls("https://app/cb?next=/cb?code=SECRETO123&page=2"),
+            redact_urls("https://app/cb?next=/cb?code=SECRET123&page=2"),
             format!("https://app/cb?next=/cb?code={MASK}&page=2")
         );
         assert_eq!(
             redact_urls("/login?next=https://u:S@b.test/&x=1"),
             format!("/login?next=https://{MASK}@b.test/&x=1")
         );
-        // Un valor sin URL queda intacto.
+        // A value without a URL is left intact.
         assert_eq!(
             redact_urls("https://app/cb?next=/home&x=1"),
             "https://app/cb?next=/home&x=1"
@@ -1342,11 +1344,11 @@ despues de la clave",
     }
 
     #[test]
-    fn redact_urls_el_anidamiento_tiene_tope_y_no_desborda_la_pila() {
+    fn redact_urls_nesting_is_capped_and_does_not_overflow_the_stack() {
         let text = format!("https://a.test/?{}", "a=?".repeat(100_000));
         let expected = text.clone();
         assert_eq!(within(move || redact_urls(&text)), expected);
-        // Dentro del tope sí se enmascara.
+        // Within the cap it is masked.
         assert_eq!(
             redact_urls("https://a.test/?a=?b=?c=?code=S"),
             format!("https://a.test/?a=?b=?c=?code={MASK}")
@@ -1354,16 +1356,16 @@ despues de la clave",
     }
 
     #[test]
-    fn redact_urls_no_se_cuelga_con_entradas_ordinarias() {
+    fn redact_urls_does_not_hang_on_ordinary_inputs() {
         for text in ["", "abc", "?", "#", "?a=1", "x?code=S", "//u:p@h", "a#b=c"] {
             let _ = within(move || redact_urls(text));
         }
     }
 
     #[test]
-    fn mask_secrets_no_se_cuelga_con_entradas_ordinarias() {
+    fn mask_secrets_does_not_hang_on_ordinary_inputs() {
         for text in [
-            "hola",
+            "hello",
             "Bearer abcdefghij",
             "token=abcdef",
             "cookie: a=1",
@@ -1377,14 +1379,14 @@ despues de la clave",
     }
 
     #[test]
-    fn redact_body_form_requiere_valores_sin_espacios() {
-        // Un valor con espacio no es form-encoded: cae al texto libre, que solo conoce `KV_KEYS`.
+    fn redact_body_form_requires_values_without_spaces() {
+        // A value with a space is not form-encoded: it falls to free text, which only knows `KV_KEYS`.
         assert_eq!(redact_body("a=1&session=x y"), "a=1&session=x y");
         assert_eq!(redact_body("a=1&session=xy"), format!("a=1&session={MASK}"));
     }
 
     #[test]
-    fn basic_enmascara_desde_8_caracteres_multiplo_de_4_con_dos_puntos() {
+    fn basic_masks_from_8_chars_multiple_of_4_with_colon() {
         for (raw, masked) in [
             ("Basic YTpiY2Rl", true),
             ("BASIC YTpiY2Rl", true),
@@ -1394,7 +1396,7 @@ despues de la clave",
             ("Basic YWJjZGVm", false),
             ("Basic YToBYmNk", false),
             ("Basic ", false),
-            // Un solo carácter base64 por grupo no decodifica.
+            // A single base64 character per group does not decode.
             ("Basic YTpiY", false),
         ] {
             let expected = if masked { MASK } else { raw };
@@ -1403,8 +1405,8 @@ despues de la clave",
     }
 
     #[test]
-    fn basic_decodifica_todos_los_simbolos_del_alfabeto_base64() {
-        // Dígito, `+` y `/` en el tramo: sin ellos el decodificado pierde el `:` y no se enmascara.
+    fn basic_decodes_every_symbol_of_the_base64_alphabet() {
+        // Digit, `+` and `/` in the run: without them the decoded text loses the `:` and is not masked.
         for raw in [
             "Basic QjphQXh6",
             "Basic OkI+Q0N4YTp+",
@@ -1416,7 +1418,7 @@ despues de la clave",
     }
 
     #[test]
-    fn bearer_exige_8_caracteres() {
+    fn bearer_requires_8_chars() {
         assert_eq!(redact_body("Bearer abcdefg"), "Bearer abcdefg");
         assert_eq!(redact_body("Bearer abcdefgh"), MASK);
         assert_eq!(redact_body("bearer abcdefgh."), MASK);
@@ -1425,7 +1427,7 @@ despues de la clave",
     }
 
     #[test]
-    fn jwt_exige_tres_tramos_y_un_limite_antes() {
+    fn jwt_requires_three_segments_and_a_boundary_before() {
         assert_eq!(redact_body(&format!("a {JWT} b")), format!("a {MASK} b"));
         assert_eq!(
             redact_body("eyJhbGciOiJIUzI1NiJ9..c2ln"),
@@ -1435,14 +1437,14 @@ despues de la clave",
             redact_body("eyJhbGciOiJIUzI1NiJ9.eyJzdWI"),
             "eyJhbGciOiJIUzI1NiJ9.eyJzdWI"
         );
-        // Tras `-` o `_` no abre un JWT (evita el recorrido cuadrático): comportamiento declarado.
+        // After `-` or `_` it does not open a JWT (avoids the quadratic scan): declared behavior.
         assert_eq!(redact_body(&format!("a-{JWT}")), format!("a-{JWT}"));
         assert_eq!(redact_body(&format!("a_{JWT}")), format!("a_{JWT}"));
         assert_eq!(redact_body(&format!("x{JWT}")), format!("x{JWT}"));
     }
 
     #[test]
-    fn clave_valor_en_texto_libre_enmascara_cada_clave_de_la_lista() {
+    fn key_value_in_free_text_masks_every_listed_key() {
         for key in [
             "password",
             "passwd",
@@ -1458,20 +1460,20 @@ despues de la clave",
             "jwt",
         ] {
             assert_eq!(
-                redact_body(&format!("x {key}=V4lor9 y")),
+                redact_body(&format!("x {key}=V4lue9 y")),
                 format!("x {key}={MASK} y"),
                 "{key}"
             );
             assert_eq!(
                 redact_body(&format!("x {}=V4lor9", key.to_ascii_uppercase())),
                 format!("x {}={MASK}", key.to_ascii_uppercase()),
-                "{key} en mayúsculas"
+                "{key} in uppercase"
             );
         }
     }
 
     #[test]
-    fn clave_valor_sin_valor_o_sin_igual_queda_intacto_y_no_entra_en_panico() {
+    fn key_value_without_value_or_equals_stays_intact_and_does_not_panic() {
         for text in [
             "pwd",
             "x password",
@@ -1479,23 +1481,23 @@ despues de la clave",
             "x token= y",
             "x token=&x=1",
             "cookie:",
-            "cookie:\nfin",
-            "Set-Cookie: \nfin",
+            "cookie:\nend",
+            "Set-Cookie: \nend",
         ] {
             assert_eq!(redact_body(text), text, "{text:?}");
         }
     }
 
     #[test]
-    fn clave_valor_con_comillas_y_espacio_inicial_dentro_de_ellas() {
-        // #25: el espacio inicial dentro de la comilla no esquiva la redacción.
+    fn key_value_with_quotes_and_leading_space_inside_them() {
+        // The leading space inside the quote does not dodge redaction.
         assert_eq!(
             redact_body(r#"token=" abcdefgh1234""#),
             format!(r#"token="{MASK}""#)
         );
         assert_eq!(
-            redact_body("password=' S' fin"),
-            format!("password='{MASK}' fin")
+            redact_body("password=' S' end"),
+            format!("password='{MASK}' end")
         );
         assert_eq!(
             redact_body(r#"x token="abc" y"#),
@@ -1506,17 +1508,17 @@ despues de la clave",
             format!(r#"{{"token":"{MASK}"}}"#)
         );
         assert_eq!(
-            redact_body("password=\"	S\" fin"),
-            format!("password=\"{MASK}\" fin")
+            redact_body("password=\"	S\" end"),
+            format!("password=\"{MASK}\" end")
         );
-        // Sin comilla, el espacio sigue cortando el valor.
+        // Without a quote, the space still cuts the value.
         assert_eq!(redact_body("token= abc"), "token= abc");
-        // Solo espacios dentro de la comilla: no hay valor.
+        // Only spaces inside the quote: there is no value.
         assert_eq!(redact_body(r#"token="  ""#), r#"token="  ""#);
     }
 
     #[test]
-    fn json_con_clave_sensible_enmascara_cualquier_tipo_de_valor() {
+    fn json_with_sensitive_key_masks_any_value_type() {
         for value in ["123", "true", "null", "[1,2]", r#"{"a":1}"#, r#""x""#] {
             assert_eq!(
                 redact_body(&format!(r#"{{"token":{value}}}"#)),
@@ -1527,8 +1529,8 @@ despues de la clave",
     }
 
     #[test]
-    fn pem_cabeceras_repetidas_sin_cierre_no_son_cuadraticas() {
-        // 256 KiB de cabeceras: sin tope en la búsqueda del cierre, cada una recorre todo el resto.
+    fn pem_repeated_headers_without_footer_are_not_quadratic() {
+        // 256 KiB of headers: without a cap on the closing search, each one scans the whole rest.
         let unit = "-----BEGIN PRIVATE KEY-----
 ";
         let n = 256 * 1024 / unit.len();
@@ -1545,87 +1547,87 @@ despues de la clave",
     }
 
     #[test]
-    fn pem_con_cierre_dentro_del_tope_se_enmascara_completa() {
+    fn pem_with_footer_within_the_cap_is_fully_masked() {
         let line = "A".repeat(64);
         let body = format!(
             "{line}
 "
         )
-        .repeat(100); // ~6,5 KiB, como una RSA-8192
+        .repeat(100); // ~6.5 KiB, like an RSA-8192
         let text = format!(
             "-----BEGIN PRIVATE KEY-----
 {body}-----END PRIVATE KEY-----
-resto"
+rest"
         );
         assert_eq!(
             redact_body(&text),
             format!(
                 "{MASK}
-resto"
+rest"
             )
         );
     }
 
     #[test]
-    fn pem_linea_en_blanco_tras_la_cabecera_no_interrumpe_el_material_sin_cierre() {
+    fn pem_blank_line_after_header_does_not_interrupt_material_without_footer() {
         let l = ["A".repeat(64), "B".repeat(64), "C".repeat(64)];
         let text = format!(
-            "-----BEGIN PRIVATE KEY-----\n\n{}\n{}\n{}\n\ntexto normal",
+            "-----BEGIN PRIVATE KEY-----\n\n{}\n{}\n{}\n\nplain text",
             l[0], l[1], l[2]
         );
-        assert_eq!(redact_body(&text), format!("{MASK}\n\ntexto normal"));
+        assert_eq!(redact_body(&text), format!("{MASK}\n\nplain text"));
     }
 
     #[test]
-    fn pem_material_tras_linea_en_blanco_con_cierre_fuera_del_tope_no_se_filtra() {
+    fn pem_material_after_blank_line_with_footer_beyond_the_cap_does_not_leak() {
         let material = format!("{}\n{}\n{}", "A".repeat(64), "B".repeat(64), "C".repeat(64));
-        let pad = "   \n".repeat(5000); // ~20 KiB: el END queda fuera de la ventana
+        let pad = "   \n".repeat(5000); // ~20 KiB: the END falls outside the window
         let text = format!(
-            "-----BEGIN PRIVATE KEY-----\n\n{material}\n{pad}-----END PRIVATE KEY-----\nresto"
+            "-----BEGIN PRIVATE KEY-----\n\n{material}\n{pad}-----END PRIVATE KEY-----\nrest"
         );
         assert_eq!(
             redact_body(&text),
-            format!("{MASK}\n{pad}-----END PRIVATE KEY-----\nresto")
+            format!("{MASK}\n{pad}-----END PRIVATE KEY-----\nrest")
         );
     }
 
-    const PEM_LEGADO: &str = "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,0123456789ABCDEF0123456789ABCDEF\n\n";
+    const PEM_LEGACY: &str = "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,0123456789ABCDEF0123456789ABCDEF\n\n";
 
     fn material_pem() -> String {
         format!("{}\n{}\n{}", "A".repeat(64), "B".repeat(64), "C".repeat(64))
     }
 
     #[test]
-    fn pem_legado_con_cabeceras_rfc1421_sin_cierre_no_filtra_el_material() {
-        let text = format!("{PEM_LEGADO}{}\n\ntexto normal", material_pem());
-        assert_eq!(redact_body(&text), format!("{MASK}\n\ntexto normal"));
+    fn pem_legacy_with_rfc1421_headers_without_footer_does_not_leak_material() {
+        let text = format!("{PEM_LEGACY}{}\n\nplain text", material_pem());
+        assert_eq!(redact_body(&text), format!("{MASK}\n\nplain text"));
     }
 
     #[test]
-    fn pem_legado_con_cabeceras_rfc1421_y_cierre_fuera_del_tope_no_filtra_el_material() {
-        let pad = "   \n".repeat(5000); // ~20 KiB: el END queda fuera de la ventana
+    fn pem_legacy_with_rfc1421_headers_and_footer_beyond_the_cap_does_not_leak_material() {
+        let pad = "   \n".repeat(5000); // ~20 KiB: the END falls outside the window
         let text = format!(
-            "{PEM_LEGADO}{}\n{pad}-----END RSA PRIVATE KEY-----\nresto",
+            "{PEM_LEGACY}{}\n{pad}-----END RSA PRIVATE KEY-----\nrest",
             material_pem()
         );
         assert_eq!(
             redact_body(&text),
-            format!("{MASK}\n{pad}-----END RSA PRIVATE KEY-----\nresto")
+            format!("{MASK}\n{pad}-----END RSA PRIVATE KEY-----\nrest")
         );
     }
 
     #[test]
-    fn pem_proc_type_seguido_de_prosa_no_enmascara_la_prosa() {
+    fn pem_proc_type_followed_by_prose_does_not_mask_the_prose() {
         assert_eq!(
             redact_body(
-                "-----BEGIN PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nEsto es prosa normal.\n"
+                "-----BEGIN PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nThis is normal prose.\n"
             ),
-            format!("{MASK}\nProc-Type: 4,ENCRYPTED\nEsto es prosa normal.\n")
+            format!("{MASK}\nProc-Type: 4,ENCRYPTED\nThis is normal prose.\n")
         );
     }
 
     #[test]
-    fn pem_otra_cabecera_con_forma_clave_valor_sigue_cortando() {
+    fn pem_other_key_value_header_still_cuts() {
         let m = "A".repeat(64);
         assert_eq!(
             redact_body(&format!(
@@ -1635,104 +1637,104 @@ resto"
         );
     }
 
-    /// ~256 KiB: cabecera PEM y N líneas `<clave> -----BEGIN ...` sin material ni cierre.
-    fn marcadores_en_cabeceras_rfc1421(clave: &str) -> (String, String) {
-        let unit = format!("{clave} -----BEGIN PRIVATE KEY-----\n");
+    /// ~256 KiB: PEM header and N lines `<key> -----BEGIN ...` with no material or closing.
+    fn markers_in_rfc1421_headers(key: &str) -> (String, String) {
+        let unit = format!("{key} -----BEGIN PRIVATE KEY-----\n");
         let n = 256 * 1024 / unit.len();
         let input = format!("-----BEGIN PRIVATE KEY-----\n{}", unit.repeat(n));
-        let expected = format!("{MASK}\n{}", format!("{clave} {MASK}\n").repeat(n));
+        let expected = format!("{MASK}\n{}", format!("{key} {MASK}\n").repeat(n));
         (input, expected)
     }
 
     #[test]
-    fn pem_proc_type_con_marcador_begin_en_su_valor_no_es_cuadratico() {
-        let (input, expected) = marcadores_en_cabeceras_rfc1421("Proc-Type:");
+    fn pem_proc_type_with_begin_marker_in_its_value_is_not_quadratic() {
+        let (input, expected) = markers_in_rfc1421_headers("Proc-Type:");
         assert_eq!(within(move || redact_body(&input)), expected);
     }
 
     #[test]
-    fn pem_dek_info_con_marcador_begin_en_su_valor_no_es_cuadratico() {
-        let (input, expected) = marcadores_en_cabeceras_rfc1421("DEK-Info:");
+    fn pem_dek_info_with_begin_marker_in_its_value_is_not_quadratic() {
+        let (input, expected) = markers_in_rfc1421_headers("DEK-Info:");
         assert_eq!(within(move || redact_body(&input)), expected);
     }
 
     #[test]
-    fn pem_prosa_tras_linea_en_blanco_no_se_enmascara() {
+    fn pem_prose_after_blank_line_is_not_masked() {
         assert_eq!(
-            redact_body("-----BEGIN PRIVATE KEY-----\n\nEsto es prosa normal.\n"),
-            format!("{MASK}\n\nEsto es prosa normal.\n")
+            redact_body("-----BEGIN PRIVATE KEY-----\n\nThis is normal prose.\n"),
+            format!("{MASK}\n\nThis is normal prose.\n")
         );
     }
 
     #[test]
-    fn pem_con_cierre_mas_alla_del_tope_enmascara_el_material() {
+    fn pem_with_footer_beyond_the_cap_masks_the_material() {
         let line = "A".repeat(64);
         let body = format!(
             "{line}
 "
         )
-        .repeat(300); // ~19 KiB, más que el tope de 16 KiB
+        .repeat(300); // ~19 KiB, more than the 16 KiB cap
         let text = format!(
             "-----BEGIN PRIVATE KEY-----
 {body}-----END PRIVATE KEY-----
-resto"
+rest"
         );
         assert_eq!(
             redact_body(&text),
             format!(
                 "{MASK}
 -----END PRIVATE KEY-----
-resto"
+rest"
             )
         );
     }
 
     #[test]
-    fn pem_con_cierre_correcto_enmascara_hasta_el_end_y_deja_el_texto_posterior() {
+    fn pem_with_correct_footer_masks_up_to_end_and_keeps_the_trailing_text() {
         assert_eq!(
             redact_body(
-                "k: -----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\ntexto posterior"
+                "k: -----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\ntext after"
             ),
-            format!("k: {MASK}\ntexto posterior")
+            format!("k: {MASK}\ntext after")
         );
         assert_eq!(
             redact_body(
-                "-----BEGIN EC PRIVATE KEY-----\r\nMIIE\r\n-----END EC PRIVATE KEY-----\r\nresto"
+                "-----BEGIN EC PRIVATE KEY-----\r\nMIIE\r\n-----END EC PRIVATE KEY-----\r\nrest"
             ),
-            format!("{MASK}\r\nresto")
+            format!("{MASK}\r\nrest")
         );
-        // Dos bloques: cada uno hasta su propio cierre.
+        // Two blocks: each up to its own closing.
         assert_eq!(
-            redact_body("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\nmedio\n-----BEGIN PRIVATE KEY-----\nBBBB\n-----END PRIVATE KEY-----\nfin"),
-            format!("{MASK}\nmedio\n{MASK}\nfin")
+            redact_body("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\nmiddle\n-----BEGIN PRIVATE KEY-----\nBBBB\n-----END PRIVATE KEY-----\nend"),
+            format!("{MASK}\nmiddle\n{MASK}\nend")
         );
     }
 
     #[test]
-    fn pem_con_end_de_otro_tipo_no_se_traga_el_resto_del_body() {
+    fn pem_with_end_of_another_type_does_not_swallow_the_rest_of_the_body() {
         assert_eq!(
-            redact_body("-----BEGIN PRIVATE KEY-----\nMIIE\nabc=\n-----END CERTIFICATE-----\nresto PRIVATE KEY----- fin"),
-            format!("{MASK}\n-----END CERTIFICATE-----\nresto PRIVATE KEY----- fin")
+            redact_body("-----BEGIN PRIVATE KEY-----\nMIIE\nabc=\n-----END CERTIFICATE-----\nrest PRIVATE KEY----- end"),
+            format!("{MASK}\n-----END CERTIFICATE-----\nrest PRIVATE KEY----- end")
         );
     }
 
     #[test]
-    fn pem_sin_cierre_enmascara_cabecera_y_material_base64_pero_no_el_texto_que_sigue() {
+    fn pem_without_footer_masks_header_and_base64_material_but_not_the_following_text() {
         assert_eq!(
-            redact_body("-----BEGIN PRIVATE KEY-----\nMIIE\nabc=\nluego un texto normal"),
-            format!("{MASK}\nluego un texto normal")
+            redact_body("-----BEGIN PRIVATE KEY-----\nMIIE\nabc=\nthen normal text"),
+            format!("{MASK}\nthen normal text")
         );
-        // Resto de la línea de cabecera que no es vacío: solo se enmascara la cabecera.
+        // Rest of the header line is not empty: only the header is masked.
         assert_eq!(
             redact_body("-----BEGIN PRIVATE KEY----- foo\nMIIE"),
             format!("{MASK} foo\nMIIE")
         );
-        // Una línea en blanco tras la cabecera no interrumpe el material (PEM legado y relleno).
+        // A blank line after the header does not interrupt the material (legacy PEM and padding).
         assert_eq!(redact_body("-----BEGIN PRIVATE KEY-----\n\nMIIE"), MASK);
     }
 
     #[test]
-    fn pem_el_tipo_de_la_cabecera_y_del_cierre_tienen_largo_acotado() {
+    fn pem_header_and_footer_type_have_bounded_length() {
         let label24 = "A".repeat(23) + " ";
         let label25 = "A".repeat(24) + " ";
         assert_eq!(
@@ -1741,43 +1743,43 @@ resto"
         );
         let intact = format!("-----BEGIN {label25}PRIVATE KEY-----\nMIIE");
         assert_eq!(redact_body(&intact), intact);
-        // Cierre con tipo demasiado largo: no cuenta como cierre correcto.
+        // Closing with a type that is too long: does not count as a correct closing.
         let long_end = format!(
-            "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END {}PRIVATE KEY-----\nresto",
+            "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END {}PRIVATE KEY-----\nrest",
             "B".repeat(45)
         );
         assert_eq!(
             redact_body(&long_end),
-            format!("{MASK}\n-----END {}PRIVATE KEY-----\nresto", "B".repeat(45))
+            format!("{MASK}\n-----END {}PRIVATE KEY-----\nrest", "B".repeat(45))
         );
     }
 
     #[test]
-    fn strip_ansi_quita_c1_csi_secuencias_de_intermedios_y_cadenas_de_control() {
+    fn strip_ansi_removes_c1_csi_intermediate_sequences_and_control_strings() {
         assert_eq!(strip_ansi("a\u{9b}31mb"), "ab");
         assert_eq!(strip_ansi("a\u{1b}(Bb"), "ab");
-        assert_eq!(strip_ansi("a\u{1b}Pdatos;mas\u{1b}\\b"), "ab");
-        assert_eq!(strip_ansi("a\u{1b}Xdatos\u{7}b"), "ab");
+        assert_eq!(strip_ansi("a\u{1b}Pdata;more\u{1b}\\b"), "ab");
+        assert_eq!(strip_ansi("a\u{1b}Xdata\u{7}b"), "ab");
         assert_eq!(strip_ansi("a\u{1b}_apc\u{9c}b"), "ab");
         assert_eq!(strip_ansi("a\u{1b}[1;31mb"), "ab");
-        // Cadena sin terminador: se descarta hasta el final.
+        // String without a terminator: discarded up to the end.
         assert_eq!(strip_ansi("a\u{1b}Pxyz"), "a");
     }
 
     #[test]
     fn redact_body_handles_ansi_and_c1_inside_json_keys_and_values() {
-        let c1_key = "{\"api\u{009b}31m_key\":\"mi_secreto_json\"}";
+        let c1_key = "{\"api\u{009b}31m_key\":\"my_secret_json\"}";
         let out_key = redact_body(c1_key);
-        assert!(!out_key.contains("mi_secreto_json"), "{out_key}");
+        assert!(!out_key.contains("my_secret_json"), "{out_key}");
         assert!(out_key.contains(MASK), "{out_key}");
 
         let ansi_val = "{\"msg\":\"Bearer \\u001b[31mabcdefgh123456\"}";
         let out_val = redact_body(ansi_val);
         assert!(!out_val.contains("abcdefgh123456"), "{out_val}");
 
-        let prefixed = "\u{1b}[31m{\"api_key\":\"prefijo_secreto\"}\u{1b}[0m";
+        let prefixed = "\u{1b}[31m{\"api_key\":\"prefix_secret\"}\u{1b}[0m";
         let out_prefixed = redact_body(prefixed);
-        assert!(!out_prefixed.contains("prefijo_secreto"), "{out_prefixed}");
+        assert!(!out_prefixed.contains("prefix_secret"), "{out_prefixed}");
     }
 
     #[test]
@@ -1803,8 +1805,8 @@ resto"
 
     #[test]
     fn redact_urls_supports_equals_and_angle_bracket_boundaries() {
-        assert!(!redact_urls("src=//u:secreto@host/p").contains("secreto"));
-        assert!(!redact_urls("<//u:secreto@host/p>").contains("secreto"));
+        assert!(!redact_urls("src=//u:secret@host/p").contains("secret"));
+        assert!(!redact_urls("<//u:secret@host/p>").contains("secret"));
     }
 
     #[test]
@@ -1815,8 +1817,8 @@ resto"
 
     #[test]
     fn redact_body_labeled_stops_at_backslash_before_newline() {
-        let out = redact_body("password=\"secreto123\\\npublic=libre");
-        assert!(!out.contains("secreto123"), "{out}");
-        assert!(out.contains("public=libre"), "{out}");
+        let out = redact_body("password=\"secret123\\\npublic=free");
+        assert!(!out.contains("secret123"), "{out}");
+        assert!(out.contains("public=free"), "{out}");
     }
 }

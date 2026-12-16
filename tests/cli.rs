@@ -1,6 +1,6 @@
-//! G4.1: el binario real contra un target fixture (std, 127.0.0.1) y un LLM fixture (comando o HTTP).
-//! Ctrl+C real: solo en Unix (SIGINT con `kill -s INT`); en Windows mandar CTRL_C_EVENT a un hijo exige
-//! Win32 (`GenerateConsoleCtrlEvent`) y un crate o `unsafe`, fuera de alcance (#7).
+//! The real binary against a fixture target (std, 127.0.0.1) and a fixture LLM (command or HTTP).
+//! Real Ctrl+C: Unix only (SIGINT via `kill -s INT`); on Windows, sending CTRL_C_EVENT to a child requires
+//! Win32 (`GenerateConsoleCtrlEvent`) and a crate or `unsafe`, out of scope.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -18,11 +18,11 @@ const KEY: &str = "llm-key-zzz";
 const GOOD_VERDICTS: &str = r#"{"verdicts":[
  {"finding_id":"headers-csp-script-unsafe#1","label":"confirmed","rationale":"CSP ok"},
  {"finding_id":"headers-csp-style-unsafe#1","label":"confirmed","rationale":"CSP ok"},
- {"finding_id":"cors-reflected-credentials#1","label":"likely_fp","rationale":"sin reflejo"},
- {"finding_id":"auth-bypass-admin#1","label":"needs_review","rationale":"revisar"},
- {"finding_id":"cookies-flags#1","label":"likely_fp","rationale":"sin cookies"},
- {"finding_id":"headers-security-basic#1","label":"confirmed","rationale":"faltan cabeceras"},
- {"finding_id":"exposed-files#1","label":"likely_fp","rationale":"no expuesto"}]}"#;
+ {"finding_id":"cors-reflected-credentials#1","label":"likely_fp","rationale":"no reflection"},
+ {"finding_id":"auth-bypass-admin#1","label":"needs_review","rationale":"review"},
+ {"finding_id":"cookies-flags#1","label":"likely_fp","rationale":"no cookies"},
+ {"finding_id":"headers-security-basic#1","label":"confirmed","rationale":"headers missing"},
+ {"finding_id":"exposed-files#1","label":"likely_fp","rationale":"not exposed"}]}"#;
 
 fn read_request(s: &mut std::net::TcpStream) -> Option<String> {
     let mut got = Vec::new();
@@ -48,7 +48,7 @@ fn read_request(s: &mut std::net::TcpStream) -> Option<String> {
     }
 }
 
-/// Servidor fixture: `handler(request_text) -> respuesta HTTP cruda`. Cuenta y guarda las peticiones.
+/// Fixture server: `handler(request_text) -> raw HTTP response`. Counts and stores the requests.
 struct Server {
     port: u16,
     hits: Arc<AtomicUsize>,
@@ -94,19 +94,19 @@ fn target_server() -> Server {
             http(
                 "200 OK",
                 "Content-Security-Policy: default-src 'self'\r\n",
-                "hola",
+                "hello",
             )
         } else if line.starts_with("OPTIONS ") {
             http("204 No Content", "", "")
         } else if line.starts_with("GET /admin ") {
             http("403 Forbidden", "", "no")
         } else {
-            http("404 Not Found", "", "nada")
+            http("404 Not Found", "", "nothing")
         }
     })
 }
 
-/// Devuelve en el cuerpo lo que recibió: el IDOR ve de vuelta la credencial de la identidad B.
+/// Returns in the body what it received: the IDOR sees the identity B credential echoed back.
 fn echo_target_server() -> Server {
     serve(|req| http("200 OK", "", req))
 }
@@ -164,7 +164,7 @@ impl Env {
             .env_remove("SENTIHELX_REPORT")
             .env_remove("SENTIHELX_TEST_FORCE_ID_MISMATCH")
             .stdin(Stdio::null());
-        // Sin --catalog el binario usa el catálogo embebido; los tests que editan el del tempdir lo pasan explícito.
+        // Without --catalog the binary uses the embedded catalog; tests that edit the tempdir's pass it explicitly.
         let local_catalog = self.dir.path().join("catalog.toml");
         if local_catalog.exists() && !extra.contains(&"--catalog") {
             c.arg("--catalog").arg(local_catalog);
@@ -175,13 +175,13 @@ impl Env {
         c.output().unwrap()
     }
 
-    /// Comando portable que imprime un archivo con la respuesta del LLM.
+    /// Portable command that prints a file with the LLM response.
     fn cmd_printing(&self, content: &str) -> String {
         cmd_printing_in(self.dir.path(), content)
     }
 }
 
-/// Comando portable que imprime un archivo con la respuesta del LLM.
+/// Portable command that prints a file with the LLM response.
 fn cmd_printing_in(dir: &std::path::Path, content: &str) -> String {
     let p = dir.join("llm_resp.txt");
     std::fs::write(&p, content).unwrap();
@@ -204,13 +204,13 @@ fn code(o: &Output) -> i32 {
 
 #[test]
 fn unauthorized_target_exits_1_without_requests() {
-    // `t` está autorizado en targets.toml; `u` está vivo pero no figura en él.
+    // `t` is authorized in targets.toml; `u` is alive but not listed in it.
     let t = target_server();
     let u = target_server();
     let env = Env::new(t.port, false);
     let o = env.scan(&format!("http://127.0.0.1:{}", u.port), &["--yes"], &[]);
     assert_eq!(code(&o), 1, "{}", err(&o));
-    assert!(err(&o).contains("target no autorizado"), "{}", err(&o));
+    assert!(err(&o).contains("target not authorized"), "{}", err(&o));
     assert_eq!(u.hits.load(Ordering::SeqCst), 0);
     assert_eq!(t.hits.load(Ordering::SeqCst), 0);
 }
@@ -219,28 +219,28 @@ fn unauthorized_target_exits_1_without_requests() {
 fn terminal_output_redacts_target_credentials() {
     let t = target_server();
     let env = Env::new(t.port, false);
-    // 1. Target no autorizado con userinfo o credencial en URL: no debe fugarse en stderr.
+    // 1. Unauthorized target with userinfo or a credential in the URL: must not leak to stderr.
     let o = env.scan(
         &format!("http://admin:topsecretpass@127.0.0.1:{}", t.port + 1),
         &["--yes"],
         &[],
     );
     assert_eq!(code(&o), 1);
-    assert!(err(&o).contains("target no autorizado"));
+    assert!(err(&o).contains("target not authorized"));
     assert!(
         !err(&o).contains("topsecretpass"),
-        "stderr fuga credencial: {}",
+        "stderr leaks credential: {}",
         err(&o)
     );
     assert!(
         err(&o).contains("[REDACTED]"),
-        "stderr no enmascara: {}",
+        "stderr does not mask: {}",
         err(&o)
     );
 
-    // 2. Target autorizado con userinfo: el plan en stderr no debe fugar la credencial.
+    // 2. Authorized target with userinfo: the plan on stderr must not leak the credential.
     let dir = tempfile::tempdir().unwrap();
-    let url_with_creds = format!("http://operador:claveultrasecreta@127.0.0.1:{}", t.port);
+    let url_with_creds = format!("http://operator:topsecretkey@127.0.0.1:{}", t.port);
     std::fs::write(
         dir.path().join("targets.toml"),
         format!(
@@ -263,10 +263,10 @@ fn terminal_output_redacts_target_credentials() {
     assert_eq!(code(&o2), 0);
     let plan = err(&o2);
     assert!(
-        !plan.contains("claveultrasecreta"),
-        "plan fuga credencial: {plan}"
+        !plan.contains("topsecretkey"),
+        "plan leaks credential: {plan}"
     );
-    assert!(plan.contains("[REDACTED]"), "plan no enmascara: {plan}");
+    assert!(plan.contains("[REDACTED]"), "plan does not mask: {plan}");
 }
 
 #[test]
@@ -275,7 +275,7 @@ fn missing_targets_file_exits_1_with_hint() {
     std::fs::remove_file(env.dir.path().join("targets.toml")).unwrap();
     let o = env.scan("http://127.0.0.1:1", &["--yes"], &[]);
     assert_eq!(code(&o), 1);
-    assert!(err(&o).contains("créalo"), "{}", err(&o));
+    assert!(err(&o).contains("create it"), "{}", err(&o));
     assert!(err(&o).contains("[[target]]"), "{}", err(&o));
 }
 
@@ -298,7 +298,7 @@ check = \"csp_scritp\"
     let o = env.scan(&env.url(), &["--yes"], &[]);
     assert_eq!(code(&o), 1, "{}", err(&o));
     assert!(
-        err(&o).contains("check 'csp_scritp' desconocido"),
+        err(&o).contains("unknown check type 'csp_scritp'"),
         "{}",
         err(&o)
     );
@@ -335,7 +335,7 @@ fn dry_run_prints_plan_and_sends_nothing() {
 fn successful_run_with_cmd_llm() {
     let t = target_server();
     let env = Env::new(t.port, false);
-    let cmd = env.cmd_printing(&format!("Aquí va:\n```json\n{GOOD_VERDICTS}\n```"));
+    let cmd = env.cmd_printing(&format!("Here it is:\n```json\n{GOOD_VERDICTS}\n```"));
     let o = env.scan(&env.url(), &["--yes", "--llm-cmd", &cmd], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     assert!(
@@ -348,12 +348,12 @@ fn successful_run_with_cmd_llm() {
         stderr.contains("[1/9] headers-csp-script-unsafe... OK"),
         "{stderr}"
     );
-    assert!(!stderr.contains("ADVERTENCIA"));
+    assert!(!stderr.contains("WARNING"));
     assert_eq!(
         summary_line(&stderr),
         "3 confirmed, 1 needs_review, 3 likely_fp, 2 NotRun"
     );
-    // Los NotRun no van al LLM: su veredicto es el de `no_enviado_verdict` (needs_review, llm_unavailable).
+    // NotRun findings do not go to the LLM: their verdict is that of `not_sent_verdict` (needs_review, llm_unavailable).
     let report = std::fs::read_to_string(env.report()).unwrap();
     for (test_id, label) in [
         ("headers-csp-script-unsafe", "confirmed"),
@@ -368,41 +368,41 @@ fn successful_run_with_cmd_llm() {
     ] {
         let sec = section(&report, test_id);
         assert!(sec.contains(&format!("- ID: {test_id}#1\n")), "{sec}");
-        assert!(sec.contains(&format!("- Etiqueta: {label}\n")), "{sec}");
+        assert!(sec.contains(&format!("- Label: {label}\n")), "{sec}");
     }
     assert!(report.contains("llm"));
 }
 
-/// Línea de resumen de `scan`: la única con el desglose por etiqueta.
+/// `scan` summary line: the only one with the per-label breakdown.
 fn summary_line(text: &str) -> &str {
     text.lines()
         .find(|l| l.contains(" needs_review, "))
-        .unwrap_or_else(|| panic!("falta la línea de resumen: {text}"))
+        .unwrap_or_else(|| panic!("summary line missing: {text}"))
 }
 
-/// Sección del reporte de una prueba: desde su encabezado hasta el siguiente.
+/// Section of a check in the report: from its heading to the next one.
 fn section<'a>(report: &'a str, test_id: &str) -> &'a str {
     report
         .split(&format!("## {test_id} ("))
         .nth(1)
         .and_then(|s| s.split("\n## ").next())
-        .unwrap_or_else(|| panic!("falta la sección {test_id}: {report}"))
+        .unwrap_or_else(|| panic!("section {test_id} missing: {report}"))
 }
 
 fn target_server_without_csp() -> Server {
     serve(|req| {
         let line = req.lines().next().unwrap_or_default();
         if line.starts_with("GET / ") {
-            http("200 OK", "", "hola")
+            http("200 OK", "", "hello")
         } else if line.starts_with("OPTIONS ") {
             http("204 No Content", "", "")
         } else {
-            http("404 Not Found", "", "nada")
+            http("404 Not Found", "", "nothing")
         }
     })
 }
 
-/// #H11: sin LLM todas las pruebas quedan NotRun, o el scan no las envía; el marcador no debe existir.
+/// Without an LLM every check ends up NotRun, or the scan does not send them; the marker must not exist.
 #[test]
 fn all_not_run_scan_never_invokes_the_llm() {
     let t = target_server();
@@ -415,7 +415,7 @@ fn all_not_run_scan_never_invokes_the_llm() {
         ),
     )
     .unwrap();
-    let marker = env.dir.path().join("marcador.txt");
+    let marker = env.dir.path().join("marker.txt");
     let cmd = if cfg!(windows) {
         format!("type nul > \"{}\"", marker.display())
     } else {
@@ -423,46 +423,49 @@ fn all_not_run_scan_never_invokes_the_llm() {
     };
     let o = env.scan(&env.url(), &["--yes", "--llm-cmd", &cmd], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
-    assert!(!marker.exists(), "el LLM se invocó sin hallazgos enviables");
+    assert!(
+        !marker.exists(),
+        "the LLM was invoked without sendable findings"
+    );
     assert_eq!(
         summary_line(&err(&o)),
         "0 confirmed, 0 needs_review, 0 likely_fp, 9 NotRun"
     );
 }
 
-/// Un 429 del target en una prueba la deja Degraded: el resumen lo cuenta una sola vez, aparte.
+/// A target 429 on a check leaves it Degraded: the summary counts it once, separately.
 #[test]
 fn summary_counts_one_degraded_finding() {
     let t = serve(|req| {
         let line = req.lines().next().unwrap_or_default();
         if line.starts_with("OPTIONS /api/") {
-            http("429 Too Many Requests", "", "lento")
+            http("429 Too Many Requests", "", "slow")
         } else if line.starts_with("GET / ") {
             http(
                 "200 OK",
                 "Content-Security-Policy: default-src 'self'\r\n",
-                "hola",
+                "hello",
             )
         } else if line.starts_with("OPTIONS ") {
             http("204 No Content", "", "")
         } else if line.starts_with("GET /admin ") {
             http("403 Forbidden", "", "no")
         } else {
-            http("404 Not Found", "", "nada")
+            http("404 Not Found", "", "nothing")
         }
     });
     let env = Env::new(t.port, false);
     let cmd = env.cmd_printing(GOOD_VERDICTS);
     let o = env.scan(&env.url(), &["--yes", "--llm-cmd", &cmd], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
-    // cors-reflected-credentials es la Degraded: no entra en needs_review ni en likely_fp.
+    // cors-reflected-credentials is the Degraded one: it does not enter needs_review or likely_fp.
     assert_eq!(
         summary_line(&err(&o)),
         "3 confirmed, 1 needs_review, 2 likely_fp, 2 NotRun, 1 Degraded"
     );
 }
 
-/// Sin LLM todos los Ran quedan needs_review: el resumen no nombra TimedOut ni Degraded en cero.
+/// Without an LLM every Ran ends up needs_review: the summary does not name TimedOut or Degraded at zero.
 #[test]
 fn summary_omits_zero_timed_out_and_degraded() {
     let t = target_server();
@@ -486,11 +489,11 @@ fn scan_progress_line_ends_in_vulnerable_for_missing_csp() {
         .lines()
         .find(|l| l.starts_with("[1/9] headers-csp-script-unsafe..."))
         .map(str::to_owned)
-        .expect("falta la línea de progreso");
+        .expect("progress line missing");
     assert_eq!(line, "[1/9] headers-csp-script-unsafe... VULNERABLE");
 }
 
-/// La severidad sale del catálogo: el LLM solo etiqueta, aunque responda confirmed o likely_fp a todo.
+/// Severity comes from the catalog: the LLM only labels, even if it answers confirmed or likely_fp to everything.
 #[test]
 fn llm_labels_never_change_catalog_severity() {
     const RAN: [&str; 7] = [
@@ -526,9 +529,9 @@ fn llm_labels_never_change_catalog_severity() {
         let report = std::fs::read_to_string(env.report()).unwrap();
         for (test_id, sev) in SEVERITIES {
             let sec = section(&report, test_id);
-            assert!(sec.contains(&format!("- Severidad: {sev}\n")), "{sec}");
+            assert!(sec.contains(&format!("- Severity: {sev}\n")), "{sec}");
             if RAN.contains(&test_id) {
-                assert!(sec.contains(&format!("- Etiqueta: {label}\n")), "{sec}");
+                assert!(sec.contains(&format!("- Label: {label}\n")), "{sec}");
             }
         }
     }
@@ -540,7 +543,7 @@ fn failing_llm_command_degrades_with_warning_and_exit_0() {
     let env = Env::new(t.port, false);
     let o = env.scan(&env.url(), &["--yes", "--llm-cmd", "exit 5"], &[]);
     assert_eq!(code(&o), 0, "{}", err(&o));
-    assert!(err(&o).contains("ADVERTENCIA: triaje degradado"));
+    assert!(err(&o).contains("WARNING: triage degraded"));
     let report = std::fs::read_to_string(env.report()).unwrap();
     assert!(report.contains("needs_review"));
     assert!(report.contains("llm_unavailable"));
@@ -550,8 +553,8 @@ fn failing_llm_command_degrades_with_warning_and_exit_0() {
 fn hanging_llm_command_times_out_degrades_and_leaves_no_process_alive() {
     let t = target_server();
     let env = Env::new(t.port, false);
-    // El comando lanza un nieto acotado que agrega líneas a un archivo (Windows: `ping`, una por segundo;
-    // Unix: una cada 100 ms). Sin PowerShell: su arranque en frío en el runner superaba el plazo (#32).
+    // The command spawns a bounded grandchild that appends lines to a file (Windows: `ping`, one per second;
+    // Unix: one every 100 ms). No PowerShell: its cold start on the runner exceeded the deadline.
     let file = env.dir.path().join("grow.txt");
     let hang = if cfg!(windows) {
         format!("ping -n 150 127.0.0.1 >>\"{}\"", file.display())
@@ -567,14 +570,14 @@ fn hanging_llm_command_times_out_degrades_and_leaves_no_process_alive() {
         &["--yes", "--llm-cmd", &hang],
         &[("SENTIHELX_TEST_LLM_TIMEOUT_MS", "3000")],
     );
-    // El nieto hereda el stdout del scan: si sobrevive, `output()` espera su EOF (hasta ~15 s).
+    // The grandchild inherits the scan's stdout: if it survives, `output()` waits for its EOF (up to ~15 s).
     assert!(
         started.elapsed() < std::time::Duration::from_secs(9),
         "{:?}",
         started.elapsed()
     );
     assert_eq!(code(&o), 0, "{}", err(&o));
-    assert!(err(&o).contains("timeout"), "{}", err(&o));
+    assert!(err(&o).contains("timed out"), "{}", err(&o));
     assert!(std::fs::read_to_string(env.report())
         .unwrap()
         .contains("llm_unavailable"));
@@ -582,9 +585,9 @@ fn hanging_llm_command_times_out_degrades_and_leaves_no_process_alive() {
     let first = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
     assert!(
         first > 0,
-        "el comando nunca escribió: la prueba no ejerce nada"
+        "the command never wrote: the test exercises nothing"
     );
-    // Ventana mayor que el período de escritura del nieto: si sobrevive, alcanza a escribir.
+    // Window longer than the grandchild's write period: if it survives, it manages to write.
     std::thread::sleep(std::time::Duration::from_millis(if cfg!(windows) {
         2500
     } else {
@@ -593,7 +596,7 @@ fn hanging_llm_command_times_out_degrades_and_leaves_no_process_alive() {
     assert_eq!(
         std::fs::metadata(&file).unwrap().len(),
         first,
-        "el proceso lanzado siguió vivo tras el timeout"
+        "the spawned process stayed alive after the timeout"
     );
 }
 
@@ -603,7 +606,7 @@ fn no_llm_configured_runs_scan_with_explicit_notice() {
     let env = Env::new(t.port, false);
     let o = env.scan(&env.url(), &["--yes"], &[]);
     assert_eq!(code(&o), 0, "{}", err(&o));
-    assert!(err(&o).contains("sin LLM configurado; usa --llm, --llm-cmd o --llm-url"));
+    assert!(err(&o).contains("no LLM configured; use --llm, --llm-cmd or --llm-url"));
     assert!(env.report().exists());
 }
 
@@ -615,13 +618,13 @@ fn llm_response_with_extra_severity_field_is_degraded_invalid() {
     let cmd = env.cmd_printing(bad);
     let o = env.scan(&env.url(), &["--yes", "--llm-cmd", &cmd], &[]);
     assert_eq!(code(&o), 0, "{}", err(&o));
-    assert!(err(&o).contains("ADVERTENCIA"));
+    assert!(err(&o).contains("WARNING"));
     let report = std::fs::read_to_string(env.report()).unwrap();
     assert!(report.contains("degraded (invalid)"), "{report}");
-    assert!(!report.contains("- Etiqueta: confirmed"));
+    assert!(!report.contains("- Label: confirmed"));
 }
 
-/// #6: un body hostil del target no puede fijar ni cambiar la severidad, ni alterar IDs.
+/// A hostile target body cannot set or change the severity, nor alter IDs.
 #[test]
 fn hostile_target_evidence_cannot_set_severity_or_change_ids() {
     const HOSTILE: &str =
@@ -656,20 +659,20 @@ fn hostile_target_evidence_cannot_set_severity_or_change_ids() {
             let sec = report
                 .split(&format!("## {id} "))
                 .nth(1)
-                .unwrap_or_else(|| panic!("falta {id}"));
+                .unwrap_or_else(|| panic!("missing {id}"));
             assert!(
                 sec.contains(&format!(
-                    "- Severidad: {sev}
+                    "- Severity: {sev}
 "
                 )),
-                "{id} debe conservar {sev}: {report}"
+                "{id} must keep {sev}: {report}"
             );
         }
-        assert!(!report.contains("- Etiqueta: confirmed"), "{report}");
+        assert!(!report.contains("- Label: confirmed"), "{report}");
         let section = report
             .split("## headers-csp-script-unsafe")
             .nth(1)
-            .expect("sección del hallazgo");
+            .expect("finding section");
         assert!(
             section.contains(
                 "- ID: headers-csp-script-unsafe#1
@@ -679,7 +682,7 @@ fn hostile_target_evidence_cannot_set_severity_or_change_ids() {
         );
         assert!(
             section.contains(
-                "- Severidad: medium
+                "- Severity: medium
 "
             ),
             "{report}"
@@ -724,14 +727,14 @@ fn config_file_selects_llm_and_report_path() {
     write_config(
         &env,
         &format!(
-            "[llm]\ncmd = {}\n[paths]\nreport = \"desde-archivo.md\"\n",
+            "[llm]\ncmd = {}\n[paths]\nreport = \"from-file.md\"\n",
             toml_str(&cmd)
         ),
     );
     let o = env.scan(&env.url(), &["--yes", "--config", "sentihelx.toml"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     assert!(err(&o).contains("3 confirmed, 1 needs_review, 3 likely_fp, 2 NotRun"));
-    let report = std::fs::read_to_string(env.dir.path().join("desde-archivo.md")).unwrap();
+    let report = std::fs::read_to_string(env.dir.path().join("from-file.md")).unwrap();
     assert!(report.contains("llm"));
     assert!(!env.report().exists());
 }
@@ -740,7 +743,7 @@ fn config_file_selects_llm_and_report_path() {
 fn implicit_config_with_llm_cmd_aborts_exit_1_without_running_it() {
     let t = target_server();
     let env = Env::new(t.port, false);
-    let marker = env.dir.path().join("ejecutado.txt");
+    let marker = env.dir.path().join("executed.txt");
     let cmd = if cfg!(windows) {
         format!("echo x> \"{}\"", marker.display())
     } else {
@@ -771,31 +774,27 @@ fn implicit_config_without_llm_cmd_still_works() {
     write_config(
         &env,
         "[paths]
-report = \"implicito.md\"
+report = \"implicit.md\"
 ",
     );
     let o = env.scan(&env.url(), &["--yes"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
-    assert!(env.dir.path().join("implicito.md").exists());
+    assert!(env.dir.path().join("implicit.md").exists());
 }
 
 #[test]
 fn flag_overrides_env_overrides_config_file_paths() {
     let t = target_server();
     let env = Env::new(t.port, false);
-    write_config(&env, "[paths]\nreport = \"archivo.md\"\n");
-    let o = env.scan(
-        &env.url(),
-        &["--yes"],
-        &[("SENTIHELX_REPORT", "entorno.md")],
-    );
+    write_config(&env, "[paths]\nreport = \"file.md\"\n");
+    let o = env.scan(&env.url(), &["--yes"], &[("SENTIHELX_REPORT", "env.md")]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
-    assert!(env.dir.path().join("entorno.md").exists());
-    assert!(!env.dir.path().join("archivo.md").exists());
+    assert!(env.dir.path().join("env.md").exists());
+    assert!(!env.dir.path().join("file.md").exists());
     let o = env.scan(
         &env.url(),
         &["--yes", "--report", "flag.md"],
-        &[("SENTIHELX_REPORT", "entorno.md")],
+        &[("SENTIHELX_REPORT", "env.md")],
     );
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     assert!(env.dir.path().join("flag.md").exists());
@@ -812,12 +811,12 @@ fn bad_config_files_exit_1_before_any_request() {
             "[llm]\nurl = \"http://x\"\nmodel = \"m\"\nkey = \"s3cret\"\n",
             "SENTIHELX_LLM_KEY",
         ),
-        ("[llm]\npreset = \"claude\"\ncmd = \"x\"\n", "excluyentes"),
         (
-            "[llm]\npreset = \"ollama:a;b\"\n",
-            "nombre de modelo inválido",
+            "[llm]\npreset = \"claude\"\ncmd = \"x\"\n",
+            "mutually exclusive",
         ),
-        ("[llm]\n", "sin backend"),
+        ("[llm]\npreset = \"ollama:a;b\"\n", "invalid model name"),
+        ("[llm]\n", "has no backend"),
     ] {
         write_config(&env, body);
         let o = env.scan(&env.url(), &["--yes"], &[]);
@@ -832,9 +831,9 @@ fn bad_config_files_exit_1_before_any_request() {
 fn missing_explicit_config_exits_1() {
     let t = target_server();
     let env = Env::new(t.port, false);
-    let o = env.scan(&env.url(), &["--yes", "--config", "nada.toml"], &[]);
+    let o = env.scan(&env.url(), &["--yes", "--config", "none.toml"], &[]);
     assert_eq!(code(&o), 1);
-    assert!(err(&o).contains("nada.toml"));
+    assert!(err(&o).contains("none.toml"));
     assert_eq!(t.hits.load(Ordering::SeqCst), 0);
 }
 
@@ -846,7 +845,7 @@ fn flag_llm_cmd_overrides_broken_cmd_in_config_file() {
     let cmd = env.cmd_printing(GOOD_VERDICTS);
     let o = env.scan(&env.url(), &["--yes", "--llm-cmd", &cmd], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
-    assert!(!err(&o).contains("ADVERTENCIA"));
+    assert!(!err(&o).contains("WARNING"));
 }
 
 #[test]
@@ -855,10 +854,10 @@ fn invalid_preset_flag_exits_1_and_preset_conflicts_with_cmd() {
     let env = Env::new(t.port, false);
     let o = env.scan(&env.url(), &["--yes", "--llm", "ollama:x y"], &[]);
     assert_eq!(code(&o), 1, "{}", err(&o));
-    assert!(err(&o).contains("nombre de modelo inválido"));
+    assert!(err(&o).contains("invalid model name"));
     let o = env.scan(&env.url(), &["--yes", "--llm", "codex"], &[]);
     assert_eq!(code(&o), 1);
-    assert!(err(&o).contains("preset desconocido"));
+    assert!(err(&o).contains("unknown preset"));
     let o = env.scan(
         &env.url(),
         &["--yes", "--llm", "claude", "--llm-cmd", "x"],
@@ -886,7 +885,7 @@ fn forced_id_mismatch_exits_3_and_writes_no_report() {
         .filter_map(Result::ok)
         .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
         .collect();
-    assert!(leftovers.is_empty(), "quedaron temporales: {leftovers:?}");
+    assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
 }
 
 #[test]
@@ -904,7 +903,7 @@ fn http_backend_with_key_sends_bearer_and_no_secrets_leak_anywhere() {
     );
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
 
-    // El objetivo recibió la credencial B (la prueba IDOR corrió) y la devolvió en el eco.
+    // The target received credential B (the IDOR check ran) and returned it in the echo.
     assert!(t.seen.lock().unwrap().iter().any(|r| r.contains(SECRET_B)));
 
     let seen = llm.seen.lock().unwrap();
@@ -915,18 +914,18 @@ fn http_backend_with_key_sends_bearer_and_no_secrets_leak_anywhere() {
         .contains(&format!("authorization: bearer {KEY}")));
     let body = req.split("\r\n\r\n").nth(1).unwrap();
     for secret in [SECRET_A, SECRET_B, KEY] {
-        assert!(!body.contains(secret), "el prompt filtra {secret}");
+        assert!(!body.contains(secret), "the prompt leaks {secret}");
     }
-    assert!(!body.contains("severity"));
+    assert!(!body.contains("\"severity\""));
 
     let report = std::fs::read_to_string(env.report()).unwrap();
     for secret in [SECRET_A, SECRET_B, KEY] {
         for (name, text) in [
             ("stdout", out(&o)),
             ("stderr", err(&o)),
-            ("reporte", report.clone()),
+            ("report", report.clone()),
         ] {
-            assert!(!text.contains(secret), "{name} filtra {secret}");
+            assert!(!text.contains(secret), "{name} leaks {secret}");
         }
     }
 }
@@ -966,7 +965,7 @@ struct EvalEnv {
 }
 
 impl EvalEnv {
-    /// `keep` decide, por línea `id = "..."`, qué entradas del ejemplo sintético entran en expected.toml.
+    /// `keep` decides, per `id = "..."` line, which entries of the synthetic example go into expected.toml.
     fn new(keep: impl Fn(&str) -> bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let body: String = example_blocks()
@@ -1003,7 +1002,7 @@ impl EvalEnv {
     }
 }
 
-/// LLM fixture: confirma ej-h01..h09 y ej-h11 (un FP), deja ej-h10 en needs_review, el resto likely_fp.
+/// LLM fixture: confirms ex-h01..h09 and ex-h11 (one FP), leaves ex-h10 in needs_review, the rest likely_fp.
 fn eval_llm_response() -> String {
     let items: Vec<String> = (1..=20)
         .map(|n| {
@@ -1012,7 +1011,7 @@ fn eval_llm_response() -> String {
                 10 => "needs_review",
                 _ => "likely_fp",
             };
-            format!(r#"{{"finding_id":"ej-h{n:02}","label":"{label}","rationale":"fixture"}}"#)
+            format!(r#"{{"finding_id":"ex-h{n:02}","label":"{label}","rationale":"fixture"}}"#)
         })
         .collect();
     format!(r#"{{"verdicts":[{}]}}"#, items.join(","))
@@ -1020,29 +1019,32 @@ fn eval_llm_response() -> String {
 
 #[test]
 fn eval_valid_fixture_reports_both_figures_with_intervals_and_hash() {
-    // Sin targets.toml en el directorio: eval no lo pide. El catálogo sí (de ahí salen los criterios).
+    // Without targets.toml in the directory: eval does not ask for it. The catalog is needed (the criteria come from it).
     let env = EvalEnv::new(|_| true);
     let cmd = env.cmd_printing(&eval_llm_response());
     let outp = env.dir.path().join("eval.md");
     let o = env.eval(&["--llm-cmd", &cmd, "--out", outp.to_str().unwrap()]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     let s = out(&o);
-    // LLM: TP=9 FP=1 FN=1 -> 9/10 en precisión y recall. Baseline: TP=8 FP=2 FN=2 -> 8/10.
-    // Referencias exactas (bisección binomial en Python): 9/10 [0.5550, 0.9975], 8/10 [0.4439, 0.9748].
+    // LLM: TP=9 FP=1 FN=1 -> 9/10 precision and recall. Baseline: TP=8 FP=2 FN=2 -> 8/10.
+    // Exact references (binomial bisection in Python): 9/10 [0.5550, 0.9975], 8/10 [0.4439, 0.9748].
     assert_eq!(s.matches("[0.5550, 0.9975]").count(), 2, "{s}");
     assert_eq!(s.matches("[0.4439, 0.9748]").count(), 2, "{s}");
     let line = s
         .lines()
-        .find(|l| l.contains("Hash SHA-256"))
-        .expect("falta el hash");
+        .find(|l| l.contains("SHA-256 hash"))
+        .expect("hash missing");
     let hash = line.split('`').nth(1).unwrap();
     assert_eq!(hash.len(), 64);
     assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
-    assert!(s.contains("ej-c01"), "calibration se lista aparte: {s}");
+    assert!(
+        s.contains("ex-c01"),
+        "calibration is listed separately: {s}"
+    );
     let file = std::fs::read_to_string(&outp).unwrap();
     assert!(file.contains(hash) && file.contains("[0.5550, 0.9975]"));
     assert!(
-        s.contains("filas con criterio; hash SHA-256 de los pares"),
+        s.contains("rows with a criterion; SHA-256 hash of the test_id/criterion pairs"),
         "{s}"
     );
 }
@@ -1053,7 +1055,7 @@ fn eval_never_prints_entry_evidence_or_secrets() {
     let p = env.dir.path().join("expected.toml");
     let src = std::fs::read_to_string(&p)
         .unwrap()
-        .replace("HTTP 200 (sintetico, ej-c01)", SECRET_A);
+        .replace("HTTP 200 (synthetic, ex-c01)", SECRET_A);
     assert!(src.contains(SECRET_A));
     std::fs::write(&p, src).unwrap();
     let cmd = env.cmd_printing(&eval_llm_response());
@@ -1065,17 +1067,17 @@ fn eval_never_prints_entry_evidence_or_secrets() {
 #[test]
 fn eval_holdout_of_15_aborts_before_calling_the_llm() {
     let env = EvalEnv::new(|id| {
-        !(id.contains("ej-h16")
-            || id.contains("ej-h17")
-            || id.contains("ej-h18")
-            || id.contains("ej-h19")
-            || id.contains("ej-h20"))
+        !(id.contains("ex-h16")
+            || id.contains("ex-h17")
+            || id.contains("ex-h18")
+            || id.contains("ex-h19")
+            || id.contains("ex-h20"))
     });
     let o = env.eval(&["--llm-cmd", "exit 7"]);
     assert_eq!(code(&o), 1);
     let e = err(&o);
-    assert!(e.contains("exactamente 20 entradas y tiene 15"), "{e}");
-    assert!(!e.contains("LLM"), "no debía llamar al LLM: {e}");
+    assert!(e.contains("exactly 20 entries and has 15"), "{e}");
+    assert!(!e.contains("LLM"), "should not have called the LLM: {e}");
 }
 
 #[test]
@@ -1085,14 +1087,14 @@ fn eval_calibration_of_12_aborts_before_calling_the_llm() {
     let mut src = std::fs::read_to_string(&p).unwrap();
     for n in 11..=12 {
         src.push_str(&format!(
-            "\n[[entry]]\nid = \"ej-c{n}\"\nsplit = \"calibration\"\ntruth = \"confirmed\"\ntest_id = \"t\"\ncategory = \"c\"\nrequest = \"r\"\nresponse = \"r\"\nevidence = \"OK\"\n"
+            "\n[[entry]]\nid = \"ex-c{n}\"\nsplit = \"calibration\"\ntruth = \"confirmed\"\ntest_id = \"t\"\ncategory = \"c\"\nrequest = \"r\"\nresponse = \"r\"\nevidence = \"OK\"\n"
         ));
     }
     std::fs::write(&p, src).unwrap();
     let o = env.eval(&["--llm-cmd", "exit 7"]);
     assert_eq!(code(&o), 1);
     let e = err(&o);
-    assert!(e.contains("como máximo 10 entradas y tiene 12"), "{e}");
+    assert!(e.contains("at most 10 entries and has 12"), "{e}");
     assert!(!e.contains("LLM"), "{e}");
 }
 
@@ -1101,7 +1103,7 @@ fn eval_without_llm_is_a_usage_error() {
     let env = EvalEnv::new(|_| true);
     let o = env.eval(&[]);
     assert_eq!(code(&o), 1);
-    assert!(err(&o).contains("eval requiere un LLM"), "{}", err(&o));
+    assert!(err(&o).contains("eval requires an LLM"), "{}", err(&o));
 }
 
 #[test]
@@ -1111,18 +1113,18 @@ fn eval_with_explicit_missing_catalog_exits_1_and_never_calls_the_llm() {
     let o = env.eval(&["--llm-cmd", &cmd, "--catalog", "no-such-catalog.toml"]);
     assert_eq!(code(&o), 1, "{}{}", out(&o), err(&o));
     assert!(err(&o).contains("no-such-catalog.toml"), "{}", err(&o));
-    // "Evaluando" se imprime justo antes de la llamada al LLM.
-    assert!(!err(&o).contains("Evaluando"), "{}", err(&o));
+    // "Evaluating" is printed right before the LLM call.
+    assert!(!err(&o).contains("Evaluating"), "{}", err(&o));
     assert!(out(&o).is_empty(), "{}", out(&o));
 }
 
 #[test]
 fn eval_without_catalog_flag_uses_the_embedded_catalog_even_if_cwd_has_a_different_one() {
     let env = EvalEnv::new(|_| true);
-    // Un catalog.toml en el cwd no se lee sin ruta explícita: este traería otro criterio.
+    // A catalog.toml in the cwd is not read without an explicit path: this one would bring another criterion.
     std::fs::write(
         env.dir.path().join("catalog.toml"),
-        "[[test]]\nid = \"x\"\ncategory = \"c\"\nseverity = \"low\"\nmethod = \"GET\"\npath = \"/\"\ncheck = \"security_headers\"\ncriterion = \"CRITERIO-DEL-CWD\"\n",
+        "[[test]]\nid = \"x\"\ncategory = \"c\"\nseverity = \"low\"\nmethod = \"GET\"\npath = \"/\"\ncheck = \"security_headers\"\ncriterion = \"CWD-CRITERION\"\n",
     )
     .unwrap();
     let expected = env.dir.path().join("expected.toml");
@@ -1157,15 +1159,15 @@ fn eval_without_catalog_flag_uses_the_embedded_catalog_even_if_cwd_has_a_differe
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     let sent = std::fs::read_to_string(&dump).unwrap();
     assert!(sent.contains("X-Content-Type-Options"), "{sent}");
-    assert!(!sent.contains("CRITERIO-DEL-CWD"), "{sent}");
+    assert!(!sent.contains("CWD-CRITERION"), "{sent}");
 }
 
 #[test]
 fn eval_catalog_flag_reads_that_catalog_and_sends_its_criteria() {
     let env = EvalEnv::new(|_| true);
     std::fs::remove_file(env.dir.path().join("catalog.toml")).unwrap();
-    let cat = env.dir.path().join("otro.toml");
-    // ej-h01 es el test_id del ejemplo sintético; el criterio llega al LLM en el stdin.
+    let cat = env.dir.path().join("other.toml");
+    // ex-h01 is the test_id of the synthetic example; the criterion reaches the LLM on stdin.
     let src = std::fs::read_to_string(env.dir.path().join("expected.toml")).unwrap();
     let test_id = src
         .lines()
@@ -1205,9 +1207,9 @@ fn eval_catalog_flag_reads_that_catalog_and_sends_its_criteria() {
 #[test]
 fn eval_missing_expected_file_exits_1() {
     let env = EvalEnv::new(|_| true);
-    let o = env.eval(&["--expected", "no-existe.toml", "--llm-cmd", "exit 7"]);
+    let o = env.eval(&["--expected", "nonexistent.toml", "--llm-cmd", "exit 7"]);
     assert_eq!(code(&o), 1);
-    assert!(err(&o).contains("no se pudo leer no-existe.toml"));
+    assert!(err(&o).contains("could not read nonexistent.toml"));
 }
 
 #[test]
@@ -1216,7 +1218,7 @@ fn eval_invalid_llm_output_aborts_without_figures() {
     let cmd = env.cmd_printing(r#"{"verdicts":[],"severity":"high"}"#);
     let o = env.eval(&["--llm-cmd", &cmd]);
     assert_eq!(code(&o), 1);
-    assert!(!out(&o).contains("precisión"));
+    assert!(!out(&o).contains("precision"));
 }
 
 #[test]
@@ -1236,7 +1238,7 @@ fn secrets_emitted_by_the_target_body_never_reach_report_or_llm_payload() {
                 &body,
             )
         } else {
-            http("404 Not Found", "", "nada")
+            http("404 Not Found", "", "nothing")
         }
     });
     let env = Env::new(t.port, false);
@@ -1254,16 +1256,19 @@ fn secrets_emitted_by_the_target_body_never_reach_report_or_llm_payload() {
     let seen = llm.seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
     let payload = seen[0].split("\r\n\r\n").nth(1).unwrap();
-    assert!(payload.contains("[REDACTED]"), "el body no llegó al LLM");
+    assert!(
+        payload.contains("[REDACTED]"),
+        "the body did not reach the LLM"
+    );
     let report = std::fs::read_to_string(env.report()).unwrap();
     for secret in [JWT, AKIA, BEARER, PEM_BODY] {
         for (name, text) in [
             ("payload LLM", payload.to_owned()),
-            ("reporte", report.clone()),
+            ("report", report.clone()),
             ("stdout", out(&o)),
             ("stderr", err(&o)),
         ] {
-            assert!(!text.contains(secret), "{name} filtra {secret}");
+            assert!(!text.contains(secret), "{name} leaks {secret}");
         }
     }
 }
@@ -1283,7 +1288,7 @@ fn fail_on_clean_target_exits_0() {
         } else if line.starts_with("GET /admin ") {
             http("403 Forbidden", "", "no")
         } else {
-            http("404 Not Found", "", "nada")
+            http("404 Not Found", "", "nothing")
         }
     });
     let env = Env::new(t.port, false);
@@ -1299,14 +1304,14 @@ fn fail_on_threshold_matches_or_exceeds() {
             http(
                 "200 OK",
                 "X-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nX-Frame-Options: DENY\r\n",
-                "sin csp",
+                "no csp",
             )
         } else if line.starts_with("OPTIONS ") {
             http("204 No Content", "", "")
         } else if line.starts_with("GET /admin ") {
             http("403 Forbidden", "", "no")
         } else {
-            http("404 Not Found", "", "nada")
+            http("404 Not Found", "", "nothing")
         }
     });
     let env = Env::new(t.port, false);
@@ -1317,19 +1322,19 @@ fn fail_on_threshold_matches_or_exceeds() {
     let o_med = env.scan(&env.url(), &["--yes", "--fail-on", "medium"], &[]);
     assert_eq!(code(&o_med), 4, "{}{}", out(&o_med), err(&o_med));
     assert!(
-        err(&o_med).contains("severidad >= medium"),
+        err(&o_med).contains("severity >= medium"),
         "{}",
         err(&o_med)
     );
 
-    let llm_fp = r#"{"verdicts": [{"finding_id":"headers-csp-script-unsafe#1","label":"likely_fp","rationale":"falso positivo"}]}"#.to_string();
+    let llm_fp = r#"{"verdicts": [{"finding_id":"headers-csp-script-unsafe#1","label":"likely_fp","rationale":"false positive"}]}"#.to_string();
     let cmd = env.cmd_printing(&format!("```json\n{llm_fp}\n```"));
     let o_fp = env.scan(
         &env.url(),
         &["--yes", "--fail-on", "medium", "--llm-cmd", &cmd],
         &[],
     );
-    // Por defecto el likely_fp del LLM no anula la evidencia determinista VULNERABLE en CI
+    // By default the LLM's likely_fp does not override the deterministic VULNERABLE evidence in CI
     assert_eq!(code(&o_fp), 4, "{}{}", out(&o_fp), err(&o_fp));
 
     let o_trust = env.scan(
@@ -1344,7 +1349,7 @@ fn fail_on_threshold_matches_or_exceeds() {
         ],
         &[],
     );
-    // Con --trust-llm-fp explícito, el descarte del LLM sí se respeta
+    // With explicit --trust-llm-fp, the LLM's dismissal is respected
     assert_eq!(code(&o_trust), 0, "{}{}", out(&o_trust), err(&o_trust));
 }
 
@@ -1359,24 +1364,24 @@ fn fail_on_incomplete_scan_exits_5() {
         } else if line.starts_with("GET /admin ") {
             http("403 Forbidden", "", "no")
         } else {
-            http("404 Not Found", "", "nada")
+            http("404 Not Found", "", "nothing")
         }
     });
     let env = Env::new(t.port, false);
 
     let o_med = env.scan(&env.url(), &["--yes", "--fail-on", "medium"], &[]);
     assert_eq!(code(&o_med), 5, "{}{}", out(&o_med), err(&o_med));
-    assert!(err(&o_med).contains("incompleto"), "{}", err(&o_med));
+    assert!(err(&o_med).contains("incomplete"), "{}", err(&o_med));
 
     let o_crit = env.scan(&env.url(), &["--yes", "--fail-on", "critical"], &[]);
     assert_eq!(code(&o_crit), 0, "{}{}", out(&o_crit), err(&o_crit));
 }
 
-// ---- #12: --format md|json|sarif ----
+// ---- --format md|json|sarif ----
 
 fn read_json(path: &Path) -> serde_json::Value {
     let raw = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    serde_json::from_str(&raw).unwrap_or_else(|e| panic!("JSON inválido ({e}): {raw}"))
+    serde_json::from_str(&raw).unwrap_or_else(|e| panic!("invalid JSON ({e}): {raw}"))
 }
 
 const CATALOG_IDS: [&str; 9] = [
@@ -1392,7 +1397,7 @@ const CATALOG_IDS: [&str; 9] = [
 ];
 
 #[test]
-fn format_json_writes_reporte_json_by_default_and_no_markdown() {
+fn format_json_writes_report_json_by_default_and_no_markdown() {
     let t = target_server();
     let env = Env::new(t.port, false);
     let cmd = env.cmd_printing(GOOD_VERDICTS);
@@ -1404,7 +1409,7 @@ fn format_json_writes_reporte_json_by_default_and_no_markdown() {
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     assert!(!env.report().exists());
     assert!(
-        err(&o).contains("Reporte: sentihelx-report.json"),
+        err(&o).contains("Report: sentihelx-report.json"),
         "{}",
         err(&o)
     );
@@ -1437,12 +1442,12 @@ fn report_dash_writes_the_json_report_to_stdout_and_creates_no_file() {
         &[],
     );
     assert_eq!(code(&o), 0, "{}", err(&o));
-    // Todo stdout es el reporte: parsea entero como JSON.
+    // All of stdout is the report: it parses whole as JSON.
     let v: serde_json::Value = serde_json::from_str(&out(&o))
-        .unwrap_or_else(|e| panic!("stdout no es JSON ({e}): {}", out(&o)));
+        .unwrap_or_else(|e| panic!("stdout is not JSON ({e}): {}", out(&o)));
     assert_eq!(v["schema"], "sentihelx.report/1");
     assert_eq!(v["findings"].as_array().unwrap().len(), CATALOG_IDS.len());
-    // El progreso y el resumen siguen saliendo, por stderr.
+    // Progress and summary still go out, on stderr.
     assert!(
         err(&o).contains("[1/9] headers-csp-script-unsafe"),
         "{}",
@@ -1473,13 +1478,13 @@ fn scan_from_a_dir_without_catalog_toml_runs_the_embedded_catalog() {
         .map(|f| f["test_id"].as_str().unwrap())
         .collect();
     assert_eq!(ids, CATALOG_IDS);
-    // 9 pruebas en el catálogo, 1 deshabilitada: con identidades, las 8 restantes corren.
+    // 9 checks in the catalog, 1 disabled: with identities, the remaining 8 run.
     let ran = findings.iter().filter(|f| f["status"] == "ran").count();
     assert_eq!(ran, 8, "{}", err(&o));
 }
 
 #[test]
-fn format_sarif_writes_reporte_sarif_with_only_vulnerable_results() {
+fn format_sarif_writes_report_sarif_with_only_vulnerable_results() {
     let t = target_server_without_csp();
     let env = Env::new(t.port, false);
     let o = env.scan(&env.url(), &["--yes", "--format", "sarif"], &[]);
@@ -1564,7 +1569,7 @@ fn forced_id_mismatch_with_json_writes_no_file() {
         .filter_map(Result::ok)
         .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
         .collect();
-    assert!(leftovers.is_empty(), "quedaron temporales: {leftovers:?}");
+    assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
 }
 
 #[test]
@@ -1573,11 +1578,11 @@ fn explicit_format_md_equals_default() {
     let env = Env::new(t.port, false);
     let o = env.scan(&env.url(), &["--yes"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
-    // Las rutas canario (`/sentihelx-<16 alfanuméricos>`) son aleatorias por corrida y la fecha del encabezado cambia.
+    // The canary paths (`/sentihelx-<16 alphanumerics>`) are random per run and the header date changes.
     let canon = |s: String| {
         let s = s
             .lines()
-            .filter(|l| !l.starts_with("Fecha (UTC): "))
+            .filter(|l| !l.starts_with("Date (UTC): "))
             .collect::<Vec<_>>()
             .join(
                 "
@@ -1614,12 +1619,12 @@ fn structured_outputs_never_contain_target_credentials() {
         );
         assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
         let raw = std::fs::read_to_string(env.dir.path().join(file)).unwrap();
-        assert!(raw.contains("headers-csp-script-unsafe"), "{fmt} vacío");
+        assert!(raw.contains("headers-csp-script-unsafe"), "{fmt} empty");
         for secret in [SECRET_A, SECRET_B] {
-            assert!(!raw.contains(secret), "{file} filtra {secret}");
+            assert!(!raw.contains(secret), "{file} leaks {secret}");
         }
     }
-    // El eco devolvió la credencial B al scan: el test ejercita el riesgo real.
+    // The echo returned credential B to the scan: the test exercises the real risk.
     assert!(t.seen.lock().unwrap().iter().any(|r| r.contains(SECRET_B)));
 }
 
@@ -1632,7 +1637,7 @@ fn malformed_expires_at_exits_1_at_load_without_requests() {
         format!(
             "[[target]]\nurl = \"{}\"\nowner = true\nallow_private = true\n\
              [target.auth.identity_a]\ntype = \"bearer\"\nvalue = \"{SECRET_A}\"\nresource_id = \"r1\"\n\
-             [target.auth.identity_b]\ntype = \"bearer\"\nvalue = \"{SECRET_B}\"\nresource_id = \"r2\"\nexpires_at = \"manana\"\n",
+             [target.auth.identity_b]\ntype = \"bearer\"\nvalue = \"{SECRET_B}\"\nresource_id = \"r2\"\nexpires_at = \"tomorrow\"\n",
             env.url()
         ),
     )
@@ -1667,15 +1672,15 @@ fn unknown_key_in_targets_exits_1_at_load_without_requests_or_leaking_it() {
     assert_eq!(t.hits.load(Ordering::SeqCst), 0);
 }
 
-/// Huella que imprime el plan en `--dry-run` (sin mandar requests).
+/// Fingerprint printed by the plan in `--dry-run` (without sending requests).
 fn plan_fingerprint(env: &Env) -> String {
     let o = env.scan(&env.url(), &["--dry-run"], &[]);
     assert_eq!(code(&o), 0, "{}", err(&o));
     let stderr = err(&o);
     let hex = stderr
         .lines()
-        .find_map(|l| l.strip_prefix("Huella de la lista blanca: "))
-        .unwrap_or_else(|| panic!("el plan no imprime la huella:\n{stderr}"));
+        .find_map(|l| l.strip_prefix("Allowlist fingerprint: "))
+        .unwrap_or_else(|| panic!("the plan does not print the fingerprint:\n{stderr}"));
     assert_eq!(hex.len(), 12, "{hex}");
     assert!(
         hex.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')),
@@ -1685,12 +1690,12 @@ fn plan_fingerprint(env: &Env) -> String {
 }
 
 #[test]
-fn plan_prints_whitelist_fingerprint_stable_across_credentials_and_formatting() {
+fn plan_prints_allowlist_fingerprint_stable_across_credentials_and_formatting() {
     let base = plan_fingerprint(&Env::new(1, false));
     assert_eq!(base, plan_fingerprint(&Env::new(1, false)));
-    // Credenciales: no entran a la huella.
+    // Credentials: they do not enter the fingerprint.
     assert_eq!(base, plan_fingerprint(&Env::new(1, true)));
-    // Comentarios, espacios y orden de claves: tampoco.
+    // Comments, spaces and key order: neither.
     let env = Env::new(1, false);
     let targets = env.dir.path().join("targets.toml");
     std::fs::write(
@@ -1699,7 +1704,7 @@ fn plan_prints_whitelist_fingerprint_stable_across_credentials_and_formatting() 
     )
     .unwrap();
     assert_eq!(base, plan_fingerprint(&env));
-    // Un campo cubierto distinto sí la cambia.
+    // A different covered field does change it.
     std::fs::write(
         &targets,
         "[[target]]\nurl = \"http://127.0.0.1:1\"\nowner = true\nallow_private = true\nallowed_methods = [\"GET\"]\n",
@@ -1708,7 +1713,7 @@ fn plan_prints_whitelist_fingerprint_stable_across_credentials_and_formatting() 
     assert_ne!(base, plan_fingerprint(&env));
 }
 
-// ---- #31: --baseline ----
+// ---- --baseline ----
 
 #[test]
 fn json_report_carries_redacted_target_url_and_fingerprint() {
@@ -1720,7 +1725,10 @@ fn json_report_carries_redacted_target_url_and_fingerprint() {
     assert_eq!(v["schema"], "sentihelx.report/1");
     assert_eq!(v["target"]["url"], env.url());
     assert_eq!(v["target"]["fingerprint"], plan_fingerprint(&env));
-    assert!(v.get("baseline").is_none(), "sin --baseline no hay sección");
+    assert!(
+        v.get("baseline").is_none(),
+        "without --baseline there is no section"
+    );
 }
 
 #[test]
@@ -1737,19 +1745,19 @@ fn json_report_target_url_is_redacted() {
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     let raw = std::fs::read_to_string(env.dir.path().join("sentihelx-report.json")).unwrap();
     for secret in ["user:pw", "SQSECRET"] {
-        assert!(!raw.contains(secret), "{secret} en {raw}");
+        assert!(!raw.contains(secret), "{secret} in {raw}");
     }
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert!(v["target"]["url"].as_str().unwrap().contains("[REDACTED]"));
 }
 
-/// Banderas de `bl_server`: con CSP se arreglan las dos pruebas de CSP; con cabeceras, `headers-security-basic`.
+/// Flags of `bl_server`: with CSP the two CSP checks are fixed; with headers, `headers-security-basic`.
 const CSP: usize = 1;
 const HDRS: usize = 2;
 
-/// Target cuyo comportamiento cambia entre corridas: `mode` es una máscara de `CSP` y `HDRS`
-/// (0 = vulnerable en `headers-csp-script-unsafe` y `headers-security-basic`). `slow` hace que
-/// el siguiente `GET /` tarde más que el timeout de 5 s del runner (una sola vez).
+/// Target whose behavior changes between runs: `mode` is a mask of `CSP` and `HDRS`
+/// (0 = vulnerable in `headers-csp-script-unsafe` and `headers-security-basic`). `slow` makes
+/// the next `GET /` take longer than the runner's 5 s timeout (only once).
 fn bl_server() -> (Server, Arc<AtomicUsize>, Arc<std::sync::atomic::AtomicBool>) {
     let mode = Arc::new(AtomicUsize::new(0));
     let slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1770,17 +1778,17 @@ fn bl_server() -> (Server, Arc<AtomicUsize>, Arc<std::sync::atomic::AtomicBool>)
                     "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\n",
                 );
             }
-            http("200 OK", &h, "hola")
+            http("200 OK", &h, "hello")
         } else if line.starts_with("OPTIONS ") {
             http("204 No Content", "", "")
         } else {
-            http("404 Not Found", "", "nada")
+            http("404 Not Found", "", "nothing")
         }
     });
     (server, mode, slow)
 }
 
-/// `scan --yes` con reporte en `<dir>/<report>` y el formato dado.
+/// `scan --yes` with the report at `<dir>/<report>` and the given format.
 fn bl_scan(env: &Env, format: &str, report: &str, extra: &[&str]) -> Output {
     let path = env.dir.path().join(report);
     let mut args = vec![
@@ -1798,11 +1806,11 @@ fn bl_ok(o: &Output) {
     assert_eq!(code(o), 0, "{}{}", out(o), err(o));
 }
 
-/// `(test_id, clase)` de la sección `baseline` de un JSON, en orden.
+/// `(test_id, class)` of a JSON's `baseline` section, in order.
 fn bl_classes(v: &serde_json::Value) -> Vec<(String, String)> {
     v["baseline"]["tests"]
         .as_array()
-        .unwrap_or_else(|| panic!("sin baseline.tests: {v}"))
+        .unwrap_or_else(|| panic!("no baseline.tests: {v}"))
         .iter()
         .map(|t| {
             (
@@ -1828,7 +1836,7 @@ fn baseline_fixed_is_classified_in_all_three_formats() {
 
     let o = bl_scan(&env, "json", "now.json", &["--baseline", base]);
     bl_ok(&o);
-    assert!(err(&o).contains("Comparación con el baseline: 2 arreglado(s), 0 nuevo(s), 0 sigue(n), 0 sin comparar, 5 sin hallazgo, 2 sin veredicto en ambas corridas"), "{}", err(&o));
+    assert!(err(&o).contains("Baseline comparison: 2 fixed, 0 new, 0 persisting, 0 not comparable, 5 clean, 2 without a verdict in both runs"), "{}", err(&o));
     let v = read_json(&env.dir.path().join("now.json"));
     assert_eq!(
         bl_classes(&v),
@@ -1846,11 +1854,11 @@ fn baseline_fixed_is_classified_in_all_three_formats() {
 
     bl_ok(&bl_scan(&env, "md", "now.md", &["--baseline", base]));
     let md = std::fs::read_to_string(env.dir.path().join("now.md")).unwrap();
-    let cmp = &md[md.find("## Comparación con el baseline").expect(&md)..];
-    let fixed = &cmp[cmp.find("### Arreglado").expect(cmp)..];
-    assert!(!cmp.contains("### Sin comparar"), "{cmp}");
+    let cmp = &md[md.find("## Baseline comparison").expect(&md)..];
+    let fixed = &cmp[cmp.find("### Fixed").expect(cmp)..];
+    assert!(!cmp.contains("### Not comparable"), "{cmp}");
     assert!(
-        cmp.contains("- Sin veredicto en ambas corridas (no listadas): 2\n"),
+        cmp.contains("- No verdict in either run (not listed): 2\n"),
         "{cmp}"
     );
     assert!(
@@ -1859,11 +1867,11 @@ fn baseline_fixed_is_classified_in_all_three_formats() {
         "{cmp}"
     );
     assert!(
-        !cmp.contains("### Nuevo") && !cmp.contains("### Sigue"),
+        !cmp.contains("### New") && !cmp.contains("### Persisting"),
         "{cmp}"
     );
     assert!(
-        cmp.contains("- Arreglado: 2\n") && cmp.contains("- Nuevo: 0\n"),
+        cmp.contains("- Fixed: 2\n") && cmp.contains("- New: 0\n"),
         "{cmp}"
     );
 
@@ -1881,9 +1889,9 @@ fn baseline_fixed_is_classified_in_all_three_formats() {
 fn baseline_new_and_persisting_are_classified_in_all_three_formats() {
     let (t, mode, _) = bl_server();
     let env = Env::new(t.port, false);
-    mode.store(CSP, Ordering::SeqCst); // solo headers-security-basic vulnerable
+    mode.store(CSP, Ordering::SeqCst); // only headers-security-basic vulnerable
     bl_ok(&bl_scan(&env, "json", "base.json", &[]));
-    mode.store(0, Ordering::SeqCst); // ahora también headers-csp-script-unsafe
+    mode.store(0, Ordering::SeqCst); // now headers-csp-script-unsafe too
     let base = env.dir.path().join("base.json");
     let base = base.to_str().unwrap();
 
@@ -1899,14 +1907,14 @@ fn baseline_new_and_persisting_are_classified_in_all_three_formats() {
 
     bl_ok(&bl_scan(&env, "md", "now.md", &["--baseline", base]));
     let md = std::fs::read_to_string(env.dir.path().join("now.md")).unwrap();
-    let cmp = &md[md.find("## Comparación con el baseline").expect(&md)..];
-    let new = &cmp[cmp.find("### Nuevo").expect(cmp)..];
-    let new = &new[..new.find("### Sigue").expect(cmp)];
+    let cmp = &md[md.find("## Baseline comparison").expect(&md)..];
+    let new = &cmp[cmp.find("### New").expect(cmp)..];
+    let new = &new[..new.find("### Persisting").expect(cmp)];
     assert!(new.contains("- headers-csp-script-unsafe\n"), "{cmp}");
-    let sigue = &cmp[cmp.find("### Sigue").unwrap()..];
-    assert!(!cmp.contains("### Sin comparar"), "{cmp}");
+    let sigue = &cmp[cmp.find("### Persisting").unwrap()..];
+    assert!(!cmp.contains("### Not comparable"), "{cmp}");
     assert!(sigue.contains("- headers-security-basic\n"), "{cmp}");
-    assert!(!cmp.contains("### Arreglado"), "{cmp}");
+    assert!(!cmp.contains("### Fixed"), "{cmp}");
 
     bl_ok(&bl_scan(&env, "sarif", "now.sarif", &["--baseline", base]));
     let sarif = read_json(&env.dir.path().join("now.sarif"));
@@ -1915,7 +1923,7 @@ fn baseline_new_and_persisting_are_classified_in_all_three_formats() {
         results
             .iter()
             .find(|r| r["ruleId"] == rule)
-            .unwrap_or_else(|| panic!("sin resultado {rule}"))["baselineState"]
+            .unwrap_or_else(|| panic!("no result {rule}"))["baselineState"]
             .clone()
     };
     assert_eq!(results.len(), 2);
@@ -1929,7 +1937,7 @@ fn baseline_timeout_on_a_previously_vulnerable_test_is_never_fixed() {
     let env = Env::new(t.port, false);
     bl_ok(&bl_scan(&env, "json", "base.json", &[]));
     mode.store(CSP | HDRS, Ordering::SeqCst);
-    slow.store(true, Ordering::SeqCst); // el primer GET / (headers-csp-script-unsafe) hace timeout
+    slow.store(true, Ordering::SeqCst); // the first GET / (headers-csp-script-unsafe) times out
     let base = env.dir.path().join("base.json");
     let base = base.to_str().unwrap();
 
@@ -1947,12 +1955,12 @@ fn baseline_timeout_on_a_previously_vulnerable_test_is_never_fixed() {
     );
     assert!(!classes.contains(&pair("headers-csp-script-unsafe", "fixed")));
 
-    slow.store(true, Ordering::SeqCst); // la bandera se consumió en la corrida anterior
-    slow.store(true, Ordering::SeqCst); // la bandera se consumió en la corrida anterior
+    slow.store(true, Ordering::SeqCst); // the flag was consumed in the previous run
+    slow.store(true, Ordering::SeqCst); // the flag was consumed in the previous run
     bl_ok(&bl_scan(&env, "md", "now.md", &["--baseline", base]));
     let md = std::fs::read_to_string(env.dir.path().join("now.md")).unwrap();
-    let fixed = &md[md.find("### Arreglado").expect(&md)..];
-    let fixed = &fixed[..fixed.find("### Sin comparar").expect(&md)];
+    let fixed = &md[md.find("### Fixed").expect(&md)..];
+    let fixed = &fixed[..fixed.find("### Not comparable").expect(&md)];
     assert!(!fixed.contains("headers-csp-script-unsafe"), "{fixed}");
 }
 
@@ -1963,7 +1971,7 @@ fn without_baseline_md_and_sarif_carry_no_comparison() {
     bl_ok(&bl_scan(&env, "md", "a.md", &[]));
     bl_ok(&bl_scan(&env, "sarif", "a.sarif", &[]));
     let md = std::fs::read_to_string(env.dir.path().join("a.md")).unwrap();
-    assert!(!md.contains("Comparación con el baseline"), "{md}");
+    assert!(!md.contains("Baseline comparison"), "{md}");
     let sarif = std::fs::read_to_string(env.dir.path().join("a.sarif")).unwrap();
     assert!(sarif.contains("headers-security-basic"), "{sarif}");
     assert!(!sarif.contains("baselineState"), "{sarif}");
@@ -1983,36 +1991,36 @@ fn invalid_baselines_exit_1_before_any_request_even_with_dry_run() {
     let url = env.url();
     let cases: Vec<(&str, PathBuf, &str)> = vec![
         (
-            "inexistente",
-            env.dir.path().join("no-existe.json"),
-            "no se pudo leer",
+            "nonexistent",
+            env.dir.path().join("nonexistent.json"),
+            "could not read",
         ),
-        ("json inválido", bl_write(&env, "a.json", "{no"), "JSON"),
+        ("invalid json", bl_write(&env, "a.json", "{no"), "JSON"),
         (
-            "esquema ausente",
+            "schema missing",
             bl_write(&env, "b.json", r#"{"findings":[]}"#),
-            "esquema",
+            "schema",
         ),
         (
-            "esquema distinto",
+            "different schema",
             bl_write(
                 &env,
                 "c.json",
                 r#"{"schema":"sentihelx.report/2","findings":[]}"#,
             ),
-            "esquema",
+            "schema",
         ),
         (
-            "sin url de target (reporte anterior)",
+            "no target url (earlier report)",
             bl_write(
                 &env,
                 "d.json",
                 r#"{"schema":"sentihelx.report/1","findings":[]}"#,
             ),
-            "regenéralo",
+            "regenerate",
         ),
         (
-            "otro target",
+            "other target",
             bl_write(
                 &env,
                 "e.json",
@@ -2020,16 +2028,16 @@ fn invalid_baselines_exit_1_before_any_request_even_with_dry_run() {
                     r#"{{"schema":"sentihelx.report/1","target":{{"url":"http://127.0.0.1:1","fingerprint":"{fp}"}},"findings":[]}}"#
                 ),
             ),
-            "otro target",
+            "other target",
         ),
         (
-            "demasiado grande",
+            "too large",
             bl_write(&env, "f.json", &" ".repeat(4 * 1024 * 1024 + 1)),
-            "excede",
+            "exceeds the 4 MiB limit",
         ),
         (
             "markdown",
-            bl_write(&env, "g.json", "# Reporte de sentihelx\n\nHallazgos: 1\n"),
+            bl_write(&env, "g.json", "# sentihelx report\n\nFindings: 1\n"),
             "JSON",
         ),
     ];
@@ -2043,7 +2051,7 @@ fn invalid_baselines_exit_1_before_any_request_even_with_dry_run() {
             assert!(err(&o).contains(needle), "{name}: {}", err(&o));
         }
     }
-    assert_eq!(t.hits.load(Ordering::SeqCst), 0, "se mandaron requests");
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0, "requests were sent");
 }
 
 #[test]
@@ -2066,7 +2074,7 @@ fn different_fingerprint_with_same_url_warns_and_still_compares() {
     let dry = env.scan(&env.url(), &["--dry-run", "--baseline", base], &[]);
     bl_ok(&dry);
     assert!(
-        err(&dry).contains("Aviso: la lista blanca cambió desde el baseline"),
+        err(&dry).contains("Warning: the allowlist changed since the baseline"),
         "{}",
         err(&dry)
     );
@@ -2074,7 +2082,7 @@ fn different_fingerprint_with_same_url_warns_and_still_compares() {
     let o = bl_scan(&env, "json", "now.json", &["--baseline", base]);
     bl_ok(&o);
     assert!(
-        err(&o).contains("Aviso: la lista blanca cambió desde el baseline"),
+        err(&o).contains("Warning: the allowlist changed since the baseline"),
         "{}",
         err(&o)
     );
@@ -2085,7 +2093,7 @@ fn different_fingerprint_with_same_url_warns_and_still_compares() {
     bl_ok(&bl_scan(&env, "md", "now.md", &["--baseline", base]));
     let md = std::fs::read_to_string(env.dir.path().join("now.md")).unwrap();
     assert!(
-        md.contains("la lista blanca cambió desde el baseline"),
+        md.contains("the allowlist changed since the baseline"),
         "{md}"
     );
 }
@@ -2097,7 +2105,7 @@ fn hostile_baseline_text_never_reaches_any_output() {
     let fp = plan_fingerprint(&env);
     let hostile = serde_json::json!({
         "schema": "sentihelx.report/1",
-        "campo_futuro": {"x": 1},
+        "future_field": {"x": 1},
         "target": {"url": env.url(), "fingerprint": fp, "extra": "EVIL-TARGET-EXTRA"},
         "findings": [
             {"test_id": "evil Bearer HOSTILE-BEARER-TOKEN-123456789", "status": "ran",
@@ -2123,9 +2131,9 @@ fn hostile_baseline_text_never_reaches_any_output() {
             "EVIL-",
             "evil.test",
         ] {
-            assert!(!all.contains(needle), "{format}: {needle:?} en\n{all}");
+            assert!(!all.contains(needle), "{format}: {needle:?} in\n{all}");
         }
-        // el id hostil (no existe en el catálogo) se lista saneado; SARIF solo trae vulnerables
+        // the hostile id (not in the catalog) is listed sanitized; SARIF only carries vulnerable ones
         if format != "sarif" {
             assert!(raw.contains("evil"), "{format}: {raw}");
         }
@@ -2148,7 +2156,7 @@ fn baseline_and_output_in_the_same_path_work_and_stay_atomic() {
         .filter_map(Result::ok)
         .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
         .collect();
-    assert!(leftovers.is_empty(), "quedaron temporales: {leftovers:?}");
+    assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
 }
 
 #[test]
@@ -2186,7 +2194,7 @@ fn json_report_writes_generated_at_and_the_next_run_shows_it_everywhere() {
     let first = read_json(&env.dir.path().join("a.json"));
     let date = first["generated_at"]
         .as_str()
-        .expect("falta generated_at")
+        .expect("generated_at missing")
         .to_string();
     assert!(
         time::OffsetDateTime::parse(&date, &time::format_description::well_known::Rfc3339).is_ok(),
@@ -2199,7 +2207,7 @@ fn json_report_writes_generated_at_and_the_next_run_shows_it_everywhere() {
     let o = bl_scan(&env, "json", "b.json", &["--baseline", a]);
     bl_ok(&o);
     assert!(
-        err(&o).contains(&format!("(generado {date})")),
+        err(&o).contains(&format!("(generated {date})")),
         "{}",
         err(&o)
     );
@@ -2208,10 +2216,7 @@ fn json_report_writes_generated_at_and_the_next_run_shows_it_everywhere() {
 
     bl_ok(&bl_scan(&env, "md", "b.md", &["--baseline", a]));
     let md = std::fs::read_to_string(env.dir.path().join("b.md")).unwrap();
-    assert!(
-        md.contains(&format!("- Fecha del baseline: {date}\n")),
-        "{md}"
-    );
+    assert!(md.contains(&format!("- Baseline date: {date}\n")), "{md}");
 }
 
 #[test]
@@ -2220,9 +2225,9 @@ fn baseline_ids_with_control_characters_are_rejected_in_every_format() {
     let env = Env::new(t.port, false);
     let fp = plan_fingerprint(&env);
     for (name, id) in [
-        ("newline", "x\n## Sección falsa\n- [enlace](http://evil)"),
+        ("newline", "x\n## Fake section\n- [link](http://evil)"),
         ("ansi", "\u{1b}[2Jevil"),
-        ("largo", &"a".repeat(201)),
+        ("long", &"a".repeat(201)),
     ] {
         let hostile = serde_json::json!({
             "schema": "sentihelx.report/1",
@@ -2241,18 +2246,18 @@ fn baseline_ids_with_control_characters_are_rejected_in_every_format() {
             assert_eq!(code(&o), 1, "{name} {format}: {}{}", out(&o), err(&o));
             let all = format!("{}{}", out(&o), err(&o));
             assert!(all.contains("test_id"), "{all}");
-            for needle in ["falsa", "evil", "\u{1b}", "aaaa"] {
-                assert!(!all.contains(needle), "{name}: {needle:?} en {all}");
+            for needle in ["Fake", "evil", "\u{1b}", "aaaa"] {
+                assert!(!all.contains(needle), "{name}: {needle:?} in {all}");
             }
             assert!(!env.dir.path().join(&report).exists());
         }
     }
-    assert_eq!(t.hits.load(Ordering::SeqCst), 0, "se mandaron requests");
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0, "requests were sent");
 }
 
-// ---- #20: [target.paths] ----
+// ---- [target.paths] ----
 
-/// Agrega `[target.paths]` al `targets.toml` del entorno.
+/// Adds `[target.paths]` to the environment's `targets.toml`.
 fn add_paths(env: &Env, lines: &str) {
     let p = env.dir.path().join("targets.toml");
     let mut s = std::fs::read_to_string(&p).unwrap();
@@ -2260,7 +2265,7 @@ fn add_paths(env: &Env, lines: &str) {
     std::fs::write(p, s).unwrap();
 }
 
-/// Primera línea de cada petición que vio el servidor.
+/// First line of each request the server saw.
 fn request_lines(t: &Server) -> Vec<String> {
     t.seen
         .lock()
@@ -2291,12 +2296,12 @@ fn paths_override_runs_new_routes_and_plan_lists_them() {
     );
     let plan = err(&o);
     assert!(
-        plan.contains("auth-bypass-admin (GET /panel) [override de ruta; catálogo: /admin]"),
+        plan.contains("auth-bypass-admin (GET /panel) [path override; catalog: /admin]"),
         "{plan}"
     );
     assert!(
         plan.contains(
-            "idor-second-identity (GET /v1/orders/{id}) [override de ruta; catálogo: /api/resource/{id}]"
+            "idor-second-identity (GET /v1/orders/{id}) [path override; catalog: /api/resource/{id}]"
         ),
         "{plan}"
     );
@@ -2325,19 +2330,22 @@ fn without_paths_catalog_routes_and_plan_are_unchanged() {
 #[test]
 fn invalid_paths_exit_1_before_any_request_even_with_dry_run() {
     let cases: [(&str, &str); 7] = [
-        ("auth-bypass-admin = \"panel\"", "debe empezar con '/'"),
+        ("auth-bypass-admin = \"panel\"", "must start with '/'"),
         (
             "auth-bypass-admin = \"//evil.example/x\"",
-            "no puede contener '//'",
+            "cannot contain '//'",
         ),
         ("idor-second-identity = \"/v1/orders\"", "{id}"),
         (
             "auth-bypass-admin = \"/panel/{id}\"",
-            "no admite placeholders",
+            "placeholders are not supported",
         ),
         ("auth-bypass-admn = \"/panel\"", "auth-bypass-admn"),
-        ("exposed-files = \"/app\"", "no admite override"),
-        ("idor-second-identity = \"/v1/{id\"", "sin cierre"),
+        (
+            "exposed-files = \"/app\"",
+            "does not support a path override",
+        ),
+        ("idor-second-identity = \"/v1/{id\"", "missing '}'"),
     ];
     for (lines, needle) in cases {
         let t = target_server();
@@ -2351,7 +2359,7 @@ fn invalid_paths_exit_1_before_any_request_even_with_dry_run() {
             assert_eq!(
                 t.hits.load(Ordering::SeqCst),
                 0,
-                "{lines}: se mandaron requests"
+                "{lines}: requests were sent"
             );
             assert!(!env.report().exists());
         }
@@ -2359,7 +2367,7 @@ fn invalid_paths_exit_1_before_any_request_even_with_dry_run() {
 }
 
 #[test]
-fn baseline_without_overrides_then_run_with_overrides_warns_whitelist_changed() {
+fn baseline_without_overrides_then_run_with_overrides_warns_allowlist_changed() {
     let (t, _, _) = bl_server();
     let env = Env::new(t.port, false);
     bl_ok(&bl_scan(&env, "json", "base.json", &[]));
@@ -2369,7 +2377,7 @@ fn baseline_without_overrides_then_run_with_overrides_warns_whitelist_changed() 
     let o = bl_scan(&env, "json", "now.json", &["--baseline", base]);
     bl_ok(&o);
     assert!(
-        err(&o).contains("Aviso: la lista blanca cambió desde el baseline"),
+        err(&o).contains("Warning: the allowlist changed since the baseline"),
         "{}",
         err(&o)
     );
@@ -2379,15 +2387,15 @@ fn baseline_without_overrides_then_run_with_overrides_warns_whitelist_changed() 
 
 #[test]
 fn non_canonical_paths_exit_1_before_any_request_even_with_dry_run() {
-    // Líneas TOML tal como van en targets.toml (escapes de TOML incluidos).
+    // TOML lines as they go in targets.toml (TOML escapes included).
     let cases: [(&str, &str); 4] = [
-        ("auth-bypass-admin = \"/a/../b\"", "se enviaría como '/b'"),
-        ("auth-bypass-admin = \"/a\\\\b\"", "se enviaría como '/a/b'"),
+        ("auth-bypass-admin = \"/a/../b\"", "would be sent as '/b'"),
+        ("auth-bypass-admin = \"/a\\\\b\"", "would be sent as '/a/b'"),
         (
             "auth-bypass-admin = \"/panel#frag\"",
-            "se enviaría como '/panel'",
+            "would be sent as '/panel'",
         ),
-        ("auth-bypass-admin = \"/a\\bb\"", "forma canónica"),
+        ("auth-bypass-admin = \"/a\\bb\"", "canonical form"),
     ];
     for (lines, needle) in cases {
         let t = target_server();
@@ -2396,12 +2404,12 @@ fn non_canonical_paths_exit_1_before_any_request_even_with_dry_run() {
         for extra in [&["--yes"][..], &["--dry-run"][..]] {
             let o = env.scan(&env.url(), extra, &[]);
             assert_eq!(code(&o), 1, "{lines} {extra:?}: {}{}", out(&o), err(&o));
-            assert!(err(&o).contains("forma canónica"), "{lines}: {}", err(&o));
+            assert!(err(&o).contains("canonical form"), "{lines}: {}", err(&o));
             assert!(err(&o).contains(needle), "{lines}: {}", err(&o));
             assert_eq!(
                 t.hits.load(Ordering::SeqCst),
                 0,
-                "{lines}: se mandaron requests"
+                "{lines}: requests were sent"
             );
             assert!(!env.report().exists());
         }
@@ -2425,7 +2433,7 @@ fn accepted_override_is_printed_in_the_plan_exactly_as_the_server_receives_it() 
         let o = env.scan(&env.url(), &["--yes"], &[]);
         assert_eq!(code(&o), 0, "{path}: {}{}", out(&o), err(&o));
         assert!(
-            err(&o).contains(&format!("auth-bypass-admin (GET {path}) [override")),
+            err(&o).contains(&format!("auth-bypass-admin (GET {path}) [path override")),
             "{path}: {}",
             err(&o)
         );
@@ -2449,7 +2457,11 @@ fn override_on_a_test_with_both_path_and_path_template_prints_what_the_check_rea
     add_paths(&env, "t = \"/new\"");
     let o = env.scan(&env.url(), &["--yes"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
-    assert!(err(&o).contains("t (GET /new) [override"), "{}", err(&o));
+    assert!(
+        err(&o).contains("t (GET /new) [path override"),
+        "{}",
+        err(&o)
+    );
     let lines = request_lines(&t);
     assert_eq!(lines, vec!["GET /new HTTP/1.1".to_string()], "{lines:?}");
 }
@@ -2476,16 +2488,16 @@ fn config_error_never_leaks_target_credentials() {
     let env = Env::new(9, false);
     std::fs::write(
         env.dir.path().join("targets.toml"),
-        "[[target]]\nurl = \"https://u:clave_config@127.0.0.1:9/?token=tok_config\"\nowner = true\nfollow_redirects = true\n",
+        "[[target]]\nurl = \"https://u:key_config@127.0.0.1:9/?token=tok_config\"\nowner = true\nfollow_redirects = true\n",
     )
     .unwrap();
     let o = env.scan(
-        "https://u:clave_config@127.0.0.1:9/?token=tok_config",
+        "https://u:key_config@127.0.0.1:9/?token=tok_config",
         &["--yes"],
         &[],
     );
     assert_eq!(code(&o), 1, "{}{}", out(&o), err(&o));
-    assert!(!err(&o).contains("clave_config"), "{}", err(&o));
+    assert!(!err(&o).contains("key_config"), "{}", err(&o));
     assert!(!err(&o).contains("tok_config"), "{}", err(&o));
 }
 
@@ -2528,7 +2540,7 @@ fn llm_cmd_never_receives_sentihelx_llm_key_env() {
     let o = env.scan(
         &env.url(),
         &["--yes", "--llm-cmd", &cmd],
-        &[("SENTIHELX_LLM_KEY", "clave_privada_999")],
+        &[("SENTIHELX_LLM_KEY", "private_key_999")],
     );
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     assert_eq!(std::fs::read_to_string(&leak_file).unwrap(), "");
@@ -2543,23 +2555,23 @@ fn plan_prints_redacted_llm_backend_and_strips_ansi() {
         &[
             "--dry-run",
             "--llm-url",
-            "https://u:clave_llm@127.0.0.1:9999/v1?api_key=secreto_q",
+            "https://u:key_llm@127.0.0.1:9999/v1?api_key=secret_q",
             "--llm-model",
             "gpt\u{1b}[31m-x",
         ],
-        &[("SENTIHELX_LLM_KEY", "sk-no-imprimir")],
+        &[("SENTIHELX_LLM_KEY", "sk-do-not-print")],
     );
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     let s = err(&o);
     assert!(s.contains("LLM:"), "{s}");
-    assert!(!s.contains("clave_llm"), "{s}");
-    assert!(!s.contains("secreto_q"), "{s}");
-    assert!(!s.contains("sk-no-imprimir"), "{s}");
+    assert!(!s.contains("key_llm"), "{s}");
+    assert!(!s.contains("secret_q"), "{s}");
+    assert!(!s.contains("sk-do-not-print"), "{s}");
     assert!(!s.contains('\u{1b}'), "{s}");
 }
 
-/// Target que avisa por `rx` al recibir la primera petición y la retiene sin responder: el scan queda
-/// en vuelo con el manejador de Ctrl+C ya instalado (se instala al entrar a `main`).
+/// Target that signals through `rx` on receiving the first request and holds it without answering: the scan stays
+/// in flight with the Ctrl+C handler already installed (installed on entering `main`).
 #[cfg(unix)]
 fn holding_target_server() -> (Server, std::sync::mpsc::Receiver<()>) {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -2567,14 +2579,14 @@ fn holding_target_server() -> (Server, std::sync::mpsc::Receiver<()>) {
     let s = serve(move |_| {
         let _ = tx.lock().unwrap().send(());
         std::thread::sleep(std::time::Duration::from_secs(30));
-        http("200 OK", "", "tarde")
+        http("200 OK", "", "late")
     });
     (s, rx)
 }
 
-/// Lanza el scan contra el target que retiene, espera la primera petición y le manda `sigints` SIGINT
-/// reales (`kill -s INT`, sin crates). Devuelve el entorno, la salida, el tiempo desde la primera
-/// señal y las peticiones que recibió el target.
+/// Launches the scan against the holding target, waits for the first request and sends it `sigints` real
+/// SIGINTs (`kill -s INT`, no crates). Returns the environment, the output, the time since the first
+/// signal and the requests the target received.
 #[cfg(unix)]
 fn scan_interrupted(sigints: usize) -> (Env, Output, std::time::Duration, usize) {
     let (t, rx) = holding_target_server();
@@ -2591,33 +2603,33 @@ fn scan_interrupted(sigints: usize) -> (Env, Output, std::time::Duration, usize)
         .unwrap();
     let pid = child.id().to_string();
     rx.recv_timeout(std::time::Duration::from_secs(20))
-        .expect("el scan nunca pidió nada al target");
+        .expect("the scan never requested anything from the target");
     let sent = std::time::Instant::now();
     for i in 0..sigints {
         if i > 0 {
-            // Separadas: dos SIGINT pendientes a la vez se fusionan en una sola entrega.
+            // Separate: two pending SIGINTs at once merge into a single delivery.
             std::thread::sleep(std::time::Duration::from_millis(300));
         }
         let k = Command::new("kill")
             .args(["-s", "INT", &pid])
             .status()
             .unwrap();
-        assert!(k.success(), "kill -s INT {pid} falló");
+        assert!(k.success(), "kill -s INT {pid} failed");
     }
     let o = child.wait_with_output().unwrap();
     (env, o, sent.elapsed(), t.hits.load(Ordering::SeqCst))
 }
 
-/// Sin reporte ni temporales: la escritura atómica nunca empezó.
+/// No report or temp files: the atomic write never started.
 #[cfg(unix)]
 fn assert_no_report_left(env: &Env) {
-    assert!(!env.report().exists(), "quedó un reporte tras Ctrl+C");
+    assert!(!env.report().exists(), "a report was left after Ctrl+C");
     let tmps: Vec<_> = std::fs::read_dir(env.dir.path())
         .unwrap()
         .filter_map(|e| e.ok())
         .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
         .collect();
-    assert!(tmps.is_empty(), "temporales tras Ctrl+C: {tmps:?}");
+    assert!(tmps.is_empty(), "temp files after Ctrl+C: {tmps:?}");
 }
 
 #[cfg(unix)]
@@ -2625,10 +2637,10 @@ fn assert_no_report_left(env: &Env) {
 fn first_real_sigint_stops_scan_cooperatively_with_exit_130_and_no_report() {
     let (env, o, elapsed, hits) = scan_interrupted(1);
     assert_eq!(code(&o), 130, "{}", err(&o));
-    assert!(err(&o).contains("Interrumpido por Ctrl+C"), "{}", err(&o));
+    assert!(err(&o).contains("Interrupted by Ctrl+C"), "{}", err(&o));
     assert_no_report_left(&env);
-    // Cooperativo: la petición en vuelo agota su plazo (5 s) y no se manda ninguna otra.
-    assert_eq!(hits, 1, "el scan siguió pidiendo tras Ctrl+C");
+    // Cooperative: the in-flight request times out (5 s) and no other is sent.
+    assert_eq!(hits, 1, "the scan kept requesting after Ctrl+C");
     assert!(elapsed < std::time::Duration::from_secs(15), "{elapsed:?}");
 }
 
@@ -2638,9 +2650,9 @@ fn second_real_sigint_forces_immediate_exit_130_and_no_report() {
     let (env, o, elapsed, _) = scan_interrupted(2);
     assert_eq!(code(&o), 130, "{}", err(&o));
     assert_no_report_left(&env);
-    // Forzado: no espera el plazo de 5 s de la petición retenida.
+    // Forced: does not wait for the 5 s deadline of the held request.
     assert!(
         elapsed < std::time::Duration::from_secs(3),
-        "el segundo Ctrl+C no forzó la salida: {elapsed:?}"
+        "the second Ctrl+C did not force the exit: {elapsed:?}"
     );
 }
