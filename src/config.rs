@@ -553,28 +553,47 @@ pub(crate) fn host_is_local(parsed: &Url) -> bool {
     }
 }
 
+fn io_error(path: &Path, e: std::io::Error) -> ConfigError {
+    ConfigError::Io {
+        path: path.display().to_string(),
+        detail: format!("{e}. Fix: check that the folder exists and is writable, or pass another file with --targets"),
+    }
+}
+
+/// The text of `path`; a missing file is an empty allowlist.
+fn read_or_empty(path: &Path) -> Result<String, ConfigError> {
+    match std::fs::read_to_string(path) {
+        Ok(s) => Ok(s),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(io_error(path, e)),
+    }
+}
+
+/// `true` if `existing` already lists `parsed`, however it is spelled.
+fn lists(existing: &str, parsed: &Url) -> Result<bool, ConfigError> {
+    let wanted = canonical_url(parsed);
+    for t in &load_targets(existing)?.targets {
+        if canonical_url(&validate_target_url(&t.url)?) == wanted {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `path` already lists `url`: read-only, so `init` can answer without asking anything.
+pub fn is_listed(path: &Path, url: &str) -> Result<bool, ConfigError> {
+    lists(&read_or_empty(path)?, &validate_target_url(url.trim())?)
+}
+
 /// Appends a `[[target]]` for `url` to `path` (created if missing); the existing text is never rewritten.
 /// The result is validated with `load_targets` before anything is written. Writing is the caller's
 /// ownership decision: this does not ask.
 pub fn init_target(path: &Path, url: &str) -> Result<InitResult, ConfigError> {
     let url = url.trim();
     let parsed = validate_target_url(url)?;
-    let io_err = |e: std::io::Error| {
-        ConfigError::Io {
-        path: path.display().to_string(),
-        detail: format!("{e}. Fix: check that the folder exists and is writable, or pass another file with --targets"),
-    }
-    };
-    let existing = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(io_err(e)),
-    };
-    let wanted = canonical_url(&parsed);
-    for t in &load_targets(&existing)?.targets {
-        if canonical_url(&validate_target_url(&t.url)?) == wanted {
-            return Ok(InitResult::AlreadyPresent);
-        }
+    let existing = read_or_empty(path)?;
+    if lists(&existing, &parsed)? {
+        return Ok(InitResult::AlreadyPresent);
     }
     let quote = |s: &str| toml::Value::String(s.to_owned()).to_string();
     let methods: Vec<String> = INIT_METHODS.iter().map(|m| quote(m)).collect();
@@ -597,8 +616,8 @@ pub fn init_target(path: &Path, url: &str) -> Result<InitResult, ConfigError> {
         .create(true)
         .append(true)
         .open(path)
-        .map_err(io_err)?;
-    std::io::Write::write_all(&mut file, addition.as_bytes()).map_err(io_err)?;
+        .map_err(|e| io_error(path, e))?;
+    std::io::Write::write_all(&mut file, addition.as_bytes()).map_err(|e| io_error(path, e))?;
     Ok(InitResult::Added)
 }
 
@@ -828,6 +847,12 @@ mod tests {
     use std::net::Ipv6Addr;
 
     const CATALOG: &str = super::DEFAULT_CATALOG;
+    /// One `enabled = false` check: the shipped catalog has none, so the tests that need one append it.
+    const DISABLED_CHECK: &str = include_str!("../tests/fixtures/disabled-check.toml");
+
+    fn catalog_with_disabled() -> String {
+        format!("{CATALOG}\n{DISABLED_CHECK}")
+    }
 
     const TARGETS_OK: &str = r#"
 [[target]]
@@ -861,10 +886,9 @@ allowed_methods = ["GET", "HEAD", "OPTIONS"]
     #[test]
     fn config_real_catalog_loads() {
         let cat = load_catalog(CATALOG).expect("catalog.toml must be valid");
-        assert_eq!(cat.tests.len(), 9);
-        let disabled: Vec<_> = cat.tests.iter().filter(|t| !t.enabled).collect();
-        assert_eq!(disabled.len(), 1);
-        assert!(disabled[0].reason.is_some());
+        assert_eq!(cat.tests.len(), 8);
+        // A published catalog carries no discarded checks: users would see them as NotRun.
+        assert!(cat.tests.iter().all(|t| t.enabled));
         let idor = cat
             .tests
             .iter()
@@ -1439,7 +1463,7 @@ follow_redirects = false
     }
 
     fn overrides(extra: &str) -> Result<(), ConfigError> {
-        let cat = load_catalog(CATALOG).unwrap();
+        let cat = load_catalog(&catalog_with_disabled()).unwrap();
         validate_path_overrides(&paths_target(extra), &cat)
     }
 

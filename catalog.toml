@@ -63,16 +63,6 @@ fix = "Validate ownership or authorization of the requested resource against the
 reference = "https://cheatsheetseries.owasp.org/cheatsheets/Insecure_Direct_Object_Reference_Prevention_Cheat_Sheet.html"
 
 [[test]]
-id = "legacy-probe-disabled"
-category = "headers"
-severity = "low"
-method = "GET"
-path = "/"
-check = "csp_legacy_probe"
-enabled = false
-reason = "replaced by headers-csp-script-unsafe and headers-csp-style-unsafe; kept documented to explain why it was dropped"
-
-[[test]]
 id = "cookies-flags"
 category = "cookies"
 severity = "medium"

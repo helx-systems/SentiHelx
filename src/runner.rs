@@ -3187,7 +3187,12 @@ http_requests_total{user=\"u-secret\"} 7
     #[test]
     fn runner_real_catalog_one_finding_per_check_in_order() {
         let fx = spawn(|_| reply(404, &[], "x"));
-        let cat = load_catalog(include_str!("../catalog.toml")).unwrap();
+        let cat = load_catalog(&format!(
+            "{}\n{}",
+            include_str!("../catalog.toml"),
+            include_str!("../tests/fixtures/disabled-check.toml")
+        ))
+        .unwrap();
         let t = target(format!("http://{}", fx.addr), None);
         let out = run(&cat, &t, fx.addr, NOW, &mut |_| {});
         assert_eq!(out.len(), 9);
@@ -3195,7 +3200,7 @@ http_requests_total{user=\"u-secret\"} 7
             assert_eq!(f.order, i);
             assert_eq!(f.id, format!("{}#1", f.test_id));
         }
-        assert!(matches!(out[5].status, Status::NotRun(_))); // disabled
+        assert!(matches!(out[8].status, Status::NotRun(_))); // disabled, appended last
         assert_eq!(
             out[4].status,
             Status::NotRun("second identity missing".into())

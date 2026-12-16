@@ -111,6 +111,22 @@ fn echo_target_server() -> Server {
     serve(|req| http("200 OK", "", req))
 }
 
+/// The shipped catalog has no disabled check, so the tests that exercise `enabled = false` (NotRun with its
+/// reason, the 9-line plan, the SARIF notifications) scan with this one: the fixture entry sits where the
+/// retired probe used to be, between idor and cookies.
+fn catalog_with_disabled() -> String {
+    let real = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("catalog.toml"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    let disabled = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/disabled-check.toml"),
+    )
+    .unwrap()
+    .replace("\r\n", "\n");
+    let at = real.find("[[test]]\nid = \"cookies-flags\"").unwrap();
+    format!("{}{}\n{}", &real[..at], disabled, &real[at..])
+}
+
 struct Env {
     dir: TempDir,
     port: u16,
@@ -135,11 +151,7 @@ impl Env {
             ),
         )
         .unwrap();
-        std::fs::copy(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("catalog.toml"),
-            dir.path().join("catalog.toml"),
-        )
-        .unwrap();
+        std::fs::write(dir.path().join("catalog.toml"), catalog_with_disabled()).unwrap();
         Self { dir, port }
     }
 
@@ -552,6 +564,8 @@ fn failing_llm_command_degrades_with_warning_and_exit_0() {
     let o = env.scan(&env.url(), &["--yes", "--llm-cmd", "exit 5"], &[]);
     assert_eq!(code(&o), 0, "{}", err(&o));
     assert!(err(&o).contains("Warning: triage degraded"));
+    // A backend that failed is a warning; "no LLM configured" is only for the case with no backend.
+    assert!(!err(&o).contains("No LLM configured"), "{}", err(&o));
     let report = std::fs::read_to_string(env.report()).unwrap();
     assert!(report.contains("needs_review"));
     assert!(report.contains("llm_unavailable"));
@@ -614,7 +628,14 @@ fn no_llm_configured_runs_scan_with_explicit_notice() {
     let env = Env::new(t.port, false);
     let o = env.scan(&env.url(), &["--yes"], &[]);
     assert_eq!(code(&o), 0, "{}", err(&o));
-    assert!(err(&o).contains("no LLM configured; use --llm, --llm-cmd or --llm-url"));
+    // The default for a new user is a plain notice, not a failure; it names only the visible flags.
+    assert!(
+        err(&o).contains("No LLM configured: findings stay as needs_review. Add --llm claude or --llm ollama:<model> to label them."),
+        "{}",
+        err(&o)
+    );
+    assert!(!err(&o).contains("Warning"), "{}", err(&o));
+    assert!(!err(&o).contains("--llm-cmd"), "{}", err(&o));
     assert!(env.report().exists());
 }
 
@@ -1485,8 +1506,12 @@ fn scan_from_a_dir_without_catalog_toml_runs_the_embedded_catalog() {
         .iter()
         .map(|f| f["test_id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, CATALOG_IDS);
-    // 9 checks in the catalog, 1 disabled: with identities, the remaining 8 run.
+    let embedded: Vec<&str> = CATALOG_IDS
+        .into_iter()
+        .filter(|id| *id != "legacy-probe-disabled")
+        .collect();
+    assert_eq!(ids, embedded);
+    // The shipped catalog has 8 checks and none disabled: with identities, all 8 run.
     let ran = findings.iter().filter(|f| f["status"] == "ran").count();
     assert_eq!(ran, 8, "{}", err(&o));
 }
@@ -2722,6 +2747,32 @@ fn init_with_the_flag_creates_a_targets_file_that_scan_accepts() {
 }
 
 #[test]
+fn init_of_a_target_already_listed_exits_0_without_a_terminal_or_the_flag() {
+    let t = target_server();
+    let env = Env::new(t.port, true);
+    let path = env.dir.path().join("targets.toml");
+    let before = std::fs::read(&path).unwrap();
+    let o = bin(env.dir.path())
+        .args(["init", &env.url()])
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(
+        err(&o).contains(&format!("{} is already in targets.toml.", env.url())),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    // A different target still needs the attestation.
+    let o = bin(env.dir.path())
+        .args(["init", "http://127.0.0.1:9"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 2, "{}", err(&o));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[test]
 fn init_without_a_terminal_and_without_the_flag_writes_nothing_and_exits_2() {
     let dir = tempfile::tempdir().unwrap();
     let o = bin(dir.path())
@@ -2879,6 +2930,15 @@ fn checks_lists_the_enabled_checks_on_stdout_with_their_categories() {
     let o = bin(dir.path()).arg("checks").output().unwrap();
     assert_eq!(code(&o), 0, "{}", err(&o));
     let table = out(&o);
+    // A disabled check in a custom catalog is not listed either.
+    let custom = dir.path().join("with-disabled.toml");
+    std::fs::write(&custom, catalog_with_disabled()).unwrap();
+    let o2 = bin(dir.path())
+        .args(["checks", "--catalog"])
+        .arg(&custom)
+        .output()
+        .unwrap();
+    assert_eq!(out(&o2), table);
     let rows: Vec<Vec<&str>> = table
         .lines()
         .skip(1)

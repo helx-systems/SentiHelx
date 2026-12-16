@@ -1,0 +1,10 @@
+# Appended to the shipped catalog by the tests that exercise `enabled = false`; the shipped catalog has none.
+[[test]]
+id = "legacy-probe-disabled"
+category = "headers"
+severity = "low"
+method = "GET"
+path = "/"
+check = "csp_legacy_probe"
+enabled = false
+reason = "replaced by headers-csp-script-unsafe and headers-csp-style-unsafe; kept documented to explain why it was dropped"

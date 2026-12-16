@@ -561,7 +561,11 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     )
     .map_err(|e| CliError::new(e.exit_code() as u8, e))?;
 
-    if degraded {
+    if backend.is_none() {
+        eprintln!(
+            "No LLM configured: findings stay as needs_review. Add --llm claude or --llm ollama:<model> to label them."
+        );
+    } else if degraded {
         let why = llm_failure.unwrap_or_else(|| "verdicts out of schema or missing".into());
         eprintln!(
             "Warning: triage degraded ({}). Executed findings stay in needs_review until reviewed by hand.",
@@ -838,10 +842,7 @@ fn add_target(targets_path: &Path, url: &str, i_own_this: bool) -> Result<(), Cl
             eprintln!("Added {shown} to {}.", targets_path.display());
         }
         config::InitResult::AlreadyPresent => {
-            eprintln!(
-                "{shown} is already in {}: nothing changed.",
-                targets_path.display()
-            );
+            eprintln!("{shown} is already in {}.", targets_path.display());
         }
     }
     Ok(())
@@ -851,12 +852,6 @@ fn init(args: &InitArgs) -> Result<(), CliError> {
     let url = args.url.trim();
     config::validate_target_url(url).map_err(config_err)?;
     check_env_vars()?;
-    if !args.i_own_this && !interactive() {
-        return Err(CliError::new(
-            EXIT_DECLINED,
-            "no interactive terminal: nothing was written. Fix: run `sentihelx init` in a terminal, or add --i-own-this if you own the target",
-        ));
-    }
     let targets_path = settings::resolve_path(
         args.targets.as_deref(),
         "SENTIHELX_TARGETS",
@@ -864,6 +859,23 @@ fn init(args: &InitArgs) -> Result<(), CliError> {
         None,
         "targets.toml",
     );
+    // Already listed: nothing to write, so there is nothing to ask and no flag to require.
+    if config::is_listed(&targets_path, url)
+        .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?
+    {
+        eprintln!(
+            "{} is already in {}.",
+            baseline::display_url(url),
+            targets_path.display()
+        );
+        return Ok(());
+    }
+    if !args.i_own_this && !interactive() {
+        return Err(CliError::new(
+            EXIT_DECLINED,
+            "no interactive terminal: nothing was written. Fix: run `sentihelx init` in a terminal, or add --i-own-this if you own the target",
+        ));
+    }
     add_target(&targets_path, url, args.i_own_this)?;
     eprintln!("Next: sentihelx scan {}", baseline::display_url(url));
     Ok(())
