@@ -1353,6 +1353,101 @@ mod tests {
         assert_eq!(v["generated_at"], "2026-11-16T01:02:03Z");
     }
 
+    /// `sentihelx.report/1` is a public contract (docs/report-schema.md): removing or renaming a key here
+    /// needs a new schema version, and the doc has to name every key.
+    #[test]
+    fn render_json_with_pins_the_schema_keys_and_the_doc_names_them() {
+        let (findings, verdicts) = mixed();
+        let render = |comparison: Option<&Comparison>| -> serde_json::Value {
+            let raw = render_json_with(
+                &findings,
+                &verdicts,
+                "http://h.test",
+                "0123456789ab",
+                "2026-11-16T01:02:03Z",
+                &Cwes::new(),
+                comparison,
+            );
+            serde_json::from_str(&raw).unwrap()
+        };
+        let keys = |v: &serde_json::Value| -> Vec<String> {
+            let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+            k.sort();
+            k
+        };
+        let plain = render(None);
+        assert_eq!(
+            keys(&plain),
+            ["findings", "generated_at", "schema", "target"]
+        );
+        assert_eq!(keys(&plain["target"]), ["fingerprint", "url"]);
+        assert_eq!(
+            keys(&plain["findings"][0]),
+            [
+                "category",
+                "cwe",
+                "fix",
+                "id",
+                "label",
+                "rationale",
+                "reference",
+                "severity",
+                "source",
+                "status",
+                "status_reason",
+                "test_id",
+                "verdict",
+                "vulnerable",
+            ]
+        );
+        let compared = render(Some(&comparison_with("T0")));
+        assert_eq!(
+            keys(&compared),
+            ["baseline", "findings", "generated_at", "schema", "target"]
+        );
+        let baseline = &compared["baseline"];
+        assert_eq!(
+            keys(baseline),
+            [
+                "counts",
+                "fingerprint",
+                "fingerprint_matches",
+                "generated_at",
+                "tests"
+            ]
+        );
+        assert_eq!(
+            keys(&baseline["counts"]),
+            [
+                "clean",
+                "fixed",
+                "new",
+                "no_verdict",
+                "not_comparable",
+                "persisting"
+            ]
+        );
+        assert_eq!(keys(&baseline["tests"][0]), ["class", "test_id"]);
+
+        let doc = include_str!("../docs/report-schema.md");
+        let named = [
+            &compared,
+            &compared["target"],
+            &compared["findings"][0],
+            baseline,
+        ]
+        .into_iter()
+        .chain([&baseline["counts"], &baseline["tests"][0]])
+        .flat_map(keys);
+        for key in named {
+            assert!(
+                doc.contains(&format!("`{key}`")),
+                "docs/report-schema.md does not name `{key}`"
+            );
+        }
+        assert!(doc.contains("`\"sentihelx.report/1\"`"));
+    }
+
     #[test]
     fn escape_markdown_escapes_setext_headings_lists_and_keeps_ips_and_versions() {
         let escaped =

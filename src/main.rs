@@ -1076,6 +1076,47 @@ mod tests {
         );
     }
 
+    /// `docs/cli.md` documents the exit codes. The table must match the constants, in this order.
+    #[test]
+    fn exit_code_table_in_the_docs_matches_the_constants() {
+        // A Windows checkout may turn the line endings into CRLF.
+        let doc = include_str!("../docs/cli.md").replace("\r\n", "\n");
+        let section = doc
+            .split("\n## Exit codes\n")
+            .nth(1)
+            .expect("docs/cli.md has no `## Exit codes` section");
+        let section = section.split("\n## ").next().unwrap_or(section);
+        // Skip the header row and the separator row.
+        let documented: Vec<(String, String)> = section
+            .lines()
+            .filter(|l| l.starts_with('|'))
+            .skip(2)
+            .map(|l| {
+                let cells: Vec<&str> = l.trim_matches('|').split('|').map(str::trim).collect();
+                assert!(cells.len() >= 3, "malformed exit code row: {l}");
+                (cells[1].to_owned(), cells[0].to_owned())
+            })
+            .collect();
+        let id_mismatch = triage::TriageError::IdMismatch {
+            missing: vec![],
+            unexpected: vec![],
+        }
+        .exit_code();
+        let expected: Vec<(String, String)> = [
+            ("ok", 0),
+            ("config", EXIT_CONFIG as i32),
+            ("declined", EXIT_DECLINED as i32),
+            ("id-mismatch", id_mismatch),
+            ("findings", EXIT_FINDINGS as i32),
+            ("incomplete", EXIT_INCOMPLETE as i32),
+            ("interrupted", EXIT_INTERRUPTED),
+        ]
+        .iter()
+        .map(|(name, code)| (name.to_string(), code.to_string()))
+        .collect();
+        assert_eq!(documented, expected);
+    }
+
     #[test]
     fn must_refuse_only_when_both_streams_are_tty() {
         assert!(!must_refuse(true, true));
