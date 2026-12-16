@@ -705,7 +705,7 @@ mod tests {
     }
 
     #[test]
-    fn read_capped_propagates_read_errors() {
+    fn read_capped_returns_read_errors() {
         struct Broken;
         impl Read for Broken {
             fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {

@@ -13,7 +13,7 @@
       "status": "ran",
       "status_reason": null,
       "test_id": "headers-csp-script-unsafe",
-      "verdict": "VULNERABLE: script-src permite 'unsafe-inline'",
+      "verdict": "VULNERABLE: script-src allows 'unsafe-inline'",
       "vulnerable": true
     },
     {
@@ -29,7 +29,7 @@
       "status": "ran",
       "status_reason": null,
       "test_id": "headers-csp-style-unsafe",
-      "verdict": "OK: la CSP no permite 'unsafe-inline' en style-src/default-src",
+      "verdict": "OK: the CSP does not allow 'unsafe-inline' in style-src/default-src",
       "vulnerable": false
     },
     {
@@ -125,7 +125,7 @@
       "status": "ran",
       "status_reason": null,
       "test_id": "headers-security-basic",
-      "verdict": "VULNERABLE: faltan X-Content-Type-Options: nosniff, Referrer-Policy, X-Frame-Options o frame-ancestors en la CSP",
+      "verdict": "VULNERABLE: missing X-Content-Type-Options: nosniff, Referrer-Policy, X-Frame-Options or frame-ancestors in the CSP",
       "vulnerable": true
     },
     {
