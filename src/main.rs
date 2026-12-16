@@ -47,7 +47,7 @@ const LLM_TIMEOUT: Duration = Duration::from_secs(50);
 /// Los tests de integración acortan el timeout; en release es siempre 50 s.
 fn llm_timeout() -> Duration {
     #[cfg(debug_assertions)]
-    if let Some(ms) = std::env::var("CENTINELA_TEST_LLM_TIMEOUT_MS")
+    if let Some(ms) = std::env::var("SENTIHELX_TEST_LLM_TIMEOUT_MS")
         .ok()
         .and_then(|v| v.parse().ok())
     {
@@ -64,7 +64,7 @@ const EXIT_INTERRUPTED: i32 = 130;
 
 #[derive(Parser)]
 #[command(
-    name = "centinela",
+    name = "sentihelx",
     version,
     about = "Escáner de seguridad local con triaje LLM"
 )]
@@ -85,7 +85,7 @@ enum Command {
 struct EvalArgs {
     #[arg(long, default_value = "expected.toml")]
     expected: PathBuf,
-    /// Catálogo del que salen los criterios (mismo default que `scan`: `catalog.toml`, env CENTINELA_CATALOG o [paths])
+    /// Catálogo del que salen los criterios (mismo default que `scan`: `catalog.toml`, env SENTIHELX_CATALOG o [paths])
     #[arg(long)]
     catalog: Option<PathBuf>,
     /// Además de stdout, escribe el reporte (atómico) en esta ruta
@@ -124,9 +124,9 @@ enum Format {
 impl Format {
     fn default_report(self) -> &'static str {
         match self {
-            Format::Md => "reporte.md",
-            Format::Json => "reporte.json",
-            Format::Sarif => "reporte.sarif",
+            Format::Md => "sentihelx-report.md",
+            Format::Json => "sentihelx-report.json",
+            Format::Sarif => "sentihelx-report.sarif",
         }
     }
 }
@@ -142,19 +142,19 @@ struct ScanArgs {
     /// Salta la confirmación interactiva
     #[arg(long)]
     yes: bool,
-    /// Por defecto `targets.toml` (o env CENTINELA_TARGETS, o [paths] de centinela.toml)
+    /// Por defecto `targets.toml` (o env SENTIHELX_TARGETS, o [paths] de sentihelx.toml)
     #[arg(long)]
     targets: Option<PathBuf>,
-    /// Por defecto `catalog.toml` (o env CENTINELA_CATALOG, o [paths])
+    /// Por defecto `catalog.toml` (o env SENTIHELX_CATALOG, o [paths])
     #[arg(long)]
     catalog: Option<PathBuf>,
-    /// Por defecto `reporte.md`, `reporte.json` o `reporte.sarif` según --format (o env CENTINELA_REPORT, o [paths])
+    /// Por defecto `sentihelx-report.md`, `sentihelx-report.json` o `sentihelx-report.sarif` según --format (o env SENTIHELX_REPORT, o [paths])
     #[arg(long)]
     report: Option<PathBuf>,
     /// Formato del reporte: md (humanos), json o sarif 2.1.0 (CI)
     #[arg(long, value_enum, default_value = "md")]
     format: Format,
-    /// Compara con un reporte JSON anterior (centinela.report/1) del mismo target
+    /// Compara con un reporte JSON anterior (sentihelx.report/1) del mismo target
     #[arg(long)]
     baseline: Option<PathBuf>,
     #[command(flatten)]
@@ -167,13 +167,13 @@ struct ScanArgs {
     trust_llm_fp: bool,
 }
 
-/// Selección de backend LLM compartida por `scan` y `eval`. Precedencia: flag > env > centinela.toml.
+/// Selección de backend LLM compartida por `scan` y `eval`. Precedencia: flag > env > sentihelx.toml.
 #[derive(Args)]
 struct LlmArgs {
-    /// Preset de solo texto (sin herramientas): `claude` u `ollama:<modelo>` (env CENTINELA_LLM)
+    /// Preset de solo texto (sin herramientas): `claude` u `ollama:<modelo>` (env SENTIHELX_LLM)
     #[arg(long = "llm", conflicts_with_all = ["llm_cmd", "llm_url", "llm_model"])]
     preset: Option<String>,
-    /// Comando del LLM (prompt por stdin, respuesta por stdout), p. ej. `claude -p` (env CENTINELA_LLM_CMD)
+    /// Comando del LLM (prompt por stdin, respuesta por stdout), p. ej. `claude -p` (env SENTIHELX_LLM_CMD)
     #[arg(long, conflicts_with_all = ["llm_url", "llm_model"])]
     llm_cmd: Option<String>,
     /// Endpoint compatible con OpenAI /v1/chat/completions (requiere --llm-model)
@@ -181,7 +181,7 @@ struct LlmArgs {
     llm_url: Option<String>,
     #[arg(long, requires = "llm_url")]
     llm_model: Option<String>,
-    /// Archivo de configuración (por defecto `centinela.toml` en el cwd, si existe)
+    /// Archivo de configuración (por defecto `sentihelx.toml` en el cwd, si existe)
     #[arg(long)]
     config: Option<PathBuf>,
 }
@@ -192,12 +192,12 @@ fn env_var(k: &str) -> Option<String> {
 
 fn check_env_vars() -> Result<(), CliError> {
     for k in [
-        "CENTINELA_LLM",
-        "CENTINELA_LLM_CMD",
-        "CENTINELA_LLM_KEY",
-        "CENTINELA_TARGETS",
-        "CENTINELA_CATALOG",
-        "CENTINELA_REPORT",
+        "SENTIHELX_LLM",
+        "SENTIHELX_LLM_CMD",
+        "SENTIHELX_LLM_KEY",
+        "SENTIHELX_TARGETS",
+        "SENTIHELX_CATALOG",
+        "SENTIHELX_REPORT",
     ] {
         if let Err(std::env::VarError::NotUnicode(_)) = std::env::var(k) {
             return Err(config_err(format!(
@@ -208,11 +208,11 @@ fn check_env_vars() -> Result<(), CliError> {
     Ok(())
 }
 
-/// Ruta del catálogo, compartida por `scan` y `eval`: flag > CENTINELA_CATALOG > [paths] > `catalog.toml`.
+/// Ruta del catálogo, compartida por `scan` y `eval`: flag > SENTIHELX_CATALOG > [paths] > `catalog.toml`.
 fn catalog_path_of(flag: &Option<PathBuf>, file: &settings::FileConfig) -> PathBuf {
     settings::resolve_path(
         flag.as_deref(),
-        "CENTINELA_CATALOG",
+        "SENTIHELX_CATALOG",
         &env_var,
         file.paths.as_ref().and_then(|p| p.catalog.as_deref()),
         "catalog.toml",
@@ -251,7 +251,7 @@ impl LlmArgs {
             settings::LlmChoice::Preset(cmd) => Backend::Preset(cmd),
             settings::LlmChoice::Cmd(cmd) => Backend::Cmd(cmd),
             settings::LlmChoice::Http { url, model } => {
-                let key = env_var("CENTINELA_LLM_KEY").filter(|k| !k.is_empty());
+                let key = env_var("SENTIHELX_LLM_KEY").filter(|k| !k.is_empty());
                 llm::validate_http_url_policy(&url, key.is_some()).map_err(config_err)?;
                 Backend::Http { url, model, key }
             }
@@ -318,14 +318,14 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     };
     let targets_path = path_of(
         &args.targets,
-        "CENTINELA_TARGETS",
+        "SENTIHELX_TARGETS",
         from_file.and_then(|p| p.targets.as_ref()),
         "targets.toml",
     );
     let catalog_path = catalog_path_of(&args.catalog, &file);
     let report_path = path_of(
         &args.report,
-        "CENTINELA_REPORT",
+        "SENTIHELX_REPORT",
         from_file.and_then(|p| p.report.as_ref()),
         args.format.default_report(),
     );
@@ -423,7 +423,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         ));
     }
     #[cfg(debug_assertions)]
-    if std::env::var("CENTINELA_TEST_FORCE_ID_MISMATCH").as_deref() == Ok("1") {
+    if std::env::var("SENTIHELX_TEST_FORCE_ID_MISMATCH").as_deref() == Ok("1") {
         outcome.verdicts.pop(); // simula un bug de merge: solo para el test de exit 3
     }
     let degraded = llm_failure.is_some()
@@ -545,7 +545,7 @@ fn run_eval(args: &EvalArgs) -> Result<(), CliError> {
     let backend = args.llm.backend(&file)?.ok_or_else(|| {
         CliError::new(
             EXIT_CONFIG,
-            "eval requiere un LLM: usa --llm, --llm-cmd o --llm-url con --llm-model (o [llm] en centinela.toml)",
+            "eval requiere un LLM: usa --llm, --llm-cmd o --llm-url con --llm-model (o [llm] en sentihelx.toml)",
         )
     })?;
     let criteria = read_catalog(&catalog_path_of(&args.catalog, &file))?.criteria();

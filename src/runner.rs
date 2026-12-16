@@ -635,7 +635,7 @@ impl<'a> Ctx<'a> {
     fn auth_bypass(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
         let random = nonce();
         let protected = self.exec(log, &t.method, path_of(t)?, vec![])?;
-        let baseline = self.exec(log, &t.method, &format!("/centinela-{random}"), vec![])?;
+        let baseline = self.exec(log, &t.method, &format!("/sentihelx-{random}"), vec![])?;
         let distinct = !baseline.is_2xx() || protected.body != baseline.body;
         Ok(if protected.is_2xx() && distinct {
             format!(
@@ -730,7 +730,7 @@ impl<'a> Ctx<'a> {
         let baseline = self.exec(
             log,
             &t.method,
-            &format!("{base}/centinela-{random}"),
+            &format!("{base}/sentihelx-{random}"),
             vec![],
         )?;
         let mut found = Vec::new();
@@ -1507,7 +1507,7 @@ mod tests {
             None,
         );
         assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
-        assert!(f.request.contains("/centinela-"));
+        assert!(f.request.contains("/sentihelx-"));
     }
 
     #[test]
@@ -1614,7 +1614,7 @@ mod tests {
         assert!(!seen.contains(&"/admin".to_string()), "{seen:?}");
         // el baseline sigue siendo la ruta aleatoria
         assert!(
-            seen.iter().any(|p| p.starts_with("/centinela-")),
+            seen.iter().any(|p| p.starts_with("/sentihelx-")),
             "{seen:?}"
         );
     }
@@ -1875,16 +1875,16 @@ mod tests {
 
     #[test]
     fn runner_env_guard_restaura_aunque_haya_panico() {
-        const VAR: &str = "CENTINELA_TEST_ENV_GUARD";
+        const VAR: &str = "SENTIHELX_TEST_ENV_GUARD";
         std::env::set_var(VAR, "antes");
         let r = std::panic::catch_unwind(|| {
-            let _g = EnvGuard::set(&[VAR, "CENTINELA_TEST_ENV_GUARD_NUEVA"], "durante");
+            let _g = EnvGuard::set(&[VAR, "SENTIHELX_TEST_ENV_GUARD_NUEVA"], "durante");
             assert_eq!(std::env::var(VAR).unwrap(), "durante");
             panic!("a propósito");
         });
         assert!(r.is_err());
         assert_eq!(std::env::var(VAR).unwrap(), "antes");
-        assert_eq!(std::env::var_os("CENTINELA_TEST_ENV_GUARD_NUEVA"), None);
+        assert_eq!(std::env::var_os("SENTIHELX_TEST_ENV_GUARD_NUEVA"), None);
         std::env::remove_var(VAR);
     }
 

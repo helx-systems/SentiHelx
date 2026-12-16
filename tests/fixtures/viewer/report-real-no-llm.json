@@ -146,7 +146,7 @@
     }
   ],
   "generated_at": "2026-11-18T05:14:42.0825212Z",
-  "schema": "centinela.report/1",
+  "schema": "sentihelx.report/1",
   "target": {
     "fingerprint": "5bc121d28dd0",
     "url": "http://127.0.0.1:3917"

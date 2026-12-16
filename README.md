@@ -1,4 +1,4 @@
-# centinela
+# sentihelx
 
 Escáner de seguridad local para tus propios targets, con triaje por LLM opcional.
 
@@ -9,7 +9,7 @@ Escáner de seguridad local para tus propios targets, con triaje por LLM opciona
   ```bash
   cargo build --release
   ```
-  El binario queda en `target/release/centinela` (o `target/release/centinela.exe` en Windows).
+  El binario queda en `target/release/sentihelx` (o `target/release/sentihelx.exe` en Windows).
 - **Instalación local en PATH**:
   ```bash
   cargo install --path .
@@ -42,12 +42,12 @@ Prueba el escáner completo localmente en 30 segundos sin configurar staging ni 
 ## Uso
 
 ```
-centinela scan --target http://127.0.0.1:3000 [--dry-run] [--yes]
-               [--targets targets.toml] [--catalog catalog.toml] [--report reporte.md] [--format md|json|sarif]
-               [--baseline reporte.json]
+sentihelx scan --target http://127.0.0.1:3000 [--dry-run] [--yes]
+               [--targets targets.toml] [--catalog catalog.toml] [--report sentihelx-report.md] [--format md|json|sarif]
+               [--baseline sentihelx-report.json]
                [--fail-on <low|medium|high|critical>] [--trust-llm-fp]
                [--llm <preset> | --llm-cmd "<comando>" | --llm-url <url> --llm-model <modelo>]
-               [--config centinela.toml]
+               [--config sentihelx.toml]
 ```
 
 - `targets.toml` (fuera de git) es la lista blanca: cada `[[target]]` declara `url`, `owner = true`,
@@ -68,17 +68,17 @@ centinela scan --target http://127.0.0.1:3000 [--dry-run] [--yes]
   - El plan que se imprime antes de la confirmación marca cada prueba con override y muestra la ruta efectiva y la del catálogo. Las rutas entran en la huella de la lista blanca (solo si hay overrides: sin ellos la huella no cambia), así que agregarlas a un target con baseline dispara el aviso de que la lista blanca cambió.
 - Sin terminal interactiva y sin `--yes` aborta con exit 2. Salidas: 0 ok (incluso con triaje degradado), 1 config/autorización, 2 rechazo, 3 bug de IDs (sin reporte), 4 hallazgos sobre umbral (`--fail-on`), 5 scan incompleto (`--fail-on`), 130 Ctrl+C (cooperativo: el primer Ctrl+C corta sin escribir reporte; el segundo termina de inmediato).
 - `--fail-on <severidad>`: compuerta para CI. Sale con exit 4 si existen vulnerabilidades con severidad $\ge$ umbral (por defecto en CI, `likely_fp` del LLM no anula el exit 4 para evitar bypass por prompt injection indirecto desde el target hostil; usar `--trust-llm-fp` para permitir que el LLM descarte hallazgos); sale con exit 5 si alguna prueba quedó incompleta (`Status::TimedOut` o `Status::Degraded` por 429).
-- `--format <md|json|sarif>` (por defecto `md`): `md` escribe `reporte.md` para humanos; `json` y `sarif` son para CI y escriben `reporte.json` / `reporte.sarif` (o la ruta de `--report`). Mismos invariantes que el Markdown: orden del catálogo, aserción de IDs antes de escribir, escritura atómica y saneo de texto externo. Ninguno incluye petición ni respuesta crudas.
-  - `json`: `{"schema": "centinela.report/1", "generated_at", "target": {url, fingerprint}, "findings": [{id, test_id, category, severity, status, status_reason, vulnerable, verdict, label, source, rationale, fix, reference, cwe}]}` (`cwe` es `CWE-<n>` del catálogo o `null`). `target.url` va redactada (sin userinfo ni secretos de query o fragmento) y `target.fingerprint` es la huella de la lista blanca que imprime el plan. `generated_at` es el instante de la corrida (RFC 3339); la siguiente corrida que use este reporte como baseline lo muestra.
+- `--format <md|json|sarif>` (por defecto `md`): `md` escribe `sentihelx-report.md` para humanos; `json` y `sarif` son para CI y escriben `sentihelx-report.json` / `sentihelx-report.sarif` (o la ruta de `--report`). Mismos invariantes que el Markdown: orden del catálogo, aserción de IDs antes de escribir, escritura atómica y saneo de texto externo. Ninguno incluye petición ni respuesta crudas.
+  - `json`: `{"schema": "sentihelx.report/1", "generated_at", "target": {url, fingerprint}, "findings": [{id, test_id, category, severity, status, status_reason, vulnerable, verdict, label, source, rationale, fix, reference, cwe}]}` (`cwe` es `CWE-<n>` del catálogo o `null`). `target.url` va redactada (sin userinfo ni secretos de query o fragmento) y `target.fingerprint` es la huella de la lista blanca que imprime el plan. `generated_at` es el instante de la corrida (RFC 3339); la siguiente corrida que use este reporte como baseline lo muestra.
   - `sarif`: SARIF 2.1.0; una regla por prueba (`ruleId = test_id`), `results` solo con los hallazgos `VULNERABLE` (`level`: critical/high `error`, medium `warning`, low `note`) y las pruebas no ejecutadas, con timeout o degradadas como `invocations[0].toolExecutionNotifications`.
   - Límite de GitHub Code Scanning: un escáner de URLs no tiene archivo fuente, así que la ubicación de cada resultado es la URL del target (sin credenciales ni query secretos). GitHub recomienda que `artifactLocation.uri` sea una ruta relativa a la raíz del repositorio y rechaza la subida si un URI absoluto no coincide con el esquema de la raíz de código ([SARIF support for code scanning](https://docs.github.com/en/code-security/code-scanning/integrating-with-code-scanning/sarif-support-for-code-scanning)). Es SARIF 2.1.0 válido, pero la subida a GitHub Code Scanning no está verificada y probablemente exige reemplazar la URL por una ruta del repositorio.
-- `--baseline <reporte.json>` compara la corrida con un reporte JSON anterior (esquema `centinela.report/1`; nunca Markdown ni SARIF) y dice, por id de prueba, qué se arregló, qué es nuevo y qué sigue. Flujo:
-  1. `centinela scan --target URL --format json --report antes.json`
+- `--baseline <sentihelx-report.json>` compara la corrida con un reporte JSON anterior (esquema `sentihelx.report/1`; nunca Markdown ni SARIF) y dice, por id de prueba, qué se arregló, qué es nuevo y qué sigue. Flujo:
+  1. `sentihelx scan --target URL --format json --report antes.json`
   2. Se corrige el target.
-  3. `centinela scan --target URL --format json --report despues.json --baseline antes.json`
+  3. `sentihelx scan --target URL --format json --report despues.json --baseline antes.json`
   - Clases: `arreglado` (antes vulnerable, ahora corrió y no lo es), `nuevo` (ahora vulnerable y antes no, no había corrido o la prueba no existía), `sigue` (vulnerable en ambas), `sin comparar` (ahora sin veredicto —`not_run`, `timed_out` o `degraded`— habiéndolo tenido en el baseline, vulnerable o limpia; o una prueba antes vulnerable que ya no está en el catálogo). Un timeout o un 429 nunca cuentan como arreglado. Las pruebas que corrieron limpias y las que no tuvieron veredicto en ninguna de las dos corridas (p. ej. una deshabilitada o sin identidades) no se listan: solo se cuentan (`sin hallazgo` y `sin veredicto en ambas corridas`).
   - Sale como sección "Comparación con el baseline" en Markdown, objeto `baseline` en JSON (`generated_at` y huella del baseline, si la huella coincide, `counts` con `fixed`, `new`, `persisting`, `not_comparable`, `no_verdict` y `clean`, y la clase por prueba listada) y `baselineState` (`new` o `unchanged`) en cada resultado SARIF. Sin `--baseline` la salida no cambia, salvo los campos `target` y `generated_at` del JSON.
-  - Falla con exit 1 y sin mandar requests (también con `--dry-run`) si el archivo no existe o no se puede leer, excede el tope de 4 MiB, no es JSON, tiene un `test_id` de más de 200 bytes o con caracteres de control, no declara `centinela.report/1`, no trae `target` (reporte generado antes de `--baseline`: hay que regenerarlo) o es de otra URL. Una huella distinta con la misma URL no aborta: avisa "la lista blanca cambió desde el baseline" en el plan y en el reporte.
+  - Falla con exit 1 y sin mandar requests (también con `--dry-run`) si el archivo no existe o no se puede leer, excede el tope de 4 MiB, no es JSON, tiene un `test_id` de más de 200 bytes o con caracteres de control, no declara `sentihelx.report/1`, no trae `target` (reporte generado antes de `--baseline`: hay que regenerarlo) o es de otra URL. Una huella distinta con la misma URL no aborta: avisa "la lista blanca cambió desde el baseline" en el plan y en el reporte.
   - Del baseline solo se usan el esquema, la URL, la huella, `generated_at` (RFC 3339, si existe) y, por prueba, `test_id`, `status` y `vulnerable`; el resto se ignora y nada de su texto llega al reporte. Puede ser la misma ruta que `--report`: se lee entero antes de escribir.
 - Sin LLM configurado el scan corre igual y todo queda `needs_review` (`llm_unavailable`) con aviso.
 - **Visor de reportes.** `tools/report-viewer.html` es un solo archivo, sin servidor ni red, que muestra un reporte `--format json` agrupado por estado (exige acción, para revisar, probable falso positivo, sin veredicto, sin hallazgo) y su comparación con el baseline.
@@ -90,7 +90,7 @@ centinela scan --target http://127.0.0.1:3000 [--dry-run] [--yes]
 
 El LLM solo etiqueta (`confirmed` / `likely_fp` / `needs_review`); la severidad sale del catálogo. Cada hallazgo viaja con el `criterion` de su prueba en `catalog.toml` (la condición que la hace vulnerable y lo que se omite a propósito, escrita por el operador), pero nunca con el veredicto del check (`Finding.evidence`): el LLM juzga la evidencia contra el criterio. Una prueba habilitada sin `criterion` hace fallar la carga del catálogo (exit 1); el valor no puede estar vacío, tener más de 400 bytes, controles ni llaves. Se etiqueta `confirmed` si la evidencia cumple el criterio, aunque el problema parezca menor. Elige un backend (`--llm`, `--llm-cmd` y `--llm-url` son excluyentes):
 
-**Preset seguro** (`--llm` o env `CENTINELA_LLM`): expande a la invocación de solo texto, sin herramientas. Recomendado.
+**Preset seguro** (`--llm` o env `SENTIHELX_LLM`): expande a la invocación de solo texto, sin herramientas. Recomendado.
 
 | Preset | Comando que arma | Verificado |
 |---|---|---|
@@ -100,28 +100,28 @@ El LLM solo etiqueta (`confirmed` / `likely_fp` / `needs_review`); la severidad 
 `<modelo>` admite solo `[A-Za-z0-9._:/-]` y no puede empezar con `-` (el nombre llega a un shell). `codex` y `gemini` no son presets: su modo solo-texto no se verificó; úsalos con `--llm-cmd`.
 
 ```
-centinela scan --target <url> --llm claude
-centinela scan --target <url> --llm ollama:llama3.1:8b
+sentihelx scan --target <url> --llm claude
+sentihelx scan --target <url> --llm ollama:llama3.1:8b
 ```
 
-**Comando** (`--llm-cmd` o env `CENTINELA_LLM_CMD`): el prompt entra por stdin, la respuesta sale por stdout (50 s máx.). El comando corre con `CENTINELA_LLM_KEY` removida de su entorno: la key del backend HTTP no se hereda a un CLI externo.
+**Comando** (`--llm-cmd` o env `SENTIHELX_LLM_CMD`): el prompt entra por stdin, la respuesta sale por stdout (50 s máx.). El comando corre con `SENTIHELX_LLM_KEY` removida de su entorno: la key del backend HTTP no se hereda a un CLI externo.
 
 ```
-centinela scan --target <url> --llm-cmd "claude -p"
-centinela scan --target <url> --llm-cmd "codex exec"
-centinela scan --target <url> --llm-cmd "gemini -p"
-centinela scan --target <url> --llm-cmd "ollama run llama3"
+sentihelx scan --target <url> --llm-cmd "claude -p"
+sentihelx scan --target <url> --llm-cmd "codex exec"
+sentihelx scan --target <url> --llm-cmd "gemini -p"
+sentihelx scan --target <url> --llm-cmd "ollama run llama3"
 ```
 
-**HTTP** compatible con OpenAI `/v1/chat/completions` (Ollama, LM Studio, vLLM, OpenRouter). Key opcional en `CENTINELA_LLM_KEY` (Bearer solo si existe). Con key, un `http://` solo se acepta hacia loopback (`127.0.0.1`, `::1`, `localhost`); hacia cualquier otro host usa `https://` (exit 1 si no).
+**HTTP** compatible con OpenAI `/v1/chat/completions` (Ollama, LM Studio, vLLM, OpenRouter). Key opcional en `SENTIHELX_LLM_KEY` (Bearer solo si existe). Con key, un `http://` solo se acepta hacia loopback (`127.0.0.1`, `::1`, `localhost`); hacia cualquier otro host usa `https://` (exit 1 si no).
 
 ```
-centinela scan --target <url> --llm-url http://localhost:11434/v1/chat/completions --llm-model llama3
+sentihelx scan --target <url> --llm-url http://localhost:11434/v1/chat/completions --llm-model llama3
 ```
 
 El comando lo define solo el operador. `--llm-cmd` es para casos avanzados: el CLI que invoques puede tener herramientas y la evidencia del target es dato no confiable, así que imprime un aviso de inyección. Con preset el aviso dice "modo solo texto". Riesgo residual: ninguna mitigación de prompt es una garantía; la defensa real es correr el CLI sin herramientas, y un preset solo la da mientras el CLI respete ese modo.
 
-## Configuración (`centinela.toml`)
+## Configuración (`sentihelx.toml`)
 
 Archivo opcional en el cwd (fuera de control de versiones) o `--config <ruta>` (si se indica y no existe, exit 1). Evita repetir flags y olvidar el modo solo texto.
 
@@ -135,20 +135,20 @@ preset = "claude"
 [paths]
 targets = "targets.toml"
 catalog = "catalog.toml"
-report = "reporte.md"
+report = "sentihelx-report.md"
 ```
 
-- Precedencia, nivel por nivel: flag > entorno > archivo > default. Entorno: `CENTINELA_LLM`, `CENTINELA_LLM_CMD`, `CENTINELA_TARGETS`, `CENTINELA_CATALOG`, `CENTINELA_REPORT`. Un nivel que define un backend lo reemplaza entero (no se mezclan campos entre niveles).
+- Precedencia, nivel por nivel: flag > entorno > archivo > default. Entorno: `SENTIHELX_LLM`, `SENTIHELX_LLM_CMD`, `SENTIHELX_TARGETS`, `SENTIHELX_CATALOG`, `SENTIHELX_REPORT`. Un nivel que define un backend lo reemplaza entero (no se mezclan campos entre niveles).
 - Campos desconocidos, backends en conflicto, preset inválido o `[llm]` vacío abortan con exit 1 antes de mandar requests.
-- La clave API va solo en `CENTINELA_LLM_KEY`; un campo `key` en el archivo se rechaza.
-- Un `centinela.toml` descubierto solo por estar en el cwd (sin `--config`) no puede elegir `cmd` ni un backend HTTP (`url` + `model`): sale con exit 1 y pide `--config centinela.toml` o el flag equivalente. Así un repositorio clonado no ejecuta comandos ni envía tráfico (ni `CENTINELA_LLM_KEY`) sin que lo confirmes. Los presets sí se aceptan.
+- La clave API va solo en `SENTIHELX_LLM_KEY`; un campo `key` en el archivo se rechaza.
+- Un `sentihelx.toml` descubierto solo por estar en el cwd (sin `--config`) no puede elegir `cmd` ni un backend HTTP (`url` + `model`): sale con exit 1 y pide `--config sentihelx.toml` o el flag equivalente. Así un repositorio clonado no ejecuta comandos ni envía tráfico (ni `SENTIHELX_LLM_KEY`) sin que lo confirmes. Los presets sí se aceptan.
 
-## Evaluación del triaje (`centinela eval`)
+## Evaluación del triaje (`sentihelx eval`)
 
-Mide precisión y recall del triaje LLM contra un baseline heurístico ("la evidencia empieza por `VULNERABLE`": una evidencia `OK ... VULNERABLE` no cuenta como confirmada) sobre un holdout de verdad conocida. No usa `targets.toml` ni pide confirmación; exige un LLM (mismos flags que `scan`) y el catálogo (`--catalog`, con la misma resolución que `scan`: flag, `CENTINELA_CATALOG`, `[paths]` o `catalog.toml`), del que salen los criterios. Sin catálogo falla con exit 1; las filas cuyo `test_id` no está en él van sin criterio.
+Mide precisión y recall del triaje LLM contra un baseline heurístico ("la evidencia empieza por `VULNERABLE`": una evidencia `OK ... VULNERABLE` no cuenta como confirmada) sobre un holdout de verdad conocida. No usa `targets.toml` ni pide confirmación; exige un LLM (mismos flags que `scan`) y el catálogo (`--catalog`, con la misma resolución que `scan`: flag, `SENTIHELX_CATALOG`, `[paths]` o `catalog.toml`), del que salen los criterios. Sin catálogo falla con exit 1; las filas cuyo `test_id` no está en él van sin criterio.
 
 ```
-centinela eval --llm claude [--expected expected.toml] [--catalog catalog.toml] [--out eval.md]
+sentihelx eval --llm claude [--expected expected.toml] [--catalog catalog.toml] [--out eval.md]
 ```
 
 - `expected.toml` (fuera de git) lleva por `[[entry]]`: `id`, `split` (`calibration`|`holdout`), `truth` (`confirmed`|`likely_fp`, etiquetada a mano, no por el LLM) y el snapshot ya redactado del hallazgo: `test_id`, `category`, `request`, `response`, `evidence`. Campos desconocidos se rechazan. Formato de referencia con datos SINTÉTICOS: `expected.example.toml`.
@@ -171,7 +171,7 @@ centinela eval --llm claude [--expected expected.toml] [--catalog catalog.toml] 
 
 ## Límites conocidos
 
-centinela no promete cobertura total. Esto es lo que hoy no hace:
+sentihelx no promete cobertura total. Esto es lo que hoy no hace:
 
 - **Redacción de secretos de mejor esfuerzo.** Enmascara claves sensibles de JSON, formularios y URLs, `Bearer`, `Basic`, JWT, claves `AKIA`/`ASIA`, bloques `PRIVATE KEY` y las credenciales declaradas en `targets.toml`. En `Set-Cookie` quedan visibles el nombre de la cookie y los flags (`Secure`, `HttpOnly`, `SameSite`, `Max-Age`, `Priority`, `Partitioned`); el valor, `Path`, `Domain` y `Expires` salen como `[REDACTED]`. Un secreto con otro formato (token opaco sin prefijo, hex o base64 suelto, una cookie reflejada en HTML) pasa intacto. Revisa el reporte antes de compartirlo.
 - **`cookies-flags` y http.** Sobre un target http no evalúa `Secure` (lo anota como no evaluable): una cookie sin `Secure` en http no da hallazgo. Solo exime de `HttpOnly` a `XSRF-TOKEN` y `csrftoken` (nombre exacto, sin distinguir mayúsculas); otras cookies CSRF (`_csrf`, `csrf-token`) se siguen marcando.
@@ -200,11 +200,11 @@ cargo fmt --check
 - `tests/cli.rs` corre el binario real contra un target y un LLM fixture en `127.0.0.1`; los de `viewer` se describen en Uso.
 - **Ctrl+C real** (`cargo test --test cli sigint`): solo en Unix, con `SIGINT` y exit 130 sin reporte. En Windows no hay test: mandar `CTRL_C_EVENT` a un hijo exige Win32 (`GenerateConsoleCtrlEvent`) y un crate o `unsafe` (#7).
 - **Procesos colgados:** el test del LLM que no responde lanza un nieto acotado sin PowerShell (en Windows, `ping`) y comprueba que no queda vivo tras el timeout (#32).
-- **Mutaciones** para comprobar que un test puede fallar: compílalas con otro `CARGO_TARGET_DIR` (o `cargo clean -p centinela` después); con el mismo target cargo reutiliza el binario mutado y los resultados salen falsos.
+- **Mutaciones** para comprobar que un test puede fallar: compílalas con otro `CARGO_TARGET_DIR` (o `cargo clean -p sentihelx` después); con el mismo target cargo reutiliza el binario mutado y los resultados salen falsos.
 
 ## Nombre y versionado
 
-- **Binario y producto**: `centinela` (CLI ejecutable `centinela scan`, `centinela eval`).
+- **Binario y producto**: `sentihelx` (CLI ejecutable `sentihelx scan`, `sentihelx eval`).
 - **Repositorio**: `Zemamo`.
 - **Versionado**: SemVer (`0.1.0`). Los tags y releases formales se publican según el ciclo de releases del autor.
 

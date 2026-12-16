@@ -69,7 +69,7 @@ fn viewer_stays_under_size_budget() {
 #[test]
 fn viewer_knows_the_report_schema_and_selftest() {
     let html = viewer();
-    assert!(html.contains("centinela.report/1"));
+    assert!(html.contains("sentihelx.report/1"));
     assert!(html.contains("estadoDe"), "falta la función pura estadoDe");
     assert!(html.contains("selftest"), "falta el autochequeo ?selftest");
 }
@@ -115,7 +115,7 @@ fn viewer_fixtures_are_valid_reports() {
     for name in ["report-full.json", "report-clean.json"] {
         let text = std::fs::read_to_string(dir.join(name)).unwrap();
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(v["schema"], "centinela.report/1", "{name}");
+        assert_eq!(v["schema"], "sentihelx.report/1", "{name}");
         assert!(v["findings"].is_array(), "{name}");
     }
 }
@@ -192,7 +192,7 @@ fn viewer_primary_group_outweighs_the_rest() {
 #[test]
 fn viewer_microcopy_hides_codes_and_tells_how_to_generate_a_report() {
     let html = viewer();
-    assert!(html.contains("--format json --report reporte.json"));
+    assert!(html.contains("--format json --report sentihelx-report.json"));
     assert!(html.contains("no estaba en el baseline"));
     assert!(
         !html.contains("Sin etiqueta del LLM (' + limpio(f.source)"),
@@ -265,7 +265,7 @@ fn viewer_real_reports_follow_the_contract() {
         let text = std::fs::read_to_string(dir.join(name)).unwrap();
         assert!(!text.contains(":\\"), "{name} trae una ruta absoluta");
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(v["schema"], "centinela.report/1", "{name}");
+        assert_eq!(v["schema"], "sentihelx.report/1", "{name}");
         assert!(v["generated_at"].is_string() && v["target"]["fingerprint"].is_string());
         let findings = v["findings"].as_array().unwrap();
         assert!(findings.len() >= 8, "{name}");
@@ -426,7 +426,7 @@ fn viewer_hostile_fixture_is_valid_json_with_the_nasty_cases() {
     let dir = root().join("tests").join("fixtures").join("viewer");
     let text = std::fs::read_to_string(dir.join("report-hostile.json")).unwrap();
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(v["schema"], "centinela.report/1");
+    assert_eq!(v["schema"], "sentihelx.report/1");
     let findings = v["findings"].as_array().unwrap();
     assert!(findings.iter().any(|f| f["test_id"] == "__proto__"));
     assert!(findings
@@ -515,7 +515,7 @@ fn viewer_empty_and_error_states_have_no_meter_and_share_one_command() {
         "el error no lleva medidor"
     );
     assert!(
-        html.matches("centinela scan --target URL --format json --report reporte.json")
+        html.matches("sentihelx scan --target URL --format json --report sentihelx-report.json")
             .count()
             >= 2
     );
@@ -610,7 +610,7 @@ vm.createContext(ctx);
 const api = vm.runInContext(m[1] + '\n;({ validar })', ctx);
 const bad = [{ toString: null }, { valueOf: null, toString: null }, [], 5, null, true, {}];
 const base = (o) => Object.assign({ id: 'a#1', test_id: 'a', category: 'c', severity: 'high', status: 'ran', status_reason: null, vulnerable: true, verdict: 'v', label: null, source: null, rationale: null, fix: null, reference: null, cwe: null }, o);
-const doc = (f) => ({ schema: 'centinela.report/1', generated_at: 'x', target: { url: 'u', fingerprint: 'f' }, findings: [f] });
+const doc = (f) => ({ schema: 'sentihelx.report/1', generated_at: 'x', target: { url: 'u', fingerprint: 'f' }, findings: [f] });
 const counts = { fixed: 0, new: 0, persisting: 0, not_comparable: 0, clean: 0, no_verdict: 0 };
 const withBase = (t) => Object.assign(doc(base({})), { baseline: { generated_at: null, fingerprint: 'f', fingerprint_matches: true, counts, tests: [t] } });
 const optional = ['label', 'source', 'status_reason', 'rationale', 'fix', 'reference', 'cwe'];

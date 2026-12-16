@@ -1,5 +1,5 @@
 {
- "schema": "centinela.report/1",
+ "schema": "sentihelx.report/1",
  "generated_at": "2026-11-18T05:00:00Z",
  "target": {
   "url": "http://127.0.0.1:1/ab\u202ecd\u200bef\u00adgh\ufeffij\u2028kl\u2029mn\u2060op\udb40\udc41\udb40\udc42 fin\u001b[2J",

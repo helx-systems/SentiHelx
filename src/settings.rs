@@ -1,6 +1,6 @@
-//! `centinela.toml` opcional y resolución de la configuración del operador (issue #13).
+//! `sentihelx.toml` opcional y resolución de la configuración del operador (issue #13).
 //! Precedencia por nivel completo: flag > entorno > archivo > default. La key HTTP NO vive aquí:
-//! solo por `CENTINELA_LLM_KEY` (el archivo que la lleve se rechaza).
+//! solo por `SENTIHELX_LLM_KEY` (el archivo que la lleve se rechaza).
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -9,14 +9,14 @@ use serde::Deserialize;
 
 use crate::llm::{preset_command, PresetError};
 
-pub const DEFAULT_CONFIG: &str = "centinela.toml";
+pub const DEFAULT_CONFIG: &str = "sentihelx.toml";
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
     pub llm: Option<LlmSection>,
     pub paths: Option<PathsSection>,
-    /// `true` si salió del `centinela.toml` del cwd sin `--config` (no viene del archivo).
+    /// `true` si salió del `sentihelx.toml` del cwd sin `--config` (no viene del archivo).
     #[serde(skip)]
     pub implicit: bool,
 }
@@ -69,7 +69,7 @@ impl fmt::Display for SettingsError {
             Self::Toml { path, msg } => write!(f, "{path}: {msg}"),
             Self::KeyInFile => write!(
                 f,
-                "[llm] no admite `key`: la clave API va solo en la variable de entorno CENTINELA_LLM_KEY"
+                "[llm] no admite `key`: la clave API va solo en la variable de entorno SENTIHELX_LLM_KEY"
             ),
             Self::Blank(what) => write!(f, "{what} está vacío"),
             Self::UrlModelPair => write!(f, "url y model van juntos (url requiere model y al revés)"),
@@ -113,7 +113,7 @@ fn parse(src: &str, path: &str) -> Result<FileConfig, SettingsError> {
     Ok(cfg)
 }
 
-/// `explicit` (`--config`) debe existir; sin él, `centinela.toml` del cwd es opcional.
+/// `explicit` (`--config`) debe existir; sin él, `sentihelx.toml` del cwd es opcional.
 pub fn load(explicit: Option<&Path>) -> Result<FileConfig, SettingsError> {
     let path = explicit.unwrap_or(Path::new(DEFAULT_CONFIG));
     match std::fs::read_to_string(path) {
@@ -176,7 +176,7 @@ pub struct LlmFlags<'a> {
     pub model: Option<&'a str>,
 }
 
-/// Flag > entorno (`CENTINELA_LLM`, `CENTINELA_LLM_CMD`) > archivo. Variables vacías cuentan como ausentes.
+/// Flag > entorno (`SENTIHELX_LLM`, `SENTIHELX_LLM_CMD`) > archivo. Variables vacías cuentan como ausentes.
 pub fn resolve_llm(
     flags: &LlmFlags,
     env: &dyn Fn(&str) -> Option<String>,
@@ -187,8 +187,8 @@ pub fn resolve_llm(
     }
     let var = |k: &str| env(k).filter(|v| !v.is_empty());
     if let Some(c) = choose(
-        var("CENTINELA_LLM").as_deref(),
-        var("CENTINELA_LLM_CMD").as_deref(),
+        var("SENTIHELX_LLM").as_deref(),
+        var("SENTIHELX_LLM_CMD").as_deref(),
         None,
         None,
     )? {
@@ -250,7 +250,7 @@ mod tests {
     #[test]
     fn llm_precedence_flag_over_env_over_file_over_default() {
         let f = file("[llm]\ncmd = \"from-file\"");
-        let e = env_of(&[("CENTINELA_LLM_CMD", "from-env")]);
+        let e = env_of(&[("SENTIHELX_LLM_CMD", "from-env")]);
         let flags = LlmFlags {
             cmd: Some("from-flag"),
             ..NO_FLAGS
@@ -279,12 +279,12 @@ mod tests {
             preset: Some("claude"),
             ..NO_FLAGS
         };
-        let e = env_of(&[("CENTINELA_LLM_CMD", "x")]);
+        let e = env_of(&[("SENTIHELX_LLM_CMD", "x")]);
         assert_eq!(
             resolve_llm(&flags, &e, &FileConfig::default()).unwrap(),
             Some(LlmChoice::Preset("claude -p --tools \"\"".into()))
         );
-        let e = env_of(&[("CENTINELA_LLM", "ollama:m1")]);
+        let e = env_of(&[("SENTIHELX_LLM", "ollama:m1")]);
         let f = file("[llm]\ncmd = \"from-file\"");
         assert_eq!(
             resolve_llm(&NO_FLAGS, &e, &f).unwrap(),
@@ -308,7 +308,7 @@ cmd = \"from-file\"",
             ..NO_FLAGS
         };
         assert!(resolve_llm(&flags, &env_of(&[]), &f).is_ok());
-        let e = env_of(&[("CENTINELA_LLM_CMD", "from-env")]);
+        let e = env_of(&[("SENTIHELX_LLM_CMD", "from-env")]);
         assert!(resolve_llm(&NO_FLAGS, &e, &f).is_ok());
         f.implicit = false;
         assert!(resolve_llm(&NO_FLAGS, &env_of(&[]), &f).is_ok());
@@ -322,7 +322,7 @@ preset = \"claude\"",
 
     #[test]
     fn empty_env_var_counts_as_absent() {
-        let e = env_of(&[("CENTINELA_LLM_CMD", "")]);
+        let e = env_of(&[("SENTIHELX_LLM_CMD", "")]);
         let f = file("[llm]\ncmd = \"from-file\"");
         assert_eq!(
             resolve_llm(&NO_FLAGS, &e, &f).unwrap(),
@@ -332,17 +332,17 @@ preset = \"claude\"",
 
     #[test]
     fn paths_precedence_in_four_levels() {
-        let e = env_of(&[("CENTINELA_REPORT", "env.md")]);
+        let e = env_of(&[("SENTIHELX_REPORT", "env.md")]);
         let none = env_of(&[]);
         let flag = Path::new("flag.md");
         let from_file = Path::new("file.md");
         let r = |fl, e: &dyn Fn(&str) -> Option<String>, fi| {
-            resolve_path(fl, "CENTINELA_REPORT", e, fi, "reporte.md")
+            resolve_path(fl, "SENTIHELX_REPORT", e, fi, "sentihelx-report.md")
         };
         assert_eq!(r(Some(flag), &e, Some(from_file)), PathBuf::from("flag.md"));
         assert_eq!(r(None, &e, Some(from_file)), PathBuf::from("env.md"));
         assert_eq!(r(None, &none, Some(from_file)), PathBuf::from("file.md"));
-        assert_eq!(r(None, &none, None), PathBuf::from("reporte.md"));
+        assert_eq!(r(None, &none, None), PathBuf::from("sentihelx-report.md"));
     }
 
     #[test]
@@ -368,7 +368,7 @@ preset = \"claude\"",
         .unwrap_err();
         assert_eq!(e, SettingsError::KeyInFile);
         let msg = e.to_string();
-        assert!(msg.contains("CENTINELA_LLM_KEY") && !msg.contains("secreto-123"));
+        assert!(msg.contains("SENTIHELX_LLM_KEY") && !msg.contains("secreto-123"));
     }
 
     #[test]
@@ -385,7 +385,7 @@ preset = \"claude\"",
             bad("[llm]\npreset = \"ollama:a b\""),
             SettingsError::Preset(PresetError::BadModel(_))
         ));
-        let e = env_of(&[("CENTINELA_LLM", "claude"), ("CENTINELA_LLM_CMD", "x")]);
+        let e = env_of(&[("SENTIHELX_LLM", "claude"), ("SENTIHELX_LLM_CMD", "x")]);
         assert_eq!(
             resolve_llm(&NO_FLAGS, &e, &FileConfig::default()).unwrap_err(),
             SettingsError::Conflict
@@ -415,7 +415,7 @@ preset = \"claude\"",
     }
 
     #[test]
-    fn resolve_llm_rechaza_centinela_toml_implicito_con_http() {
+    fn resolve_llm_rechaza_sentihelx_toml_implicito_con_http() {
         let file = FileConfig {
             implicit: true,
             llm: Some(LlmSection {
@@ -443,7 +443,7 @@ preset = \"claude\"",
 
         let err_with_key = resolve_llm(
             &empty,
-            &|k| (k == "CENTINELA_LLM_KEY").then(|| "sk-secret".into()),
+            &|k| (k == "SENTIHELX_LLM_KEY").then(|| "sk-secret".into()),
             &file,
         )
         .expect_err("debía rechazar HTTP implícito con key");

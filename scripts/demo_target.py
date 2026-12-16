@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Servidor HTTP de demostración reproducible para centinela (Issue #29).
+"""Servidor HTTP de demostración reproducible para sentihelx (Issue #29).
 
 Simula un target local con las 8 vulnerabilidades detectadas por el catálogo,
 o en modo remediado (--fixed) para verificar el re-scan en verde.
@@ -145,7 +145,7 @@ def make_handler(fixed: bool):
     return DemoHandler
 
 def main():
-    parser = argparse.ArgumentParser(description="Target de prueba reproducible para centinela")
+    parser = argparse.ArgumentParser(description="Target de prueba reproducible para sentihelx")
     parser.add_argument("--port", type=int, default=3000, help="Puerto TCP a escuchar (default: 3000)")
     parser.add_argument("--fixed", action="store_true", help="Modo remediado (todas las pruebas pasan limpias)")
     args = parser.parse_args()

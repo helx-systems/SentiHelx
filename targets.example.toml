@@ -1,4 +1,4 @@
-# targets.example.toml — Lista blanca de objetivos de ejemplo para centinela.
+# targets.example.toml — Lista blanca de objetivos de ejemplo para sentihelx.
 # Copia este archivo a targets.toml (mantenlo FUERA de control de versiones).
 
 [[target]]

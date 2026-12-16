@@ -80,11 +80,11 @@ impl fmt::Display for BaselineError {
             Self::NotObject => write!(f, "el baseline debe ser un objeto JSON"),
             Self::Schema => write!(
                 f,
-                "el baseline no declara el esquema {REPORT_SCHEMA} (solo se compara contra un reporte JSON de centinela)"
+                "el baseline no declara el esquema {REPORT_SCHEMA} (solo se compara contra un reporte JSON de sentihelx)"
             ),
             Self::NoTarget => write!(
                 f,
-                "el baseline no trae la URL ni la huella del target (reporte anterior a --baseline): regenéralo con esta versión de centinela"
+                "el baseline no trae la URL ni la huella del target (reporte anterior a --baseline): regenéralo con esta versión de sentihelx"
             ),
             Self::Field(msg) => write!(f, "baseline inválido: {msg}"),
             Self::DuplicateId(id) => {
@@ -142,7 +142,7 @@ pub fn load(path: &Path) -> Result<Baseline, BaselineError> {
     parse(&src)
 }
 
-/// Valida un reporte `centinela.report/1` y extrae solo lo necesario; tolera campos desconocidos.
+/// Valida un reporte `sentihelx.report/1` y extrae solo lo necesario; tolera campos desconocidos.
 pub fn parse(src: &str) -> Result<Baseline, BaselineError> {
     let root: Value = serde_json::from_str(src).map_err(|e| BaselineError::Json(e.to_string()))?;
     let root = root.as_object().ok_or(BaselineError::NotObject)?;
@@ -415,7 +415,7 @@ mod tests {
 
     fn report(extra_target: &str, findings: &str) -> String {
         format!(
-            r#"{{"schema":"centinela.report/1","target":{{"url":"http://127.0.0.1:9","fingerprint":"0123456789ab"{extra_target}}},"findings":{findings}}}"#
+            r#"{{"schema":"sentihelx.report/1","target":{{"url":"http://127.0.0.1:9","fingerprint":"0123456789ab"{extra_target}}},"findings":{findings}}}"#
         )
     }
 
@@ -425,7 +425,7 @@ mod tests {
 
     #[test]
     fn parse_reads_only_the_needed_fields_and_ignores_unknown_ones() {
-        let src = r#"{"schema":"centinela.report/1","futuro":{"x":1},"target":{"url":"http://127.0.0.1:9","fingerprint":"0123456789ab","otro":true},"findings":[
+        let src = r#"{"schema":"sentihelx.report/1","futuro":{"x":1},"target":{"url":"http://127.0.0.1:9","fingerprint":"0123456789ab","otro":true},"findings":[
               {"test_id":"a","status":"ran","vulnerable":true,"evidence":"Bearer SECRETO","label":"confirmed","nuevo":1},
               {"test_id":"b","status":"ran","vulnerable":false},
               {"test_id":"c","status":"timed_out","vulnerable":true},
@@ -466,12 +466,12 @@ mod tests {
             ("no es json".into(), "JSON"),
             ("[]".into(), "objeto"),
             (r#"{"findings":[]}"#.into(), "esquema"),
-            (r#"{"schema":"centinela.report/2","findings":[]}"#.into(), "esquema"),
+            (r#"{"schema":"sentihelx.report/2","findings":[]}"#.into(), "esquema"),
             (r#"{"schema":5,"findings":[]}"#.into(), "esquema"),
             // generado antes de #31: sin target
-            (r#"{"schema":"centinela.report/1","findings":[]}"#.into(), "regenéralo"),
+            (r#"{"schema":"sentihelx.report/1","findings":[]}"#.into(), "regenéralo"),
             (
-                r#"{"schema":"centinela.report/1","target":{"fingerprint":"0123456789ab"},"findings":[]}"#.into(),
+                r#"{"schema":"sentihelx.report/1","target":{"fingerprint":"0123456789ab"},"findings":[]}"#.into(),
                 "regenéralo",
             ),
             (

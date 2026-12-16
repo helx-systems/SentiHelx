@@ -148,21 +148,21 @@ impl Env {
     }
 
     fn report(&self) -> PathBuf {
-        self.dir.path().join("reporte.md")
+        self.dir.path().join("sentihelx-report.md")
     }
 
     fn scan(&self, target: &str, extra: &[&str], envs: &[(&str, &str)]) -> Output {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_centinela"));
+        let mut c = Command::new(env!("CARGO_BIN_EXE_sentihelx"));
         c.current_dir(self.dir.path())
             .args(["scan", "--target", target])
             .args(extra)
-            .env_remove("CENTINELA_LLM_CMD")
-            .env_remove("CENTINELA_LLM_KEY")
-            .env_remove("CENTINELA_LLM")
-            .env_remove("CENTINELA_TARGETS")
-            .env_remove("CENTINELA_CATALOG")
-            .env_remove("CENTINELA_REPORT")
-            .env_remove("CENTINELA_TEST_FORCE_ID_MISMATCH")
+            .env_remove("SENTIHELX_LLM_CMD")
+            .env_remove("SENTIHELX_LLM_KEY")
+            .env_remove("SENTIHELX_LLM")
+            .env_remove("SENTIHELX_TARGETS")
+            .env_remove("SENTIHELX_CATALOG")
+            .env_remove("SENTIHELX_REPORT")
+            .env_remove("SENTIHELX_TEST_FORCE_ID_MISMATCH")
             .stdin(Stdio::null());
         for (k, v) in envs {
             c.env(k, v);
@@ -249,7 +249,7 @@ fn terminal_output_redacts_target_credentials() {
         dir.path().join("catalog.toml"),
     )
     .unwrap();
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_centinela"));
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_sentihelx"));
     let o2 = cmd
         .current_dir(dir.path())
         .args(["scan", "--target", &url_with_creds, "--dry-run"])
@@ -551,7 +551,7 @@ fn hanging_llm_command_times_out_degrades_and_leaves_no_process_alive() {
     let o = env.scan(
         &env.url(),
         &["--yes", "--llm-cmd", &hang],
-        &[("CENTINELA_TEST_LLM_TIMEOUT_MS", "3000")],
+        &[("SENTIHELX_TEST_LLM_TIMEOUT_MS", "3000")],
     );
     // El nieto hereda el stdout del scan: si sobrevive, `output()` espera su EOF (hasta ~15 s).
     assert!(
@@ -695,7 +695,7 @@ fn llm_cmd_and_llm_url_together_is_a_usage_error() {
 }
 
 fn write_config(env: &Env, body: &str) {
-    std::fs::write(env.dir.path().join("centinela.toml"), body).unwrap();
+    std::fs::write(env.dir.path().join("sentihelx.toml"), body).unwrap();
 }
 
 fn toml_str(s: &str) -> String {
@@ -714,7 +714,7 @@ fn config_file_selects_llm_and_report_path() {
             toml_str(&cmd)
         ),
     );
-    let o = env.scan(&env.url(), &["--yes", "--config", "centinela.toml"], &[]);
+    let o = env.scan(&env.url(), &["--yes", "--config", "sentihelx.toml"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     assert!(out(&o).contains("3 confirmed, 1 needs_review, 3 likely_fp, 2 NotRun"));
     let report = std::fs::read_to_string(env.dir.path().join("desde-archivo.md")).unwrap();
@@ -773,7 +773,7 @@ fn flag_overrides_env_overrides_config_file_paths() {
     let o = env.scan(
         &env.url(),
         &["--yes"],
-        &[("CENTINELA_REPORT", "entorno.md")],
+        &[("SENTIHELX_REPORT", "entorno.md")],
     );
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     assert!(env.dir.path().join("entorno.md").exists());
@@ -781,7 +781,7 @@ fn flag_overrides_env_overrides_config_file_paths() {
     let o = env.scan(
         &env.url(),
         &["--yes", "--report", "flag.md"],
-        &[("CENTINELA_REPORT", "entorno.md")],
+        &[("SENTIHELX_REPORT", "entorno.md")],
     );
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     assert!(env.dir.path().join("flag.md").exists());
@@ -796,7 +796,7 @@ fn bad_config_files_exit_1_before_any_request() {
         ("bogus = 1\n", "unknown field"),
         (
             "[llm]\nurl = \"http://x\"\nmodel = \"m\"\nkey = \"s3cret\"\n",
-            "CENTINELA_LLM_KEY",
+            "SENTIHELX_LLM_KEY",
         ),
         ("[llm]\npreset = \"claude\"\ncmd = \"x\"\n", "excluyentes"),
         (
@@ -863,7 +863,7 @@ fn forced_id_mismatch_exits_3_and_writes_no_report() {
     let o = env.scan(
         &env.url(),
         &["--yes", "--llm-cmd", &cmd],
-        &[("CENTINELA_TEST_FORCE_ID_MISMATCH", "1")],
+        &[("SENTIHELX_TEST_FORCE_ID_MISMATCH", "1")],
     );
     assert_eq!(code(&o), 3, "{}{}", out(&o), err(&o));
     assert!(!env.report().exists());
@@ -886,7 +886,7 @@ fn http_backend_with_key_sends_bearer_and_no_secrets_leak_anywhere() {
     let o = env.scan(
         &env.url(),
         &["--yes", "--llm-url", &llm_url, "--llm-model", "m"],
-        &[("CENTINELA_LLM_KEY", KEY)],
+        &[("SENTIHELX_LLM_KEY", KEY)],
     );
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
 
@@ -936,7 +936,7 @@ fn http_backend_without_key_sends_no_authorization() {
     assert!(!seen[0].to_ascii_lowercase().contains("authorization"));
 }
 
-// ---- centinela eval ----
+// ---- sentihelx eval ----
 
 fn example_blocks() -> Vec<String> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("expected.example.toml");
@@ -969,16 +969,16 @@ impl EvalEnv {
     }
 
     fn eval(&self, extra: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_centinela"))
+        Command::new(env!("CARGO_BIN_EXE_sentihelx"))
             .current_dir(self.dir.path())
             .arg("eval")
             .args(extra)
-            .env_remove("CENTINELA_LLM_CMD")
-            .env_remove("CENTINELA_LLM_KEY")
-            .env_remove("CENTINELA_LLM")
-            .env_remove("CENTINELA_TARGETS")
-            .env_remove("CENTINELA_CATALOG")
-            .env_remove("CENTINELA_REPORT")
+            .env_remove("SENTIHELX_LLM_CMD")
+            .env_remove("SENTIHELX_LLM_KEY")
+            .env_remove("SENTIHELX_LLM")
+            .env_remove("SENTIHELX_TARGETS")
+            .env_remove("SENTIHELX_CATALOG")
+            .env_remove("SENTIHELX_REPORT")
             .stdin(Stdio::null())
             .output()
             .unwrap()
@@ -1344,9 +1344,13 @@ fn format_json_writes_reporte_json_by_default_and_no_markdown() {
     );
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     assert!(!env.report().exists());
-    assert!(out(&o).contains("Reporte: reporte.json"), "{}", out(&o));
-    let v = read_json(&env.dir.path().join("reporte.json"));
-    assert_eq!(v["schema"], "centinela.report/1");
+    assert!(
+        out(&o).contains("Reporte: sentihelx-report.json"),
+        "{}",
+        out(&o)
+    );
+    let v = read_json(&env.dir.path().join("sentihelx-report.json"));
+    assert_eq!(v["schema"], "sentihelx.report/1");
     let findings = v["findings"].as_array().unwrap();
     let ids: Vec<&str> = findings
         .iter()
@@ -1371,10 +1375,10 @@ fn format_sarif_writes_reporte_sarif_with_only_vulnerable_results() {
     let o = env.scan(&env.url(), &["--yes", "--format", "sarif"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     assert!(!env.report().exists());
-    let v = read_json(&env.dir.path().join("reporte.sarif"));
+    let v = read_json(&env.dir.path().join("sentihelx-report.sarif"));
     assert_eq!(v["version"], "2.1.0");
     let run = &v["runs"][0];
-    assert_eq!(run["tool"]["driver"]["name"], "centinela");
+    assert_eq!(run["tool"]["driver"]["name"], "sentihelx");
     let rules: Vec<&str> = run["tool"]["driver"]["rules"]
         .as_array()
         .unwrap()
@@ -1416,9 +1420,9 @@ fn explicit_report_path_is_respected_with_format() {
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     assert_eq!(
         read_json(&env.dir.path().join("x.json"))["schema"],
-        "centinela.report/1"
+        "sentihelx.report/1"
     );
-    assert!(!env.dir.path().join("reporte.json").exists());
+    assert!(!env.dir.path().join("sentihelx-report.json").exists());
     assert!(!env.report().exists());
 }
 
@@ -1441,10 +1445,10 @@ fn forced_id_mismatch_with_json_writes_no_file() {
     let o = env.scan(
         &env.url(),
         &["--yes", "--llm-cmd", &cmd, "--format", "json"],
-        &[("CENTINELA_TEST_FORCE_ID_MISMATCH", "1")],
+        &[("SENTIHELX_TEST_FORCE_ID_MISMATCH", "1")],
     );
     assert_eq!(code(&o), 3, "{}{}", out(&o), err(&o));
-    assert!(!env.dir.path().join("reporte.json").exists());
+    assert!(!env.dir.path().join("sentihelx-report.json").exists());
     let leftovers: Vec<_> = std::fs::read_dir(env.dir.path())
         .unwrap()
         .filter_map(Result::ok)
@@ -1459,7 +1463,7 @@ fn explicit_format_md_equals_default() {
     let env = Env::new(t.port, false);
     let o = env.scan(&env.url(), &["--yes"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
-    // Las rutas canario (`/centinela-<16 alfanuméricos>`) son aleatorias por corrida y la fecha del encabezado cambia.
+    // Las rutas canario (`/sentihelx-<16 alfanuméricos>`) son aleatorias por corrida y la fecha del encabezado cambia.
     let canon = |s: String| {
         let s = s
             .lines()
@@ -1469,11 +1473,11 @@ fn explicit_format_md_equals_default() {
                 "
 ",
             );
-        s.split("/centinela-")
+        s.split("/sentihelx-")
             .enumerate()
             .map(|(i, p)| if i == 0 { p } else { &p[16..] })
             .collect::<Vec<_>>()
-            .join("/centinela-X")
+            .join("/sentihelx-X")
     };
     let default = canon(std::fs::read_to_string(env.report()).unwrap());
     let o = env.scan(&env.url(), &["--yes", "--format", "md"], &[]);
@@ -1489,7 +1493,10 @@ fn structured_outputs_never_contain_target_credentials() {
     let t = echo_target_server();
     let env = Env::new(t.port, true);
     let cmd = env.cmd_printing(GOOD_VERDICTS);
-    for (fmt, file) in [("json", "reporte.json"), ("sarif", "reporte.sarif")] {
+    for (fmt, file) in [
+        ("json", "sentihelx-report.json"),
+        ("sarif", "sentihelx-report.sarif"),
+    ] {
         let o = env.scan(
             &env.url(),
             &["--yes", "--llm-cmd", &cmd, "--format", fmt],
@@ -1599,8 +1606,8 @@ fn json_report_carries_redacted_target_url_and_fingerprint() {
     let env = Env::new(t.port, true);
     let o = env.scan(&env.url(), &["--yes", "--format", "json"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
-    let v = read_json(&env.dir.path().join("reporte.json"));
-    assert_eq!(v["schema"], "centinela.report/1");
+    let v = read_json(&env.dir.path().join("sentihelx-report.json"));
+    assert_eq!(v["schema"], "sentihelx.report/1");
     assert_eq!(v["target"]["url"], env.url());
     assert_eq!(v["target"]["fingerprint"], plan_fingerprint(&env));
     assert!(v.get("baseline").is_none(), "sin --baseline no hay sección");
@@ -1618,7 +1625,7 @@ fn json_report_target_url_is_redacted() {
     .unwrap();
     let o = env.scan(&url, &["--yes", "--format", "json"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
-    let raw = std::fs::read_to_string(env.dir.path().join("reporte.json")).unwrap();
+    let raw = std::fs::read_to_string(env.dir.path().join("sentihelx-report.json")).unwrap();
     for secret in ["user:pw", "SQSECRET"] {
         assert!(!raw.contains(secret), "{secret} en {raw}");
     }
@@ -1881,7 +1888,7 @@ fn invalid_baselines_exit_1_before_any_request_even_with_dry_run() {
             bl_write(
                 &env,
                 "c.json",
-                r#"{"schema":"centinela.report/2","findings":[]}"#,
+                r#"{"schema":"sentihelx.report/2","findings":[]}"#,
             ),
             "esquema",
         ),
@@ -1890,7 +1897,7 @@ fn invalid_baselines_exit_1_before_any_request_even_with_dry_run() {
             bl_write(
                 &env,
                 "d.json",
-                r#"{"schema":"centinela.report/1","findings":[]}"#,
+                r#"{"schema":"sentihelx.report/1","findings":[]}"#,
             ),
             "regenéralo",
         ),
@@ -1900,7 +1907,7 @@ fn invalid_baselines_exit_1_before_any_request_even_with_dry_run() {
                 &env,
                 "e.json",
                 &format!(
-                    r#"{{"schema":"centinela.report/1","target":{{"url":"http://127.0.0.1:1","fingerprint":"{fp}"}},"findings":[]}}"#
+                    r#"{{"schema":"sentihelx.report/1","target":{{"url":"http://127.0.0.1:1","fingerprint":"{fp}"}},"findings":[]}}"#
                 ),
             ),
             "otro target",
@@ -1912,7 +1919,7 @@ fn invalid_baselines_exit_1_before_any_request_even_with_dry_run() {
         ),
         (
             "markdown",
-            bl_write(&env, "g.json", "# Reporte de centinela\n\nHallazgos: 1\n"),
+            bl_write(&env, "g.json", "# Reporte de sentihelx\n\nHallazgos: 1\n"),
             "JSON",
         ),
     ];
@@ -1979,7 +1986,7 @@ fn hostile_baseline_text_never_reaches_any_output() {
     let env = Env::new(t.port, false);
     let fp = plan_fingerprint(&env);
     let hostile = serde_json::json!({
-        "schema": "centinela.report/1",
+        "schema": "sentihelx.report/1",
         "campo_futuro": {"x": 1},
         "target": {"url": env.url(), "fingerprint": fp, "extra": "EVIL-TARGET-EXTRA"},
         "findings": [
@@ -2108,7 +2115,7 @@ fn baseline_ids_with_control_characters_are_rejected_in_every_format() {
         ("largo", &"a".repeat(201)),
     ] {
         let hostile = serde_json::json!({
-            "schema": "centinela.report/1",
+            "schema": "sentihelx.report/1",
             "target": {"url": env.url(), "fingerprint": fp},
             "findings": [{"test_id": id, "status": "ran", "vulnerable": true}]
         });
@@ -2342,11 +2349,11 @@ fn implicit_config_with_llm_url_aborts_exit_1_with_and_without_key() {
     let t = target_server();
     let env = Env::new(t.port, false);
     std::fs::write(
-        env.dir.path().join("centinela.toml"),
+        env.dir.path().join("sentihelx.toml"),
         "[llm]\nurl = \"http://127.0.0.1:9999/v1\"\nmodel = \"llama3\"\n",
     )
     .unwrap();
-    for envs in [&[][..], &[("CENTINELA_LLM_KEY", "sk-secret-implicit")][..]] {
+    for envs in [&[][..], &[("SENTIHELX_LLM_KEY", "sk-secret-implicit")][..]] {
         let o = env.scan(&env.url(), &["--yes"], envs);
         assert_eq!(code(&o), 1, "{}{}", out(&o), err(&o));
         assert!(!err(&o).contains("sk-secret-implicit"), "{}", err(&o));
@@ -2378,13 +2385,13 @@ fn eval_forced_id_mismatch_exits_3_and_writes_no_out() {
     let env = EvalEnv::new(|_| true);
     let cmd = env.cmd_printing(&eval_llm_response());
     let outp = env.dir.path().join("eval.md");
-    let o = Command::new(env!("CARGO_BIN_EXE_centinela"))
+    let o = Command::new(env!("CARGO_BIN_EXE_sentihelx"))
         .current_dir(env.dir.path())
         .args(["eval", "--llm-cmd", &cmd, "--out", outp.to_str().unwrap()])
-        .env_remove("CENTINELA_LLM_CMD")
-        .env_remove("CENTINELA_LLM_KEY")
-        .env_remove("CENTINELA_LLM")
-        .env("CENTINELA_TEST_FORCE_ID_MISMATCH", "1")
+        .env_remove("SENTIHELX_LLM_CMD")
+        .env_remove("SENTIHELX_LLM_KEY")
+        .env_remove("SENTIHELX_LLM")
+        .env("SENTIHELX_TEST_FORCE_ID_MISMATCH", "1")
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -2394,7 +2401,7 @@ fn eval_forced_id_mismatch_exits_3_and_writes_no_out() {
 
 #[cfg(unix)]
 #[test]
-fn llm_cmd_never_receives_centinela_llm_key_env() {
+fn llm_cmd_never_receives_sentihelx_llm_key_env() {
     let t = target_server();
     let env = Env::new(t.port, false);
     let leak_file = env.dir.path().join("seen_key.txt");
@@ -2402,7 +2409,7 @@ fn llm_cmd_never_receives_centinela_llm_key_env() {
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\nprintf '%s' \"$CENTINELA_LLM_KEY\" > \"{}\"\nprintf '{{\"verdicts\":[]}}'\n",
+            "#!/bin/sh\nprintf '%s' \"$SENTIHELX_LLM_KEY\" > \"{}\"\nprintf '{{\"verdicts\":[]}}'\n",
             leak_file.display()
         ),
     )
@@ -2411,7 +2418,7 @@ fn llm_cmd_never_receives_centinela_llm_key_env() {
     let o = env.scan(
         &env.url(),
         &["--yes", "--llm-cmd", &cmd],
-        &[("CENTINELA_LLM_KEY", "clave_privada_999")],
+        &[("SENTIHELX_LLM_KEY", "clave_privada_999")],
     );
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     assert_eq!(std::fs::read_to_string(&leak_file).unwrap(), "");
@@ -2430,7 +2437,7 @@ fn plan_prints_redacted_llm_backend_and_strips_ansi() {
             "--llm-model",
             "gpt\u{1b}[31m-x",
         ],
-        &[("CENTINELA_LLM_KEY", "sk-no-imprimir")],
+        &[("SENTIHELX_LLM_KEY", "sk-no-imprimir")],
     );
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     let s = out(&o);
@@ -2462,11 +2469,11 @@ fn holding_target_server() -> (Server, std::sync::mpsc::Receiver<()>) {
 fn scan_interrupted(sigints: usize) -> (Env, Output, std::time::Duration, usize) {
     let (t, rx) = holding_target_server();
     let env = Env::new(t.port, false);
-    let child = Command::new(env!("CARGO_BIN_EXE_centinela"))
+    let child = Command::new(env!("CARGO_BIN_EXE_sentihelx"))
         .current_dir(env.dir.path())
         .args(["scan", "--target", &env.url(), "--yes"])
-        .env_remove("CENTINELA_LLM_CMD")
-        .env_remove("CENTINELA_LLM")
+        .env_remove("SENTIHELX_LLM_CMD")
+        .env_remove("SENTIHELX_LLM")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

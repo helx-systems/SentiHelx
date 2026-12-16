@@ -143,7 +143,7 @@ pub fn render_report_with(
     let mut ordered: Vec<&Finding> = findings.iter().collect();
     ordered.sort_by_key(|f| f.order);
 
-    let mut out = String::from("# Reporte de centinela\n\n");
+    let mut out = String::from("# Reporte de sentihelx\n\n");
     out.push_str(&format!("Fecha (UTC): {}\n", clean(generated_at)));
     out.push_str(&format!("Hallazgos: {}\n\n", findings.len()));
 
@@ -190,7 +190,7 @@ pub fn render_report_with(
             }
             let id = clean(&f.test_id);
             out.push_str(&format!(
-                "- Reverificar: tras corregir, repite `centinela scan --target <url>`; la prueba `{id}` debe terminar con veredicto `OK`. Para compararlo con esta corrida, guarda antes un `--format json` y pásalo con `--baseline`: `{id}` debe salir como Arreglado.\n"
+                "- Reverificar: tras corregir, repite `sentihelx scan --target <url>`; la prueba `{id}` debe terminar con veredicto `OK`. Para compararlo con esta corrida, guarda antes un `--format json` y pásalo con `--baseline`: `{id}` debe salir como Arreglado.\n"
             ));
         }
         out.push('\n');
@@ -235,7 +235,7 @@ fn opt_clean(s: &Option<String>) -> Option<String> {
 /// `test_id` -> `CWE-<n>`, tomado del catálogo (`Catalog::cwes`).
 pub type Cwes = HashMap<String, String>;
 
-pub(crate) const REPORT_SCHEMA: &str = "centinela.report/1";
+pub(crate) const REPORT_SCHEMA: &str = "sentihelx.report/1";
 
 /// Sección Markdown de `--baseline`: conteos, aviso de huella y las cuatro listas por id de prueba.
 pub fn render_comparison(c: &Comparison) -> String {
@@ -463,7 +463,7 @@ pub fn render_sarif_with(
                 "level": sarif_level(f.severity),
                 "message": {"text": strip_ansi(&f.evidence)},
                 "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}],
-                "partialFingerprints": {"centinela/findingId": strip_ansi(&f.id)},
+                "partialFingerprints": {"sentihelx/findingId": strip_ansi(&f.id)},
                 "properties": {
                     "severity": severity_text(f.severity),
                     "label": v.map(|v| label_text(v.label)),
@@ -498,7 +498,7 @@ pub fn render_sarif_with(
 
     let mut run = serde_json::json!({
         "tool": {"driver": {
-            "name": "centinela",
+            "name": "sentihelx",
             "version": env!("CARGO_PKG_VERSION"),
             "rules": rules,
         }},
@@ -743,7 +743,7 @@ mod tests {
     #[test]
     fn atomic_writer_writes_final_file_and_no_tmp() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("reporte.md");
+        let path = dir.path().join("sentihelx-report.md");
         let writer = AtomicFileWriter { path: path.clone() };
         writer.write_report("# hola\n").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "# hola\n");
@@ -753,7 +753,7 @@ mod tests {
     #[test]
     fn atomic_writer_overwrites_existing_report() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("reporte.md");
+        let path = dir.path().join("sentihelx-report.md");
         fs::write(&path, "viejo ".repeat(1000)).unwrap();
         let writer = AtomicFileWriter { path: path.clone() };
         writer.write_report("nuevo").unwrap();
@@ -764,7 +764,7 @@ mod tests {
     #[test]
     fn atomic_writer_failure_leaves_no_target_and_no_tmp() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("no_existe").join("reporte.md");
+        let path = dir.path().join("no_existe").join("sentihelx-report.md");
         let writer = AtomicFileWriter { path: path.clone() };
         assert!(writer.write_report("x").is_err());
         assert!(!path.exists());
@@ -810,7 +810,7 @@ mod tests {
             .lines()
             .find(|l| l.starts_with("- Reverificar: "))
             .unwrap();
-        assert!(line.contains("centinela scan --target"), "{line}");
+        assert!(line.contains("sentihelx scan --target"), "{line}");
         assert!(line.contains("--baseline"), "{line}");
         assert!(line.contains("`T0`") && line.contains("`OK`"), "{line}");
     }
@@ -985,7 +985,7 @@ mod tests {
         };
         assert_eq!(by_test("T2")["cwe"], "CWE-942");
         assert!(by_test("T0")["cwe"].is_null());
-        assert_eq!(v["schema"], "centinela.report/1");
+        assert_eq!(v["schema"], "sentihelx.report/1");
     }
 
     #[test]
@@ -1096,7 +1096,7 @@ mod tests {
     fn render_json_emits_exact_fields_in_catalog_order() {
         let (findings, verdicts) = mixed();
         let v = json_of(&findings, &verdicts);
-        assert_eq!(v["schema"], "centinela.report/1");
+        assert_eq!(v["schema"], "sentihelx.report/1");
         let arr = v["findings"].as_array().unwrap();
         assert_eq!(arr.len(), 5);
         let ids: Vec<&str> = arr.iter().map(|f| f["id"].as_str().unwrap()).collect();
@@ -1177,7 +1177,7 @@ mod tests {
             "https://json.schemastore.org/sarif-2.1.0.json"
         );
         let driver = &v["runs"][0]["tool"]["driver"];
-        assert_eq!(driver["name"], "centinela");
+        assert_eq!(driver["name"], "sentihelx");
         assert_eq!(driver["version"], env!("CARGO_PKG_VERSION"));
         let rules = driver["rules"].as_array().unwrap();
         let ids: Vec<&str> = rules.iter().map(|r| r["id"].as_str().unwrap()).collect();
@@ -1206,7 +1206,7 @@ mod tests {
             "level": "error",
             "message": {"text": "VULNERABLE: falta cabecera"},
             "locations": [{"physicalLocation": {"artifactLocation": {"uri": "https://t.test/app"}}}],
-            "partialFingerprints": {"centinela/findingId": "T2#0"},
+            "partialFingerprints": {"sentihelx/findingId": "T2#0"},
             "properties": {"severity":"critical","label":"confirmed","source":"llm","rationale":"real","id":"T2#0"}
         });
         assert_eq!(results[0], expected);
@@ -1404,10 +1404,10 @@ mod tests {
     #[test]
     fn atomic_writer_refuses_to_clobber_existing_pid_tmp() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("reporte.md");
+        let path = dir.path().join("sentihelx-report.md");
         let existing_tmp = dir
             .path()
-            .join(format!("reporte.md.{}.tmp", std::process::id()));
+            .join(format!("sentihelx-report.md.{}.tmp", std::process::id()));
         fs::write(&existing_tmp, "ajeno").unwrap();
         let writer = AtomicFileWriter { path: path.clone() };
         assert!(writer.write_report("nuevo").is_err());

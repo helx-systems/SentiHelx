@@ -1,4 +1,4 @@
-//! `centinela eval`: precisión/recall del triaje LLM contra un baseline heurístico, sobre un holdout
+//! `sentihelx eval`: precisión/recall del triaje LLM contra un baseline heurístico, sobre un holdout
 //! de verdad conocida (specs/02_TRD.md fila Evaluación, specs/05_BACKEND_SCHEMA.md §1.1,
 //! specs/06_GATES.md G5.1-G5.2).
 //!
@@ -232,7 +232,7 @@ pub fn run(
     #[allow(unused_mut)]
     let mut outcome = triage::merge(&findings, Ok(parsed));
     #[cfg(debug_assertions)]
-    if std::env::var("CENTINELA_TEST_FORCE_ID_MISMATCH").as_deref() == Ok("1") {
+    if std::env::var("SENTIHELX_TEST_FORCE_ID_MISMATCH").as_deref() == Ok("1") {
         outcome.verdicts.pop();
     }
     triage::assert_ids(&findings, &outcome.verdicts).map_err(EvalError::Triage)?;
@@ -304,7 +304,7 @@ fn metrics_lines(name: &str, c: &Counts) -> Result<String, EvalError> {
 }
 
 pub fn render(ev: &Evaluation) -> Result<String, EvalError> {
-    let mut s = String::from("# Evaluación del triaje (centinela eval)\n\n");
+    let mut s = String::from("# Evaluación del triaje (sentihelx eval)\n\n");
     s.push_str(&format!(
         "Holdout: {} casos con verdad conocida. Clase positiva: `confirmed`. \
          `needs_review` y los veredictos degradados cuentan como NO confirmed.\n\n",

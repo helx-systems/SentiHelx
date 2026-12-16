@@ -156,7 +156,7 @@ pub(crate) fn validate_http_url_policy(url: &str, has_key: bool) -> Result<(), S
         };
         if !is_loopback {
             return Err(
-                "el endpoint LLM usa http:// sin TLS con CENTINELA_LLM_KEY fuera de loopback; usa https://"
+                "el endpoint LLM usa http:// sin TLS con SENTIHELX_LLM_KEY fuera de loopback; usa https://"
                     .into(),
             );
         }
@@ -272,7 +272,7 @@ fn shell(cmd: &str) -> Command {
         let mut c = Command::new("cmd");
         // /S /C + comillas externas: preserva ejecutables con espacios que llevan argumentos entrecomillados.
         c.args(["/S", "/C"]).raw_arg(format!("\"{cmd}\""));
-        c.env_remove("CENTINELA_LLM_KEY");
+        c.env_remove("SENTIHELX_LLM_KEY");
         c
     }
     #[cfg(not(windows))]
@@ -280,7 +280,7 @@ fn shell(cmd: &str) -> Command {
         let mut c = Command::new("sh");
         use std::os::unix::process::CommandExt;
         c.args(["-c", cmd]);
-        c.env_remove("CENTINELA_LLM_KEY");
+        c.env_remove("SENTIHELX_LLM_KEY");
         // Grupo propio: `kill` alcanza al hijo y a sus descendientes con `-<pid>`.
         c.process_group(0);
         c

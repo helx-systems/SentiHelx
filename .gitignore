@@ -1,13 +1,13 @@
 /target
 targets.toml
 expected.toml
-reporte.md
+sentihelx-report.md
 *.tmp
 .claude/worktrees/
 CLAUDE.local.md
-centinela.toml
+sentihelx.toml
 .aider*
 /eval.md
 /*.eval.md
-reporte.json
-reporte.sarif
+sentihelx-report.json
+sentihelx-report.sarif

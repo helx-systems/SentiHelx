@@ -1,5 +1,5 @@
 {
-  "schema": "centinela.report/1",
+  "schema": "sentihelx.report/1",
   "generated_at": "2026-11-16T22:41:07Z",
   "target": { "url": "http://127.0.0.1:8080", "fingerprint": "8059b0b7541d" },
   "findings": [

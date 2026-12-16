@@ -1,4 +1,4 @@
-# Catálogo de pruebas de centinela (specs/05_BACKEND_SCHEMA.md §1).
+# Catálogo de pruebas de sentihelx (specs/05_BACKEND_SCHEMA.md §1).
 # Versionado en el repo. Cada [[test]] se valida al cargar (config::load_catalog).
 
 [[test]]

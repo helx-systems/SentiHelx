@@ -138,24 +138,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "centinela"
-version = "0.1.0"
-dependencies = [
- "clap",
- "ctrlc",
- "dialoguer",
- "rand 0.8.8",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "statrs",
- "tempfile",
- "time",
- "toml",
-]
-
-[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1210,6 +1192,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "42c6efa15875e6ecb39ca61fb0b0c1a40b84fac5a5ffe71eef7d1000c8eb3f5f"
 dependencies = [
  "bytemuck",
+]
+
+[[package]]
+name = "sentihelx"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "ctrlc",
+ "dialoguer",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "statrs",
+ "tempfile",
+ "time",
+ "toml",
 ]
 
 [[package]]

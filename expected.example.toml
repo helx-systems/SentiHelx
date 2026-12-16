@@ -1,4 +1,4 @@
-# EJEMPLO SINTETICO: no son datos reales. Los 30 casos son inventados para probar `centinela eval`
+# EJEMPLO SINTETICO: no son datos reales. Los 30 casos son inventados para probar `sentihelx eval`
 # y documentar el formato. El expected.toml real (hallazgos propios etiquetados a mano) va fuera de git.
 # Holdout: ej-h01..ej-h10 confirmed (h01-h08 con VULNERABLE, h09-h10 con OK); ej-h11..ej-h20 likely_fp (h11-h12 con VULNERABLE).
 

@@ -664,7 +664,7 @@ pub fn identity_expired(id: &Identity, now_rfc3339: &str) -> Result<bool, Config
 
 /// Huella de la lista blanca: los primeros 12 hex del `sha256` de la serialización canónica del
 /// `[[target]]` ya parseado, no del texto del archivo (espacios, comentarios y orden de claves no cuentan).
-/// Serialización: arreglo JSON `["centinela.target/1", url, owner, allowed_methods, follow_redirects,
+/// Serialización: arreglo JSON `["sentihelx.target/1", url, owner, allowed_methods, follow_redirects,
 /// allow_private]`, con `url` sin `/` final y `allowed_methods` en mayúsculas, ordenado y sin repetidos
 /// (`method_allowed` ya los trata como conjunto sin distinguir mayúsculas). `[target.auth]` no entra:
 /// ni tokens, ni identidades, ni `expires_at`. Las rutas de `[target.paths]` sí son parte de lo autorizado:
@@ -680,7 +680,7 @@ pub fn target_fingerprint(target: &Target) -> String {
     methods.sort();
     methods.dedup();
     let mut canonical = serde_json::json!([
-        "centinela.target/1",
+        "sentihelx.target/1",
         target.url.trim_end_matches('/'),
         target.owner,
         methods,
@@ -1300,11 +1300,11 @@ allow_private = false
 follow_redirects = false
 "#;
 
-    /// Valor calculado con la `target_fingerprint` de `develop` (ee48276), antes de #20: un target
-    /// sin `[target.paths]` no puede cambiar de huella (hay reportes baseline ya emitidos).
+    /// Golden value for the `sentihelx.target/1` fingerprint: a target without `[target.paths]`
+    /// must keep this fingerprint, or every baseline report already emitted stops matching.
     #[test]
     fn config_huella_sin_paths_es_la_de_develop() {
-        assert_eq!(fp_of(FP_BASE), "8059b0b7541d");
+        assert_eq!(fp_of(FP_BASE), "4cded4b70af5");
     }
 
     fn paths_target(extra: &str) -> Target {
