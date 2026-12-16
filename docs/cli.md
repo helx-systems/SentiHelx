@@ -1,0 +1,284 @@
+# Command-line reference
+
+```
+sentihelx scan <url>     run the checks against a target you own and write a report
+sentihelx init <url>     add a target to targets.toml
+sentihelx checks         list the checks
+sentihelx mcp            serve the checks to an AI agent (see mcp.md)
+```
+
+`sentihelx --help` and `sentihelx <command> --help` print the short form. This page also covers the flags and commands that `--help` hides.
+
+SentiHelx sends requests only to URLs listed in `targets.toml` with `owner = true`. Everything else on this page works inside that rule.
+
+## scan
+
+```
+sentihelx scan <url> [--profile quick|full | --only <categories>] [--dry-run] [--yes]
+                     [--format md|json|sarif] [--report <path>] [--baseline <file>]
+                     [--llm <preset>] [--fail-on <severity>]
+```
+
+Steps, in order:
+
+1. Read `targets.toml`. If the URL is not listed, a terminal session asks "Do you own or have permission to test ...?" and adds it on yes. Without a terminal the command stops with exit 1 and prints the `sentihelx init` command to run instead.
+2. Validate everything before the first request: the baseline file, `--only` names, `[target.paths]` overrides.
+3. Resolve the host once and pin that IP for the whole run. An address in a private, loopback, link-local or other reserved range needs `allow_private = true` on the target.
+4. Print the plan to stderr and ask "Send these checks to the target?". `--yes` skips the question.
+5. Run the checks, printing one line per check to stderr.
+6. Label the findings if an LLM is configured, write the report, print a summary.
+
+Plan, progress and the summary go to stderr. The only things written to stdout are the report when you pass `--report -`, and the table from `sentihelx checks`.
+
+### Flags
+
+| Flag | Meaning |
+|---|---|
+| `<url>` | Target URL, for example `http://127.0.0.1:3000`. Must match a `[[target]]` in `targets.toml` (a trailing slash does not matter). |
+| `--profile quick\|full` | `full` (default) runs every enabled check. `quick` runs the `headers`, `cors`, `cookies` and `exposure` categories and needs no credentials. Cannot be combined with `--only`. |
+| `--only <a,b>` | Run only these categories, comma-separated. Valid names: `auth`, `cookies`, `cors`, `exposure`, `headers`, `idor`. An unknown name exits 1 and lists the valid ones. |
+| `--dry-run` | Print the plan and exit 0 without sending a request. |
+| `--yes` | Skip the confirmation before the requests. It never adds a target to `targets.toml`. |
+| `--format md\|json\|sarif` | Report format. Default `md`. |
+| `--report <path>` | Where to write the report. Default `sentihelx-report.md`, `sentihelx-report.json` or `sentihelx-report.sarif`, by format. `-` writes the report to stdout and creates no file. An existing file is replaced. |
+| `--baseline <file>` | Compare this run with an earlier `--format json` report of the same target. See [Baseline](#baseline). |
+| `--llm <preset>` | Label findings with an LLM: `claude` or `ollama:<model>`. See [LLM triage](#llm-triage). |
+| `--fail-on <severity>` | Exit 4 or 5 when findings reach `low`, `medium`, `high` or `critical`. See [Failing a CI job](#failing-a-ci-job). |
+
+### Hidden flags
+
+These work on `scan` but do not show in `--help`.
+
+| Flag | Meaning |
+|---|---|
+| `--target <url>` | Same as the positional URL. Use one or the other. |
+| `--targets <path>` | Path to the allowlist. Default `targets.toml` in the current directory. |
+| `--catalog <path>` | Use this catalog file instead of the one built into the binary. Same format as `catalog.toml` in the repository. Every check is validated on load. |
+| `--config <path>` | Path to a `sentihelx.toml`. If you pass it and the file is missing, the command exits 1. |
+| `--llm-cmd "<command>"` | Run a command as the LLM: the prompt arrives on stdin, the answer leaves on stdout. Example: `--llm-cmd "claude -p"`. |
+| `--llm-url <url>` | Use an OpenAI-compatible `/v1/chat/completions` endpoint. Requires `--llm-model`. |
+| `--llm-model <name>` | Model name for `--llm-url`. |
+| `--trust-llm-fp` | With `--fail-on`, let an LLM `likely_fp` label remove a finding from the CI failure. Requires `--fail-on`. |
+
+`--llm`, `--llm-cmd` and `--llm-url` are mutually exclusive.
+
+### Profiles and categories
+
+| Category | Checks | In `quick` |
+|---|---|---|
+| `headers` | `headers-csp-script-unsafe`, `headers-csp-style-unsafe`, `headers-security-basic` | yes |
+| `cors` | `cors-reflected-credentials` | yes |
+| `cookies` | `cookies-flags` | yes |
+| `exposure` | `exposed-files` | yes |
+| `auth` | `auth-bypass-admin` | no |
+| `idor` | `idor-second-identity` (needs credentials) | no |
+
+`sentihelx checks` prints the live list.
+
+### Failing a CI job
+
+`--fail-on <severity>` sets the exit code after the report is written:
+
+- Exit 4 if a check that ran came out `VULNERABLE` with severity at or above the threshold. An LLM `likely_fp` label does not excuse it, because the target controls the text the LLM reads. `--trust-llm-fp` turns that off.
+- Exit 5 if a check at or above the threshold timed out or hit a 429 (`timed_out`, `degraded`), so the run is incomplete.
+- Otherwise exit 0.
+
+A check that is `not_run` never changes the exit code. That includes a target that refused the connection: every check ends `not_run` with a network error and `--fail-on` still exits 0. In CI, also look at the `status` of the findings or at the `Ran:` line in the Markdown report.
+
+### Baseline
+
+```
+sentihelx scan <url> --format json --report before.json
+# fix something
+sentihelx scan <url> --format json --report after.json --baseline before.json
+```
+
+The baseline must be a `--format json` report of the same target (`sentihelx.report/1`). The run compares by check id and sorts each check into one of four classes:
+
+| Class | Meaning |
+|---|---|
+| `fixed` | Vulnerable before, ran and passed now. |
+| `new` | Vulnerable now; it passed, did not run or did not exist before. |
+| `persisting` | Vulnerable in both runs. |
+| `not_comparable` | One of the two runs has no verdict for it (not run, timed out, degraded), or the check left the catalog. A timeout is never counted as fixed. |
+
+Checks that passed in both runs, or had no verdict in both, are only counted. The comparison appears as a section in the Markdown report, as a `baseline` object in the JSON report and as `baselineState` on each SARIF result.
+
+The command exits 1 before sending any request if the baseline file is unreadable, larger than 4 MiB, not valid JSON, not `sentihelx.report/1`, missing `target` (regenerate it) or from another URL. If the URL matches but the allowlist fingerprint differs, the run continues and warns that the allowlist changed.
+
+### Interrupting
+
+The first Ctrl+C stops the run and writes no report. The second ends the process at once. Both exit 130.
+
+### LLM triage
+
+Without an LLM, every finding gets the label `needs_review` and the run prints a notice. With one, SentiHelx sends the redacted evidence of each finding and the check's `criterion` to the model in one call. The model returns a label per finding: `confirmed`, `likely_fp` or `needs_review`. It never sets severity; severity comes from the catalog.
+
+The call times out after 50 seconds. If the model fails, times out or answers out of schema, the run continues with `needs_review` labels and a warning, and exits 0.
+
+The evidence comes from the target, so treat it as untrusted text. Backends:
+
+| Backend | How | Notes |
+|---|---|---|
+| Preset | `--llm claude` runs `claude -p --tools ""`. `--llm ollama:<model>` runs `ollama run <model>`. | Text-only, no tools. The model name accepts `A-Z a-z 0-9 . _ : / -` and cannot start with `-`. |
+| Command | `--llm-cmd "<command>"` | Your command may have tools, so SentiHelx prints a warning. Use it only for CLIs you have set to text-only mode. The command runs without `SENTIHELX_LLM_KEY` in its environment. |
+| HTTP | `--llm-url <url> --llm-model <name>` | OpenAI-compatible chat completions. Put an optional key in `SENTIHELX_LLM_KEY`; it goes out as a Bearer token. With a key, `http://` is accepted only for `127.0.0.1`, `::1` and `localhost`. |
+
+`--llm claude` sends the evidence to Claude through the Claude Code CLI. `--llm ollama:<model>` stays on your machine if Ollama does.
+
+## init
+
+```
+sentihelx init <url> [--i-own-this]
+```
+
+Appends a `[[target]]` for the URL to `targets.toml` (created if missing) with `owner = true`, `allowed_methods = ["GET", "OPTIONS"]`, and `allow_private = true` when the host is `localhost` or a private or loopback IP. It never rewrites existing entries. If the URL is already listed, it says so and exits 0.
+
+In a terminal it asks whether you own the target or have permission to test it. Without a terminal it exits 2 unless you pass `--i-own-this`. Hidden flag: `--targets <path>`.
+
+## checks
+
+```
+sentihelx checks
+```
+
+Prints a table to stdout: id, category, severity, and whether the check needs credentials.
+
+```
+ID                          CATEGORY  SEVERITY  NEEDS CREDENTIALS
+headers-csp-script-unsafe   headers   medium    no
+headers-csp-style-unsafe    headers   low       no
+cors-reflected-credentials  cors      high      no
+auth-bypass-admin           auth      critical  no
+idor-second-identity        idor      critical  yes
+cookies-flags               cookies   medium    no
+headers-security-basic      headers   low       no
+exposed-files               exposure  high      no
+```
+
+Hidden flag: `--catalog <path>`.
+
+## mcp
+
+```
+sentihelx mcp --targets /absolute/path/to/targets.toml
+```
+
+Details in [mcp.md](mcp.md).
+
+## eval
+
+`sentihelx eval` is hidden. It measures how well the LLM triage agrees with human labels, for people who tune the prompt or the criteria.
+
+```
+sentihelx eval --llm claude [--expected expected.toml] [--catalog catalog.toml] [--out eval.md]
+```
+
+It needs an LLM (the same flags as `scan`) and an `expected.toml` fixture. It does not read `targets.toml` and sends no request to any target. `expected.example.toml` shows the format with synthetic data. Each `[[entry]]` has an `id`, a `split` (`calibration` or `holdout`), a hand-labelled `truth` (`confirmed` or `likely_fp`), and the redacted snapshot of a finding. The holdout must have exactly 20 entries and the calibration at most 10, or the command exits 1 before calling the model.
+
+The report prints precision and recall of the LLM and of a heuristic baseline, each with a 95% Clopper-Pearson interval, and the SHA-256 of the triage prompt. The prompt hash for version 0.1.0 is in the [changelog](../CHANGELOG.md).
+
+## Environment variables
+
+| Variable | Equivalent |
+|---|---|
+| `SENTIHELX_LLM` | `--llm` |
+| `SENTIHELX_LLM_CMD` | `--llm-cmd` |
+| `SENTIHELX_LLM_KEY` | Bearer key for `--llm-url`. Only an environment variable can set it. |
+| `SENTIHELX_TARGETS` | `--targets` (and the `mcp` flag of the same name) |
+| `SENTIHELX_CATALOG` | `--catalog` |
+| `SENTIHELX_REPORT` | `--report` |
+
+Precedence, one level at a time: flag, then environment variable, then `sentihelx.toml`, then the default. A level that sets an LLM backend replaces the whole backend; fields do not mix across levels. A variable that is not valid UTF-8 exits 1.
+
+## sentihelx.toml
+
+Optional. SentiHelx reads it from the current directory, or from the path in `--config`. It saves you from repeating flags.
+
+```toml
+[llm]                 # exactly one of: preset | cmd | url + model
+preset = "claude"
+# cmd = "claude -p --tools \"\""
+# url = "http://localhost:11434/v1/chat/completions"
+# model = "llama3"
+
+[paths]
+targets = "targets.toml"
+catalog = "catalog.toml"
+report = "sentihelx-report.md"
+```
+
+- Unknown keys, conflicting backends, an invalid preset or an empty `[llm]` exit 1 before any request.
+- A `key` field is rejected. The key goes in `SENTIHELX_LLM_KEY` only.
+- A `sentihelx.toml` found only because it sits in the current directory cannot set `cmd` or `url`/`model`. The command exits 1 and asks you to pass `--config sentihelx.toml`. This stops a cloned repository from running a command or sending traffic until you agree. Presets are accepted.
+
+## targets.toml
+
+The allowlist. SentiHelx never sends a request to a URL that is not here. Keep the file out of version control: it can hold credentials.
+
+```toml
+[[target]]
+url = "https://staging.example.com"
+owner = true
+allowed_methods = ["GET", "OPTIONS"]
+allow_private = false
+
+[target.paths]                       # optional
+auth-bypass-admin = "/panel"
+idor-second-identity = "/v1/orders/{id}"
+
+[target.auth.identity_a]             # optional, needed by idor-second-identity
+type = "bearer"
+value = "token-of-alice"
+resource_id = "1"
+label = "Alice"
+
+[target.auth.identity_b]
+type = "bearer"
+value = "token-of-bob"
+resource_id = "2"
+expires_at = "2026-12-31T00:00:00Z"
+```
+
+| Key | Meaning |
+|---|---|
+| `url` | Required. `http` or `https` with a host. No `user:password@`. Two entries that point to the same place are rejected. |
+| `owner` | Required, must be `true`. A missing or false value aborts the load, before any request. |
+| `allowed_methods` | HTTP methods SentiHelx may send to this target. A check whose method is missing is `not_run` with the reason `method not allowed`. The bundled checks use `GET` and `OPTIONS`. |
+| `allow_private` | Default `false`. Set `true` for a target that resolves to a loopback, private, link-local or other reserved address. `sentihelx init` sets it for you when the host is `localhost` or a private or loopback IP. |
+| `follow_redirects` | Accepted only as `false`. Redirects are never followed; the check evaluates the 3xx answer. |
+| `[target.auth.identity_a]`, `[target.auth.identity_b]` | Both or neither. `type` is `bearer` (sent as `Authorization: Bearer <value>`) or `cookie` (`value` is sent as the `Cookie` header). `resource_id` is a single path segment. `label` and `expires_at` are optional; `expires_at` is RFC 3339. |
+| `[target.paths]` | Replace the path a check requests, by check id. See below. |
+
+Unknown keys, a malformed `expires_at` or a misspelled table abort the load with exit 1.
+
+`idor-second-identity` asks for `GET /api/resource/{id}` using `identity_b`'s credential and `identity_a`'s `resource_id`. A 2xx answer with a body means identity B can read A's resource. If `identity_b` has expired, or there is no `[target.auth]`, the check is `not_run`.
+
+### Path overrides
+
+`[target.paths]` maps a check id to the path that check should request on this target. Every check except `exposed-files` accepts one. A path override is checked at load time, also with `--dry-run`:
+
+- It starts with `/`, contains no `//` and cannot change the origin.
+- It is written the way it will be sent: non-ASCII characters and spaces percent-encoded, no `.` or `..` segments, no `\`, `#` or control characters. The error shows the form to copy.
+- The IDOR template must contain `{id}`. Other checks must not.
+- An id that does not exist in the catalog is an error, so typos show up. An override for a disabled check is accepted and ignored.
+
+The plan marks each overridden check with the path in use and the catalog path. Overrides are part of the allowlist fingerprint.
+
+### Fingerprint
+
+The report shows a 12-character fingerprint: a SHA-256 prefix over what the allowlist authorizes for the target (URL, owner, methods, flags, path overrides). Credentials are not in it. A baseline run warns when the fingerprint changed, because the two runs then authorized different things.
+
+## Exit codes
+
+<!-- A unit test in src/main.rs reads this table and compares it with the exit-code constants. Change both together. -->
+
+| Code | Name | Meaning |
+|---|---|---|
+| 0 | ok | The run finished. Also 0 when triage was unavailable or degraded, and when checks were `not_run`. |
+| 1 | config | Invalid configuration, unknown target, unreadable file, bad `--only`, or any error found before a request. |
+| 2 | declined | You answered no, there was no terminal and no `--yes` or `--i-own-this`, or the command line was invalid. |
+| 3 | id-mismatch | Internal check failed: the triage verdicts do not match the findings. No report is written. This is a bug; please report it. |
+| 4 | findings | `--fail-on`: a vulnerable check at or above the threshold. |
+| 5 | incomplete | `--fail-on`: a check at or above the threshold timed out or got a 429. |
+| 130 | interrupted | Ctrl+C. No report is written. |
