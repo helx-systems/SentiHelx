@@ -10,9 +10,25 @@ permissions:
   contents: read
 
 jobs:
+  test:
+    name: Test before releasing
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.89.0
+
+      # No Rust cache in this workflow: the jobs below hold contents: write and ship the binaries.
+      - name: Run tests
+        run: cargo test --locked
+
   create:
     name: Create draft release
-    runs-on: ubuntu-latest
+    needs: test
+    runs-on: ubuntu-22.04
     permissions:
       contents: write
     steps:
@@ -40,7 +56,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          # 22.04, not latest: the oldest glibc keeps the binary running on more distributions.
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
           - { os: macos-latest, target: aarch64-apple-darwin }
           # Cross-compiled from the arm64 runner: Intel macOS runners are being retired.
           - { os: macos-latest, target: x86_64-apple-darwin }
@@ -51,13 +68,8 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: stable
+          toolchain: 1.89.0
           targets: ${{ matrix.target }}
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ${{ matrix.target }}
 
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
@@ -68,7 +80,7 @@ jobs:
         run: |
           name="sentihelx-$GITHUB_REF_NAME-${{ matrix.target }}"
           mkdir "$name"
-          cp "target/${{ matrix.target }}/release/sentihelx" README.md LICENSE-MIT LICENSE-APACHE "$name/"
+          cp "target/${{ matrix.target }}/release/sentihelx" README.md LICENSE-MIT LICENSE-APACHE tools/report-viewer.html "$name/"
           tar -czf "$name.tar.gz" "$name"
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
           echo "ASSETS=$name.tar.gz $name.tar.gz.sha256" >> "$GITHUB_ENV"
@@ -79,7 +91,7 @@ jobs:
         run: |
           $name = "sentihelx-$env:GITHUB_REF_NAME-${{ matrix.target }}"
           New-Item -ItemType Directory $name | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/sentihelx.exe", README.md, LICENSE-MIT, LICENSE-APACHE $name
+          Copy-Item "target/${{ matrix.target }}/release/sentihelx.exe", README.md, LICENSE-MIT, LICENSE-APACHE, tools/report-viewer.html $name
           Compress-Archive -Path $name -DestinationPath "$name.zip"
           $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  $name.zip" | Out-File -Encoding ascii "$name.zip.sha256"
