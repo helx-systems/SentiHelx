@@ -74,7 +74,7 @@ const EXIT_INTERRUPTED: i32 = 130;
     version,
     about = "Local security scanner for targets you own",
     arg_required_else_help = true,
-    after_help = "Examples:\n  sentihelx init http://localhost:3000\n  sentihelx scan http://localhost:3000\n  sentihelx scan https://staging.example.com --profile quick --format json"
+    after_help = "Examples:\n  sentihelx init http://127.0.0.1:3000\n  sentihelx scan http://127.0.0.1:3000\n  sentihelx scan https://staging.example.com --profile quick --format json"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -107,7 +107,7 @@ struct McpArgs {
 
 #[derive(Args)]
 struct InitArgs {
-    /// Target URL, e.g. http://localhost:3000
+    /// Target URL, e.g. http://127.0.0.1:3000
     url: String,
     /// Defaults to `targets.toml` (or env SENTIHELX_TARGETS)
     #[arg(long, hide = true)]
@@ -176,7 +176,7 @@ impl Format {
 
 #[derive(Args)]
 struct ScanArgs {
-    /// Target URL, e.g. http://localhost:3000 (if it is not in targets.toml you are asked to add it)
+    /// Target URL, e.g. http://127.0.0.1:3000 (if it is not in targets.toml you are asked to add it)
     #[arg(
         value_name = "URL",
         required_unless_present = "target",
@@ -629,6 +629,13 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
                     "scan incomplete for checks with severity >= {}",
                     severity_text(Severity::from(threshold))
                 ),
+            ));
+        }
+        // A CI gate must not pass when nothing was scanned (target down, every check NotRun).
+        if !findings.iter().any(|f| matches!(f.status, Status::Ran)) {
+            return Err(CliError::new(
+                EXIT_INCOMPLETE,
+                "scan incomplete: no check ran. Fix: make sure the target is reachable".to_string(),
             ));
         }
     }

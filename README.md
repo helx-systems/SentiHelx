@@ -90,7 +90,7 @@ sentihelx init https://staging.example.com --i-own-this
 sentihelx scan https://staging.example.com --yes --format json --fail-on high
 ```
 
-If the target refuses the connection, every check ends `NotRun` and `--fail-on` still exits 0. Check the findings' `status` in CI too.
+If no check could run (for example, the target refuses the connection), `--fail-on` exits 5, so a CI job never passes without scanning.
 
 To read a JSON report in a browser, open `tools/report-viewer.html` and drop the file on the page. It makes no network requests.
 

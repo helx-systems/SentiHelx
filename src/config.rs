@@ -289,7 +289,7 @@ impl fmt::Display for ConfigError {
             ),
             Self::InvalidTargetUrl { url, detail } => write!(
                 f,
-                "target {}: invalid URL: {detail}. Fix: use a full URL such as http://localhost:3000",
+                "target {}: invalid URL: {detail}. Fix: use a full URL such as http://127.0.0.1:3000",
                 redact_urls(url)
             ),
             Self::UrlHasUserinfo { url } => write!(

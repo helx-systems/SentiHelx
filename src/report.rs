@@ -187,7 +187,7 @@ pub fn render_report_with(
             }
             let id = clean(&f.test_id);
             out.push_str(&format!(
-                "- Re-verify: after fixing, rerun `sentihelx scan --target <url>`; check `{id}` must end with verdict `OK`. To compare with this run, first save a `--format json` and pass it with `--baseline`: `{id}` must show as Fixed.\n"
+                "- Re-verify: after fixing, rerun `sentihelx scan <url>`; check `{id}` must end with verdict `OK`. To compare with this run, first save a `--format json` and pass it with `--baseline`: `{id}` must show as Fixed.\n"
             ));
         }
         out.push('\n');
@@ -801,7 +801,7 @@ mod tests {
             .and_then(|s| s.split("\n## ").next())
             .unwrap();
         let line = t0.lines().find(|l| l.starts_with("- Re-verify: ")).unwrap();
-        assert!(line.contains("sentihelx scan --target"), "{line}");
+        assert!(line.contains("rerun `sentihelx scan <url>`"), "{line}");
         assert!(line.contains("--baseline"), "{line}");
         assert!(line.contains("`T0`") && line.contains("`OK`"), "{line}");
     }

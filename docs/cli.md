@@ -83,7 +83,7 @@ These work on `scan` but do not show in `--help`.
 - Exit 5 if a check at or above the threshold timed out or hit a 429 (`timed_out`, `degraded`), so the run is incomplete.
 - Otherwise exit 0.
 
-A check that is `not_run` never changes the exit code. That includes a target that refused the connection: every check ends `not_run` with a network error and `--fail-on` still exits 0. In CI, also look at the `status` of the findings or at the `Ran:` line in the Markdown report.
+A single `not_run` check does not change the exit code (for example, IDOR without `[target.auth]`). If no check ran at all, as with a target that refuses the connection, `--fail-on` exits 5. In CI, also look at the `status` of the findings or at the `Ran:` line in the Markdown report.
 
 ### Baseline
 

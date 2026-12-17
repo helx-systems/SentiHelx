@@ -1344,6 +1344,22 @@ fn fail_on_incomplete_scan_exits_5() {
     assert_eq!(code(&o_crit), 0, "{}{}", out(&o_crit), err(&o_crit));
 }
 
+#[test]
+fn fail_on_with_an_unreachable_target_exits_5_not_0() {
+    // Bind and drop: the port is free and nothing listens on it, so every check ends NotRun.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let env = Env::new(port, false);
+    let o = env.scan(&env.url(), &["--yes", "--fail-on", "critical"], &[]);
+    assert_eq!(code(&o), 5, "{}{}", out(&o), err(&o));
+    assert!(err(&o).contains("no check ran"), "{}", err(&o));
+    let plain = env.scan(&env.url(), &["--yes"], &[]);
+    assert_eq!(code(&plain), 0, "without --fail-on the exit code stays 0");
+}
+
 // ---- --format md|json|sarif ----
 
 fn read_json(path: &Path) -> serde_json::Value {
@@ -2906,7 +2922,7 @@ fn bare_command_shows_short_help_with_examples_and_hides_internal_flags() {
     assert_eq!(code(&o), 2);
     let help = err(&o);
     assert!(
-        help.contains("sentihelx init http://localhost:3000"),
+        help.contains("sentihelx init http://127.0.0.1:3000"),
         "{help}"
     );
     assert!(
