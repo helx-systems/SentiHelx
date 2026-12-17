@@ -61,12 +61,36 @@ fn ok_json(v: &Value) -> CallToolResult {
 }
 
 impl Sentihelx {
+    /// The listed entry for `given`: the real URL, or the redacted one `list_targets` shows, when exactly one
+    /// entry shows it (two entries that differ only in a secret cannot be told apart).
+    fn listed(&self, given: &str) -> Result<&Target, String> {
+        let targets = &self.state.targets;
+        if let Ok(t) = scan::authorize(targets, given) {
+            return Ok(t);
+        }
+        let canonical = |u: &str| {
+            config::validate_target_url(u)
+                .ok()
+                .map(|u| config::canonical_url(&u))
+        };
+        let wanted = canonical(given);
+        let mut shown = targets
+            .targets
+            .iter()
+            .filter(|t| wanted.is_some() && canonical(&display_url(&t.url)) == wanted);
+        match (shown.next(), shown.next()) {
+            (Some(t), None) => Ok(t),
+            (Some(_), Some(_)) => Err("the redacted URL matches more than one listed target; the operator must make them distinguishable in targets.toml".into()),
+            _ => {
+                let shown: String = display_url(given).chars().take(200).collect();
+                Err(format!("target not listed by the operator: {shown}. Call list_targets for the allowed ones"))
+            }
+        }
+    }
+
     /// Authorization and option validation: everything that can be rejected before touching the network.
     fn resolve(&self, p: &ScanParams) -> Result<(Target, CategoryFilter), String> {
-        let target = scan::authorize(&self.state.targets, p.target.trim()).map_err(|_| {
-            let shown: String = display_url(&p.target).chars().take(200).collect();
-            format!("target not listed by the operator: {shown}. Call list_targets for the allowed ones")
-        })?;
+        let target = self.listed(p.target.trim())?;
         let profile = match (p.profile.as_deref(), &p.only) {
             (Some(_), Some(_)) => return Err("pass either profile or only, not both".into()),
             (None | Some("quick"), _) => Profile::Quick,
@@ -256,4 +280,45 @@ pub fn run(targets_path: Option<&Path>) -> Result<(), String> {
             .map(|_| ())
             .map_err(|e| format!("MCP session failed: {e}"))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn server(toml: &str) -> Sentihelx {
+        Sentihelx {
+            state: Arc::new(State {
+                targets: config::load_targets(toml).unwrap(),
+                catalog: config::load_catalog(config::DEFAULT_CATALOG).unwrap(),
+                scanning: Arc::new(Mutex::new(())),
+            }),
+        }
+    }
+
+    fn entry(url: &str) -> String {
+        format!("[[target]]\nurl = \"{url}\"\nowner = true\n")
+    }
+
+    #[test]
+    fn a_redacted_url_resolves_to_the_listed_entry_with_its_real_url() {
+        let s = server(&(entry("https://a.test/?token=real-secret") + &entry("https://b.test/")));
+        let real = s.listed("https://a.test/?token=real-secret").unwrap();
+        assert_eq!(real.url, "https://a.test/?token=real-secret");
+        let shown = s.listed("https://a.test/?token=[REDACTED]").unwrap();
+        assert_eq!(shown.url, "https://a.test/?token=real-secret");
+        assert!(s.listed("https://a.test/?token=other").is_err());
+        assert!(s.listed("not a url").is_err());
+    }
+
+    #[test]
+    fn two_entries_with_the_same_redacted_form_are_ambiguous_and_leak_nothing() {
+        let s = server(&(entry("https://a.test/?token=one") + &entry("https://a.test/?token=two")));
+        let err = s.listed("https://a.test/?token=[REDACTED]").unwrap_err();
+        assert!(err.contains("more than one"), "{err}");
+        assert!(
+            !err.contains("token=one") && !err.contains("token=two"),
+            "{err}"
+        );
+    }
 }

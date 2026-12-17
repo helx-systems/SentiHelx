@@ -2,6 +2,12 @@
 
 All notable changes to SentiHelx are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- MCP `scan` and `plan` accept a target URL exactly as `list_targets` shows it, including a query value masked as `[REDACTED]`, and run against the listed entry. If two listed targets show the same masked URL, the call is refused as ambiguous; make them differ outside the secret in `targets.toml`.
+
 ## [0.1.0] - 2026-12-16
 
 First public release.
