@@ -95,7 +95,8 @@ jobs:
           Copy-Item "target/${{ matrix.target }}/release/sentihelx.exe", README.md, LICENSE-MIT, LICENSE-APACHE, tools/report-viewer.html $name
           Compress-Archive -Path $name -DestinationPath "$name.zip"
           $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower()
-          "$hash  $name.zip" | Out-File -Encoding ascii "$name.zip.sha256"
+          # LF, not Out-File's CRLF: `sha256sum -c` in Git Bash or WSL would look for "<name>.zip\r".
+          [IO.File]::WriteAllText("$PWD/$name.zip.sha256", "$hash  $name.zip`n")
           "ASSETS=$name.zip $name.zip.sha256" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
       - name: Upload to the draft release

@@ -100,7 +100,7 @@ jobs:
           gh release download "$TAG" --pattern "$NAME.$EXT" --pattern "$NAME.$EXT.sha256"
           ls -l
           if [ "$RUNNER_OS" = macOS ]; then SUM="shasum -a 256"; else SUM=sha256sum; fi
-          # The Windows .sha256 has CRLF line endings; strip them so the file name matches.
+          # v0.1.0's Windows .sha256 has CRLF (release.yml writes LF since); strip CR so older tags still verify.
           tr -d '\r' < "$NAME.$EXT.sha256" | $SUM -c -
           {
             echo "T=$T"
