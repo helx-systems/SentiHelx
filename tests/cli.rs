@@ -1749,7 +1749,7 @@ fn scan_refuses_a_url_with_path_or_query_before_any_request_and_without_echoing_
         ("/?id=QSECRET", "query"),
         ("/#FSECRET", "fragment"),
     ] {
-        let o = env.scan(&format!("{}{suffix}", env.url()), &["--dry-run"], &[]);
+        let o = env.scan(&format!("{}{suffix}", env.url()), &["--yes"], &[]);
         assert_eq!(code(&o), 1, "{suffix}: {}{}", out(&o), err(&o));
         let e = err(&o);
         assert!(e.contains(&format!("the url has a {part}")), "{e}");

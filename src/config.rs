@@ -543,15 +543,15 @@ fn check_template(test_id: &str, tpl: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// `scheme://host:port` of `url`, cut at the first `/`, `?` or `#` and without `user:pass@`: an error must
+/// `scheme://host:port` of `url`, cut at the first `/`, `\`, `?` or `#` and without `user:pass@`: an error must
 /// never repeat a path, query or credentials, even from a URL that does not parse.
 fn origin_prefix(url: &str) -> String {
     let start = url
         .find("://")
-        .filter(|&i| !url[..i].contains(['/', '?', '#']))
+        .filter(|&i| !url[..i].contains(['/', '\\', '?', '#']))
         .map_or(0, |i| i + 3);
     let end = url[start..]
-        .find(['/', '?', '#'])
+        .find(['/', '\\', '?', '#'])
         .map_or(url.len(), |i| start + i);
     // Without `//`, redact_urls does not see userinfo (`u:p@h/x`), so it is dropped here.
     let host = url[start..end].rsplit('@').next().unwrap_or_default();
@@ -2268,6 +2268,7 @@ resource_id = \"{b}\"
             "https://u:p@h.test:99999/s/PSECRET",
             "no scheme/s/PSECRET?id=QSECRET",
             "u:p@h.test/s/PSECRET",
+            "https://h.test:99999\\app\\PSECRET",
             "/s/PSECRET://x?id=QSECRET",
             "https://h.test/s/PSECRET?id=QSECRET#FSECRET",
         ] {
