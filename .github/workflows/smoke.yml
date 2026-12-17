@@ -121,7 +121,7 @@ jobs:
           fi
           version=$("$BIN" --version)
           echo "--version: $version"
-          [[ "$version" == *"${TAG#v}"* ]] || { echo "version does not contain ${TAG#v}"; exit 1; }
+          [[ "$version" == "sentihelx ${TAG#v}" ]] || { echo "version is not exactly sentihelx ${TAG#v}"; exit 1; }
           "$BIN" checks > "$T/checks.out"
           head -3 "$T/checks.out"
 
@@ -189,7 +189,7 @@ jobs:
 
       - name: Install expect
         if: runner.os == 'Linux'
-        run: sudo apt-get install -y expect
+        run: sudo apt-get update && sudo apt-get install -y expect
 
       # Confirmation prompts through a real PTY. Not on Windows: see the note at the top.
       - name: Prompts with expect

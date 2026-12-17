@@ -16,6 +16,7 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 ### Fixed
 
 - The error for a target `url` with an `@` that is not part of a plain `user:pass@` part (for example a password with `#`, `/`, `?` or `@`, or an email as the user name) no longer shows the user or any part of the password.
+- The Windows `.sha256` release asset ends its line with LF, so `sha256sum -c` accepts it.
 
 ## [0.1.0] - 2026-12-16
 
