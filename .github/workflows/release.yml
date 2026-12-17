@@ -2,6 +2,7 @@ name: Release
 
 # Push a tag like v0.1.0 to build binaries and attach them to a draft GitHub Release.
 # The release stays a draft until a maintainer reviews and publishes it.
+# Before publishing the draft, run `gh workflow run smoke.yml -f tag=<tag>` and wait for it to pass.
 on:
   push:
     tags: ["v*"]
