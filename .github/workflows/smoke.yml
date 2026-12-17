@@ -6,8 +6,10 @@ name: Smoke test of a release
 #       gh workflow run smoke.yml -f tag=v0.1.0
 #   - pull_request that touches this file: tests the latest published release.
 #
-# Draft access with a read-only token is unverified; if the download fails on a draft,
-# grant contents: write to this job only.
+# A draft release is invisible to a token with contents: read (probed on 2026-12-17: `gh release
+# download` answered "release not found" and the releases list omitted the draft; with
+# contents: write the draft downloaded). So the smoke job holds contents: write, and the token is
+# given only to the download step, never to the steps that run the binary under test.
 #
 # Windows does not run the expect cases (no PTY tool in the runner). The Windows prompts were
 # tested by hand in a real PTY (ConPTY) on 2026-12-17, 7/7.
@@ -57,6 +59,8 @@ jobs:
     needs: resolve
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -71,7 +75,6 @@ jobs:
       TARGET: ${{ matrix.target }}
       EXT: ${{ matrix.ext }}
       ARCH: ${{ matrix.arch }}
-      GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       URL: http://127.0.0.1:3000
     steps:
@@ -87,6 +90,8 @@ jobs:
 
       - name: Download the asset and verify its checksum
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           T=$(cd "$RUNNER_TEMP" && pwd)
           mkdir "$T/dl"
