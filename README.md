@@ -8,10 +8,12 @@ You use it from the terminal, or an AI agent uses it through MCP. It only sends 
 
 Download a binary from the [Releases page](https://github.com/helx-systems/SentiHelx/releases): Linux x86_64, macOS (Apple silicon and Intel) and Windows x86_64. Each file has a `.sha256` next to it. Unpack it and put `sentihelx` somewhere on your `PATH`, or run it from the folder where you unpacked it.
 
+The binaries are not signed. On macOS, Gatekeeper blocks a downloaded unsigned binary; after you check the `.sha256`, clear the quarantine flag with `xattr -d com.apple.quarantine ./sentihelx`.
+
 Or build it with Rust 1.89 or newer (Rust is needed only to compile):
 
 ```
-cargo install --git https://github.com/helx-systems/SentiHelx
+cargo install --locked --git https://github.com/helx-systems/SentiHelx
 ```
 
 Check that it works:

@@ -28,7 +28,7 @@ Steps, in order:
 5. Run the checks, printing one line per check to stderr.
 6. Label the findings if an LLM is configured, write the report, print a summary.
 
-Plan, progress and the summary go to stderr. The only things written to stdout are the report when you pass `--report -`, and the table from `sentihelx checks`.
+Plan, progress and the summary go to stderr. The only things written to stdout are the report when you pass `--report -`, the table from `sentihelx checks` and the result of the hidden `eval`.
 
 ### Flags
 
@@ -114,7 +114,7 @@ The first Ctrl+C stops the run and writes no report. The second ends the process
 
 Without an LLM, every finding gets the label `needs_review` and the run prints a notice. With one, SentiHelx sends the redacted evidence of each finding and the check's `criterion` to the model in one call. The model returns a label per finding: `confirmed`, `likely_fp` or `needs_review`. It never sets severity; severity comes from the catalog.
 
-The call times out after 50 seconds. If the model fails, times out or answers out of schema, the run continues with `needs_review` labels and a warning, and exits 0.
+The call times out after 50 seconds. If the model fails, times out or answers out of schema, the run continues with `needs_review` labels and a warning. A failed triage does not fail the run, but `--fail-on` still applies: a check that ran `VULNERABLE` at or above the threshold exits 4, with or without a working LLM.
 
 The evidence comes from the target, so treat it as untrusted text. Backends:
 
@@ -142,7 +142,7 @@ In a terminal it asks whether you own the target or have permission to test it. 
 sentihelx checks
 ```
 
-Prints a table to stdout: id, category, severity, and whether the check needs credentials.
+Prints a table to stdout: id, category, severity, and whether the check needs credentials. It lists the same catalog `scan` would use: the embedded one, or the one set by `SENTIHELX_CATALOG` or `[paths]` in `sentihelx.toml`. It never reads `[llm]`, so a `sentihelx.toml` with a `cmd` does not stop it.
 
 ```
 ID                          CATEGORY  SEVERITY  NEEDS CREDENTIALS
@@ -275,10 +275,10 @@ The report shows a 12-character fingerprint: a SHA-256 prefix over what the allo
 
 | Code | Name | Meaning |
 |---|---|---|
-| 0 | ok | The run finished. Also 0 when triage was unavailable or degraded, and when checks were `not_run`. |
+| 0 | ok | The run finished. Also 0 when triage was unavailable or degraded, and when checks were `not_run`, unless `--fail-on` turns one of those into 4 or 5. |
 | 1 | config | Invalid configuration, unknown target, unreadable file, bad `--only`, or any error found before a request. |
 | 2 | declined | You answered no, there was no terminal and no `--yes` or `--i-own-this`, or the command line was invalid. |
 | 3 | id-mismatch | Internal check failed: the triage verdicts do not match the findings. No report is written. This is a bug; please report it. |
 | 4 | findings | `--fail-on`: a vulnerable check at or above the threshold. |
-| 5 | incomplete | `--fail-on`: a check at or above the threshold timed out or got a 429. |
+| 5 | incomplete | `--fail-on`: a check at or above the threshold timed out or got a 429, or no check ran at all. |
 | 130 | interrupted | Ctrl+C. No report is written. |

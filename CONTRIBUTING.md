@@ -4,12 +4,13 @@ Bug reports and pull requests are welcome. For a new check or a larger change, o
 
 ## Before you open a pull request
 
-You need Rust 1.89 or newer. All three commands must pass, and CI runs the same ones on Linux, macOS and Windows:
+You need Rust 1.89 or newer. All four commands must pass, and CI runs the same ones on Linux, macOS and Windows:
 
 ```bash
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
+cargo build --no-default-features --locked
 ```
 
 - A new check or behavior comes with a test that fails without your change.
