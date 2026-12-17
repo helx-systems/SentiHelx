@@ -306,7 +306,7 @@ impl fmt::Display for ConfigError {
             ),
             Self::UrlHasStrayAt => write!(
                 f,
-                "a target url has an '@' outside a user:pass@ part, so it is not shown: a '#', '/', '?' or '\\' in a password splits it. Fix: remove the credentials, which SentiHelx never sends, and leave only the origin (scheme, host and port)."
+                "a target url has an '@' that is not part of a plain user:pass@ host, so it is not shown. A '#', '/', '?', '\\' or '@' in a password, or an email as the user name, splits the url. Fix: use only the origin (scheme, host and port); SentiHelx never sends credentials, paths or queries."
             ),
             Self::UrlHasPathQueryOrFragment { origin, part } => write!(
                 f,
@@ -572,7 +572,14 @@ pub(crate) fn validate_target_url(url: &str) -> Result<Url, ConfigError> {
     // A valid origin has no '@' outside userinfo. If it did not parse as userinfo, the '#', '/', '?' or '\'
     // of a password may have cut the URL early, so any error built from it would show the credentials.
     let has_userinfo = |u: &Url| !u.username().is_empty() || u.password().is_some();
-    if url.contains('@') && !parsed.as_ref().is_ok_and(has_userinfo) {
+    // An email as the user name makes the parser take the wrong '@': trust userinfo only with no '@' after the port.
+    let clean_userinfo = |u: &Url| {
+        has_userinfo(u)
+            && ![Some(u.path()), u.query(), u.fragment()]
+                .iter()
+                .any(|p| p.is_some_and(|p| p.contains('@')))
+    };
+    if url.contains('@') && !parsed.as_ref().is_ok_and(clean_userinfo) {
         return Err(ConfigError::UrlHasStrayAt);
     }
     let parsed = parsed.map_err(|e| ConfigError::InvalidTargetUrl {
@@ -2304,12 +2311,17 @@ resource_id = \"{b}\"
             "https://admin#x@h.test",
             "https://admin:p\\ss@h.test",
             "u:p@h.test/s/PSECRET",
+            "https://me@mail.com:12/x@h.test",
+            "https://me@mail.com:4242?q@h.test",
+            "https://me@mail.com:p@ss#x@h.test",
         ] {
             let e = validate_target_url(url).unwrap_err();
             assert!(matches!(e, ConfigError::UrlHasStrayAt), "{url}: {e:?}");
             // The fixed text itself says "user:pass@", which holds ":p".
             let msg = e.to_string().replace("user:pass@", "");
-            for shown in ["admin", ":p", ":12", "PSECRET", "h.test"] {
+            for shown in [
+                "admin", ":p", ":12", "PSECRET", "h.test", "mail.com", ":4242", "//ss",
+            ] {
                 assert!(!msg.contains(shown), "{url}: {msg}");
             }
         }

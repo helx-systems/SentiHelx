@@ -1771,7 +1771,7 @@ fn scan_refuses_a_url_with_a_stray_at_without_echoing_any_of_it() {
     );
     assert_eq!(code(&o), 1, "{}{}", out(&o), err(&o));
     let e = err(&o);
-    assert!(e.contains("outside a user:pass@ part"), "{e}");
+    assert!(e.contains("not part of a plain user:pass@"), "{e}");
     assert!(!e.contains("admin"), "{e}");
     assert_eq!(t.hits.load(Ordering::SeqCst), 0);
 }

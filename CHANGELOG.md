@@ -11,7 +11,7 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ### Fixed
 
-- The error for a target `url` with an `@` outside a `user:pass@` part no longer shows the user or any part of the password.
+- The error for a target `url` with an `@` that is not part of a plain `user:pass@` part (for example a password with `#`, `/`, `?` or `@`, or an email as the user name) no longer shows the user or any part of the password.
 
 ## [0.1.0] - 2026-12-16
 
