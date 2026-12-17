@@ -2,7 +2,7 @@ name: drafttest
 on:
   pull_request:
 permissions:
-  contents: read
+  contents: write
 jobs:
   t:
     runs-on: ubuntu-latest
@@ -12,6 +12,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release download v9.9.9 --pattern probe.txt && cat probe.txt && echo DRAFT_DOWNLOAD_OK
+          gh release download v9.9.9 --pattern probe.txt ; cat probe.txt; echo DONE
           echo "--- api list"
           gh api "repos/$GH_REPO/releases?per_page=5" --jq '.[].tag_name'
