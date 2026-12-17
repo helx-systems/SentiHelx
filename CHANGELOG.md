@@ -8,7 +8,7 @@ First public release.
 
 ### Added
 
-- `sentihelx scan <url>` runs 8 passive checks against a target you own: CSP, security headers, CORS, cookie flags, exposed files, an admin-route bypass and an IDOR check that needs two identities.
+- `sentihelx scan <url>` runs 8 low-impact checks (GET and OPTIONS requests, no exploitation or fuzzing) against a target you own: CSP, security headers, CORS, cookie flags, exposed files, an admin-route bypass and an IDOR check that needs two identities.
 - `--profile quick|full`, `--only <categories>` and `sentihelx checks` to choose what runs.
 - `sentihelx init <url>` registers a target in `targets.toml`. SentiHelx sends requests only to targets listed there with `owner = true`.
 - Reports in Markdown, JSON and SARIF, `--report -` for stdout, `--baseline` to compare with an earlier run, and `--fail-on` for CI. The JSON schema is `sentihelx.report/1`; see `docs/report-schema.md`.

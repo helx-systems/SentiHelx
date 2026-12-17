@@ -129,7 +129,7 @@ fn render_scope(findings: &[&Finding]) -> String {
         }
     }
     out.push_str(
-        "- Limits: passive catalog checks only (no exploitation or fuzzing). An `OK` result covers only what that check probes and does not certify the target's security. A degraded check (e.g. a 429 from the target) never counts as passed. Severity comes from the catalog; the LLM only labels.\n\n",
+        "- Limits: low-impact catalog checks only (no exploitation or fuzzing). An `OK` result covers only what that check probes and does not certify the target's security. A degraded check (e.g. a 429 from the target) never counts as passed. Severity comes from the catalog; the LLM only labels.\n\n",
     );
     out
 }
@@ -905,7 +905,7 @@ mod tests {
             ),
             "{scope}"
         );
-        assert!(scope.contains("passive"), "{scope}");
+        assert!(scope.contains("low-impact"), "{scope}");
         assert!(scope.contains("no exploitation"), "{scope}");
     }
 

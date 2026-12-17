@@ -147,7 +147,7 @@ The model sees the redacted evidence of each finding, which comes from the targe
 
 ## Known limits
 
-- Eight passive checks. They look at what the server sends back; they do not test your application logic. A clean run covers only what each check probes.
+- Eight low-impact checks: a few GET and OPTIONS requests each, no exploitation or fuzzing. They look at what the server sends back; they do not test your application logic. A clean run covers only what each check probes.
 - Reports mask common secret shapes, but not every one. An opaque token with no recognizable prefix, loose hex or base64, or a cookie reflected in HTML passes through. Read a report before you share it.
 - `cookies-flags` cannot judge `Secure` on an `http://` target and skips it. It exempts `XSRF-TOKEN` and `csrftoken` from `HttpOnly`, and no other cookie.
 - `auth-bypass-admin` cannot tell a login page from an admin page. It flags any 2xx that differs from the random path, and says to verify by hand.
