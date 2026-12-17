@@ -191,9 +191,14 @@ pub enum ConfigError {
     DuplicateTarget {
         url: String,
     },
-    /// `user:pass@` in a target URL: credentials belong in `[target.auth]`.
+    /// `user:pass@` in a target URL. Holds only the origin, so the error never repeats the credentials.
     UrlHasUserinfo {
-        url: String,
+        origin: String,
+    },
+    /// A target URL is an origin: a path, query or fragment would never be sent. Holds only the origin.
+    UrlHasPathQueryOrFragment {
+        origin: String,
+        part: &'static str,
     },
     /// `--only` names a category the loaded catalog does not have.
     UnknownCategory {
@@ -290,12 +295,15 @@ impl fmt::Display for ConfigError {
             Self::InvalidTargetUrl { url, detail } => write!(
                 f,
                 "target {}: invalid URL: {detail}. Fix: use a full URL such as http://127.0.0.1:3000",
-                redact_urls(url)
+                redact_urls(origin_prefix(url))
             ),
-            Self::UrlHasUserinfo { url } => write!(
+            Self::UrlHasUserinfo { origin } => write!(
                 f,
-                "target {}: the URL contains user:pass@ credentials. Fix: move credentials to [target.auth] and remove them from the url",
-                redact_urls(url)
+                "target {origin}: the URL contains user:pass@ credentials, which SentiHelx never sends. Fix: remove them from the url. [target.auth] holds credentials only for idor-second-identity."
+            ),
+            Self::UrlHasPathQueryOrFragment { origin, part } => write!(
+                f,
+                "target {origin}: the url has a {part}. SentiHelx sends requests only to the origin (scheme, host and port) plus each check's own path, so the {part} would never be sent. Fix: use {origin} as the url. Credentials cannot go in the url."
             ),
             Self::UnknownCategory { given, valid } => write!(
                 f,
@@ -535,7 +543,20 @@ fn check_template(test_id: &str, tpl: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// A target URL: http/https, a host, and no `user:pass@` (credentials go in `[target.auth]`).
+/// `scheme://authority` of `url`, cut at the first `/`, `?` or `#`: an error must never repeat a path or
+/// query, even from a URL that does not parse.
+fn origin_prefix(url: &str) -> &str {
+    let start = url
+        .find("://")
+        .filter(|&i| !url[..i].contains(['/', '?', '#']))
+        .map_or(0, |i| i + 3);
+    url[start..]
+        .find(['/', '?', '#'])
+        .map_or(url, |i| &url[..start + i])
+}
+
+/// A target URL is an origin: http/https and a host, with no `user:pass@`, path (other than `/`), query or
+/// fragment, because the runner sends only `origin + each check's path`.
 pub(crate) fn validate_target_url(url: &str) -> Result<Url, ConfigError> {
     let parsed = Url::parse(url).map_err(|e| ConfigError::InvalidTargetUrl {
         url: url.to_owned(),
@@ -549,19 +570,27 @@ pub(crate) fn validate_target_url(url: &str) -> Result<Url, ConfigError> {
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(ConfigError::UrlHasUserinfo {
-            url: url.to_owned(),
+            origin: canonical_url(&parsed),
         });
     }
-    Ok(parsed)
+    let part = if !parsed.path().trim_matches('/').is_empty() {
+        "path"
+    } else if parsed.query().is_some() {
+        "query"
+    } else if parsed.fragment().is_some() {
+        "fragment"
+    } else {
+        return Ok(parsed);
+    };
+    Err(ConfigError::UrlHasPathQueryOrFragment {
+        origin: canonical_url(&parsed),
+        part,
+    })
 }
 
-/// Same target, however it is spelled: origin, path without trailing slash, query.
-pub(crate) fn canonical_url(parsed: &Url) -> (String, String, String) {
-    (
-        parsed.origin().ascii_serialization(),
-        parsed.path().trim_end_matches('/').to_string(),
-        parsed.query().unwrap_or("").to_string(),
-    )
+/// Same target, however it is spelled: scheme, host and port, with the default port dropped.
+pub(crate) fn canonical_url(parsed: &Url) -> String {
+    parsed.origin().ascii_serialization()
 }
 
 /// Parses `targets.toml`. Fails if any `expires_at` is not RFC 3339 or any target does not declare `owner = true`; a `type` other than cookie/bearer is rejected by serde.
@@ -678,7 +707,7 @@ pub fn init_target(path: &Path, url: &str) -> Result<InitResult, ConfigError> {
     let methods: Vec<String> = INIT_METHODS.iter().map(|m| quote(m)).collect();
     let mut block = format!(
         "[[target]]\nurl = {}\nowner = true\nallowed_methods = [{}]\n",
-        quote(url),
+        quote(&canonical_url(&parsed)),
         methods.join(", ")
     );
     if host_is_local(&parsed) {
@@ -2224,6 +2253,130 @@ resource_id = \"{b}\"
         let msg = e.to_string();
         assert!(msg.contains("[target.auth]"), "{msg}");
         assert!(!msg.contains("hunter2secret"), "{msg}");
+    }
+
+    #[test]
+    fn a_target_url_with_userinfo_path_query_or_fragment_never_echoes_them() {
+        let e = validate_target_url("https://u:p@h.test/s/PSECRET?id=QSECRET").unwrap_err();
+        assert!(matches!(e, ConfigError::UrlHasUserinfo { .. }));
+        for url in [
+            "ftp://h.test/s/PSECRET?id=QSECRET",
+            "https://h.test:99999/s/PSECRET?id=QSECRET#FSECRET",
+            "https://u:p@h.test:99999/s/PSECRET",
+            "no scheme/s/PSECRET?id=QSECRET",
+            "/s/PSECRET://x?id=QSECRET",
+            "https://h.test/s/PSECRET?id=QSECRET#FSECRET",
+        ] {
+            let e = validate_target_url(url).unwrap_err();
+            let msg = e.to_string();
+            for secret in ["PSECRET", "QSECRET", "FSECRET", "u:p"] {
+                assert!(!msg.contains(secret), "{url}: {msg}");
+            }
+        }
+    }
+
+    #[test]
+    fn origin_prefix_cuts_at_the_first_path_query_or_fragment_after_the_scheme() {
+        for (url, want) in [
+            ("https://h.test/a?b#c", "https://h.test"),
+            ("https://h.test?b", "https://h.test"),
+            ("https://h.test#c", "https://h.test"),
+            ("https://h.test", "https://h.test"),
+            ("h.test/a", "h.test"),
+            ("a/b://c", "a"),
+        ] {
+            assert_eq!(origin_prefix(url), want, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_target_url_must_be_an_origin() {
+        for (url, part) in [
+            ("https://h.test/app", "path"),
+            ("https://h.test/a/b/", "path"),
+            ("https://h.test/%2F", "path"),
+            ("https://h.test/admin", "path"),
+            ("https://h.test/?a=1", "query"),
+            ("https://h.test?a=1", "query"),
+            ("https://h.test/?", "query"),
+            ("https://h.test/#x", "fragment"),
+            ("https://h.test/#", "fragment"),
+            ("https://h.test/s/PSECRET?foo=QSECRET#FSECRET", "path"),
+        ] {
+            match validate_target_url(url) {
+                Err(ConfigError::UrlHasPathQueryOrFragment { origin, part: got }) => {
+                    assert_eq!(got, part, "{url}");
+                    assert_eq!(origin, "https://h.test", "{url}");
+                }
+                other => panic!("{url}: {other:?}"),
+            }
+        }
+        for url in [
+            "https://h.test",
+            "https://h.test/",
+            "https://h.test//",
+            "HTTPS://H.test:443//",
+            "http://[::1]:3000/",
+        ] {
+            assert!(validate_target_url(url).is_ok(), "{url}");
+        }
+    }
+
+    #[test]
+    fn the_origin_error_has_the_exact_text_and_no_path_query_or_fragment() {
+        let msg = validate_target_url("https://h.test/s/PSECRET?foo=QSECRET#FSECRET")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            msg,
+            "target https://h.test: the url has a path. SentiHelx sends requests only to the origin (scheme, host and port) plus each check's own path, so the path would never be sent. Fix: use https://h.test as the url. Credentials cannot go in the url."
+        );
+    }
+
+    #[test]
+    fn load_targets_rejects_a_query_without_repeating_its_value() {
+        let e = load_targets("[[target]]\nurl = \"https://h.test/?foo=QSECRET\"\nowner = true\n")
+            .unwrap_err();
+        assert!(
+            matches!(
+                e,
+                ConfigError::UrlHasPathQueryOrFragment { part: "query", .. }
+            ),
+            "{e:?}"
+        );
+        assert!(!e.to_string().contains("QSECRET"));
+    }
+
+    #[test]
+    fn spellings_of_one_origin_are_duplicates() {
+        // Characterization: with path and query rejected, the origin alone decides identity.
+        let dup = "[[target]]\nurl = \"https://h.test\"\nowner = true\n[[target]]\nurl = \"https://H.test:443/\"\nowner = true\n";
+        assert!(matches!(
+            load_targets(dup),
+            Err(ConfigError::DuplicateTarget { .. })
+        ));
+    }
+
+    #[test]
+    fn init_writes_the_canonical_origin_and_rejects_path_query_and_fragment() {
+        let (dir, r) = init_in_tmp(None, "HTTP://127.0.0.1:3000//");
+        assert_eq!(r, Ok(InitResult::Added));
+        assert_eq!(
+            load_targets(&read_targets(&dir)).unwrap().targets[0].url,
+            "http://127.0.0.1:3000"
+        );
+        for url in [
+            "http://127.0.0.1:3000/app",
+            "http://127.0.0.1:3000/?a=1",
+            "http://127.0.0.1:3000/#x",
+        ] {
+            let (dir, r) = init_in_tmp(None, url);
+            assert!(
+                matches!(r, Err(ConfigError::UrlHasPathQueryOrFragment { .. })),
+                "{url}"
+            );
+            assert!(!dir.path().join("targets.toml").exists(), "{url}");
+        }
     }
 
     #[test]

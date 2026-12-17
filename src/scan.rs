@@ -245,14 +245,11 @@ mod tests {
 
     #[test]
     fn authorize_accepts_a_listed_url_spelled_differently() {
-        let t = targets(&["http://localhost:3000", "https://b.example.com/app?x=1"]);
+        let t = targets(&["http://localhost:3000", "https://b.example.com/"]);
         for (url, listed) in [
             ("HTTP://LOCALHOST:3000/", "http://localhost:3000"),
             ("http://localhost:3000//", "http://localhost:3000"),
-            (
-                "https://B.example.com:443/app/?x=1",
-                "https://b.example.com/app?x=1",
-            ),
+            ("https://B.example.com:443", "https://b.example.com/"),
         ] {
             let got = authorize(&t, url).unwrap_or_else(|e| panic!("{url}: {e}"));
             assert_eq!(got.url, listed, "{url}");
@@ -267,8 +264,6 @@ mod tests {
             "https://a.example.com.evil.io",
             "https://a.example.com:8443",
             "http://a.example.com",
-            "https://a.example.com/admin",
-            "https://a.example.com/?x=1",
         ] {
             assert!(authorize(&t, url).is_err(), "{url}");
         }

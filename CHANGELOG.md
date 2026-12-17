@@ -4,9 +4,10 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
-### Fixed
+### Changed
 
-- MCP `scan` and `plan` accept a target URL exactly as `list_targets` shows it, including a query value masked as `[REDACTED]`, and run against the listed entry. If two listed targets show the same masked URL, the call is refused as ambiguous; make them differ outside the secret in `targets.toml`.
+- **Breaking:** the `url` of a target must be an origin (scheme, host and port). A path other than `/`, a query or a fragment is rejected when `targets.toml` loads and in `scan`, `plan`, `init` and the MCP server, with exit 1 before any request. SentiHelx never sent them: each check requests its own path on the origin, so `https://host/app?token=x` was scanned as `https://host/`. The error shows only the origin, never the path or query. To migrate, set the `url` to the origin, delete any duplicate that results, and regenerate the baselines saved with the old url (an old baseline gives `TargetMismatch`). `init` now writes the canonical origin.
+- `[target.auth]` credentials are sent only by `idor-second-identity`; the `user:pass@` error no longer implies they apply to every check.
 
 ## [0.1.0] - 2026-12-16
 

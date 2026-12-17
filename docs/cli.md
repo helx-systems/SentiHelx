@@ -242,12 +242,12 @@ expires_at = "2026-12-31T00:00:00Z"
 
 | Key | Meaning |
 |---|---|
-| `url` | Required. `http` or `https` with a host. No `user:password@`. Two entries that point to the same place are rejected. |
+| `url` | Required. `http` or `https` with a host. No `user:password@`. SentiHelx uses only the scheme, host and port. Each check requests its own path on that origin, so a path (other than `/`), a query or a fragment is rejected when the file loads. Two entries that point to the same place are rejected. |
 | `owner` | Required, must be `true`. A missing or false value aborts the load, before any request. |
 | `allowed_methods` | HTTP methods SentiHelx may send to this target. A check whose method is missing is `not_run` with the reason `method not allowed`. The bundled checks use `GET` and `OPTIONS`. |
 | `allow_private` | Default `false`. Set `true` for a target that resolves to a loopback, private, link-local or other reserved address. `sentihelx init` sets it for you when the host is `localhost` or a private or loopback IP. |
 | `follow_redirects` | Accepted only as `false`. Redirects are never followed; the check evaluates the 3xx answer. |
-| `[target.auth.identity_a]`, `[target.auth.identity_b]` | Both or neither. `type` is `bearer` (sent as `Authorization: Bearer <value>`) or `cookie` (`value` is sent as the `Cookie` header). `resource_id` is a single path segment. `label` and `expires_at` are optional; `expires_at` is RFC 3339. |
+| `[target.auth.identity_a]`, `[target.auth.identity_b]` | Both or neither. Only `idor-second-identity` sends these credentials. `type` is `bearer` (sent as `Authorization: Bearer <value>`) or `cookie` (`value` is sent as the `Cookie` header). `resource_id` is a single path segment. `label` and `expires_at` are optional; `expires_at` is RFC 3339. |
 | `[target.paths]` | Replace the path a check requests, by check id. See below. |
 
 Unknown keys, a malformed `expires_at` or a misspelled table abort the load with exit 1.

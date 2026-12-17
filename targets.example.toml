@@ -2,7 +2,7 @@
 # Copy this file to targets.toml (keep it OUT of version control).
 
 [[target]]
-url = "http://127.0.0.1:3000"
+url = "http://127.0.0.1:3000"  # An origin only: no path, query or fragment
 owner = true
 allowed_methods = ["GET", "OPTIONS"]
 allow_private = true  # Explicitly required for loopback / private-IP targets
