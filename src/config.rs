@@ -295,7 +295,7 @@ impl fmt::Display for ConfigError {
             Self::InvalidTargetUrl { url, detail } => write!(
                 f,
                 "target {}: invalid URL: {detail}. Fix: use a full URL such as http://127.0.0.1:3000",
-                redact_urls(origin_prefix(url))
+                redact_urls(&origin_prefix(url))
             ),
             Self::UrlHasUserinfo { origin } => write!(
                 f,
@@ -543,16 +543,19 @@ fn check_template(test_id: &str, tpl: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// `scheme://authority` of `url`, cut at the first `/`, `?` or `#`: an error must never repeat a path or
-/// query, even from a URL that does not parse.
-fn origin_prefix(url: &str) -> &str {
+/// `scheme://host:port` of `url`, cut at the first `/`, `?` or `#` and without `user:pass@`: an error must
+/// never repeat a path, query or credentials, even from a URL that does not parse.
+fn origin_prefix(url: &str) -> String {
     let start = url
         .find("://")
         .filter(|&i| !url[..i].contains(['/', '?', '#']))
         .map_or(0, |i| i + 3);
-    url[start..]
+    let end = url[start..]
         .find(['/', '?', '#'])
-        .map_or(url, |i| &url[..start + i])
+        .map_or(url.len(), |i| start + i);
+    // Without `//`, redact_urls does not see userinfo (`u:p@h/x`), so it is dropped here.
+    let host = url[start..end].rsplit('@').next().unwrap_or_default();
+    format!("{}{host}", &url[..start])
 }
 
 /// A target URL is an origin: http/https and a host, with no `user:pass@`, path (other than `/`), query or
@@ -2264,6 +2267,7 @@ resource_id = \"{b}\"
             "https://h.test:99999/s/PSECRET?id=QSECRET#FSECRET",
             "https://u:p@h.test:99999/s/PSECRET",
             "no scheme/s/PSECRET?id=QSECRET",
+            "u:p@h.test/s/PSECRET",
             "/s/PSECRET://x?id=QSECRET",
             "https://h.test/s/PSECRET?id=QSECRET#FSECRET",
         ] {
@@ -2284,6 +2288,8 @@ resource_id = \"{b}\"
             ("https://h.test", "https://h.test"),
             ("h.test/a", "h.test"),
             ("a/b://c", "a"),
+            ("u:p@h.test/a", "h.test"),
+            ("https://u:p@h.test:99999/a", "https://h.test:99999"),
         ] {
             assert_eq!(origin_prefix(url), want, "{url}");
         }
