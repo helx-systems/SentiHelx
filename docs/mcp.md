@@ -101,6 +101,8 @@ Returns:
 }
 ```
 
+`path` is the path `scan` would request. When the operator set a `base_path` for the target, it already includes the prefix (`/app/api/*`). If a check would leave the prefix, `path` is `null` and the check carries `"note": "not run: path leaves base_path"`. Pass the origin as `target`, never the prefix: the operator sets `base_path` in `targets.toml`.
+
 ### scan
 
 Runs the checks against one listed target. It sends HTTP requests to it. Same parameters as `plan`.

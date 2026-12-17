@@ -347,6 +347,7 @@ impl std::error::Error for ConfigError {}
 impl ConfigError {
     /// The message for the MCP server: an agent cannot edit `targets.toml`, so the `base_path` hint of a url with a
     /// path tells it to pass the origin instead of to edit the file.
+    #[cfg_attr(not(feature = "mcp"), allow(dead_code))] // only the MCP server consumes it
     pub(crate) fn for_agent(&self) -> String {
         match self {
             Self::UrlHasPathQueryOrFragment {
@@ -359,6 +360,7 @@ impl ConfigError {
 }
 
 const CLI_BASE_PATH_HINT: &str = " If the app is mounted under a path prefix, set base_path in that [[target]]; never put a token in it.";
+#[cfg_attr(not(feature = "mcp"), allow(dead_code))]
 const MCP_BASE_PATH_HINT: &str = " Pass the origin; the operator sets base_path in targets.toml.";
 
 fn origin_only_message(origin: &str, part: &str, hint: &str) -> String {

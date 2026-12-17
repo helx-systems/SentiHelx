@@ -35,7 +35,7 @@ pub const CHECKS: [&str; 8] = [
 ];
 
 /// Checks that do not take their path from a single `path`/`path_template` (`exposed_files` uses `path` as the base of
-/// three probes plus a baseline): `[target.paths]` cannot replace them, to avoid inventing prefix semantics.
+/// eleven probes plus a baseline): `[target.paths]` cannot replace them. A target's `base_path` does apply to them.
 pub const NO_PATH_OVERRIDE: [&str; 1] = ["exposed_files"];
 
 /// Checks that read `path_template` (with `{id}`); all others read `path`. Single source of truth for which field
@@ -485,14 +485,19 @@ impl<'a> Ctx<'a> {
         headers: Vec<(String, String)>,
         show_body: bool,
     ) -> Result<Resp, Stop> {
-        let url = format!("{}{}", self.origin, path);
         // Per-request too: a multi-probe check must not keep sending after the first Ctrl+C.
         if crate::is_interrupted() {
             return Err(Stop::NotRun("interrupted by Ctrl+C".into()));
         }
-        if let Some(msg) = config::path_origin_error(&self.origin, path) {
+        // The one place the `base_path` prefix is added, so no check, probe or baseline can skip it.
+        let path = self
+            .target
+            .request_path(path)
+            .map_err(|msg| Stop::NotRun(msg.into()))?;
+        if let Some(msg) = config::path_origin_error(&self.origin, &path) {
             return Err(Stop::NotRun(msg));
         }
+        let url = format!("{}{}", self.origin, path);
         log.request.push_str(&format!(
             "{} {}\n{}\n\n",
             method.to_ascii_uppercase(),
@@ -1618,6 +1623,115 @@ mod tests {
             seen.iter().any(|p| p.starts_with("/sentihelx-")),
             "{seen:?}"
         );
+    }
+
+    fn based_target(fx: &Fixture, base: &str, auth: Option<Auth>) -> Target {
+        let mut t = target(format!("http://{}", fx.addr), auth);
+        t.base_path = Some(base.to_string());
+        t
+    }
+
+    #[test]
+    fn runner_base_path_keeps_every_request_of_the_full_catalog_below_the_prefix() {
+        let (fx, seen) = recording(&[]);
+        let t = based_target(&fx, "/app", Some(auth(None)));
+        let cat = load_catalog(crate::config::DEFAULT_CATALOG).unwrap();
+        let findings = run(&cat, &t, fx.addr, NOW, &mut |_| {});
+        let seen = seen.lock().unwrap();
+        // 1 + 1 csp, 3 cors, 2 auth-bypass, 1 idor, 1 cookies, 1 headers, 1 baseline + 11 probes of exposed-files.
+        assert_eq!(seen.len(), 22, "{seen:?}");
+        assert_eq!(fx.hits(), 22);
+        assert!(seen.iter().all(|p| p.starts_with("/app/")), "{seen:?}");
+        assert!(seen.iter().all(|p| !p.contains("//")), "{seen:?}");
+        // Both baselines (auth-bypass and exposed-files) are random paths: the auth-bypass one is a literal in
+        // the check, not in the TestDef, so a prefix applied only to the TestDef leaves it at the root.
+        let random = |prefix: &str| seen.iter().filter(|p| p.starts_with(prefix)).count();
+        assert_eq!(random("/app/sentihelx-"), 2, "{seen:?}");
+        assert_eq!(random("/sentihelx-"), 0, "{seen:?}");
+        assert_eq!(findings.len(), 8);
+        for f in &findings {
+            assert_eq!(f.status, Status::Ran, "{}: {:?}", f.test_id, f.status);
+        }
+    }
+
+    #[test]
+    fn runner_base_path_prefixes_the_override_instead_of_replacing_it() {
+        let (fx, seen) = recording(&["/app/panel"]);
+        let mut t = based_target(&fx, "/app", None);
+        t.paths.insert("t".into(), "/panel".into());
+        let f = run(
+            &catalog("auth_bypass_baseline", "GET", "path = \"/admin\""),
+            &t,
+            fx.addr,
+            NOW,
+            &mut |_| {},
+        )
+        .remove(0);
+        assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
+        let seen = seen.lock().unwrap();
+        assert!(seen.contains(&"/app/panel".to_string()), "{seen:?}");
+        assert!(!seen.contains(&"/panel".to_string()), "{seen:?}");
+        assert!(!seen.contains(&"/app/admin".to_string()), "{seen:?}");
+    }
+
+    #[test]
+    fn runner_base_path_stops_checks_whose_path_leaves_the_prefix_without_a_request() {
+        let (fx, seen) = recording(&[]);
+        let mut t = based_target(&fx, "/app", Some(auth(None)));
+        t.paths.insert("override".into(), "/..;/admin".into());
+        // A resource_id that `Url` leaves alone but a server may read as `..`.
+        let mut idor_target = t.clone();
+        if let Some(a) = idor_target.auth.as_mut() {
+            a.identity_a.resource_id = "..;".into();
+        }
+        let test = |id: &str, check: &str, line: &str| {
+            format!(
+                "[[test]]\nid = \"{id}\"\ncategory = \"c\"\nseverity = \"low\"\nmethod = \"GET\"\n{line}\ncheck = \"{check}\"\ncriterion = \"x\"\n"
+            )
+        };
+        let src = [
+            test("control", "security_headers", "path = \"/ok\""),
+            test("no-slash", "security_headers", "path = \"admin\""),
+            test("dotdot", "security_headers", "path = \"/../x\""),
+            test("encoded-dotdot", "security_headers", "path = \"/%2e%2e/x\""),
+            test("override", "auth_bypass_baseline", "path = \"/admin\""),
+        ]
+        .concat();
+        let findings = run(&load_catalog(&src).unwrap(), &t, fx.addr, NOW, &mut |_| {});
+        let status = |id: &str| {
+            findings
+                .iter()
+                .find(|f| f.test_id == id)
+                .unwrap()
+                .status
+                .clone()
+        };
+        assert_eq!(status("control"), Status::Ran);
+        for id in ["no-slash", "dotdot", "encoded-dotdot", "override"] {
+            assert_eq!(
+                status(id),
+                Status::NotRun("path leaves base_path".into()),
+                "{id}"
+            );
+        }
+        let idor = test(
+            "idor",
+            "idor_cross_identity",
+            "path_template = \"/api/resource/{id}\"",
+        );
+        let f = run(
+            &load_catalog(&idor).unwrap(),
+            &idor_target,
+            fx.addr,
+            NOW,
+            &mut |_| {},
+        )
+        .remove(0);
+        assert_eq!(f.status, Status::NotRun("path leaves base_path".into()));
+        assert_eq!(f.request, "");
+        // Only the control check sent anything, and everything it sent is below the prefix.
+        assert_eq!(*seen.lock().unwrap(), vec!["/app/ok".to_string()]);
+        assert_eq!(fx.hits(), 1);
     }
 
     #[test]
