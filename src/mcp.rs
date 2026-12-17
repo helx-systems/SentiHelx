@@ -152,7 +152,7 @@ impl Sentihelx {
                     let eff = runner::with_path_override(&target, t);
                     // Same composition and guard as the runner, so the plan never lists a path it will not send.
                     let raw = eff.path.as_deref().or(eff.path_template.as_deref());
-                    let path = raw.map(|p| target.request_path(p));
+                    let path = raw.map(|p| target.planned_path(p));
                     let mut row = json!({
                         "id": t.id,
                         "category": t.category,

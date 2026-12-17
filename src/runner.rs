@@ -1679,6 +1679,8 @@ mod tests {
         let (fx, seen) = recording(&[]);
         let mut t = based_target(&fx, "/app", Some(auth(None)));
         t.paths.insert("override".into(), "/..;/admin".into());
+        t.paths
+            .insert("overlong".into(), "/%C0%AE%C0%AE/admin".into());
         // A resource_id that `Url` leaves alone but a server may read as `..`.
         let mut idor_target = t.clone();
         if let Some(a) = idor_target.auth.as_mut() {
@@ -1695,6 +1697,7 @@ mod tests {
             test("dotdot", "security_headers", "path = \"/../x\""),
             test("encoded-dotdot", "security_headers", "path = \"/%2e%2e/x\""),
             test("override", "auth_bypass_baseline", "path = \"/admin\""),
+            test("overlong", "auth_bypass_baseline", "path = \"/admin\""),
         ]
         .concat();
         let findings = run(&load_catalog(&src).unwrap(), &t, fx.addr, NOW, &mut |_| {});
@@ -1707,7 +1710,13 @@ mod tests {
                 .clone()
         };
         assert_eq!(status("control"), Status::Ran);
-        for id in ["no-slash", "dotdot", "encoded-dotdot", "override"] {
+        for id in [
+            "no-slash",
+            "dotdot",
+            "encoded-dotdot",
+            "override",
+            "overlong",
+        ] {
             assert_eq!(
                 status(id),
                 Status::NotRun("path leaves base_path".into()),

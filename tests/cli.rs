@@ -3225,3 +3225,43 @@ fn a_url_with_a_path_points_to_base_path() {
     );
     assert_eq!(t.hits.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn dry_run_marks_an_idor_whose_resource_id_would_leave_the_prefix() {
+    let t = target_server();
+    let env = Env::new(t.port, true);
+    set_base_path(&env, "/app");
+    let p = env.dir.path().join("targets.toml");
+    let s = std::fs::read_to_string(&p).unwrap();
+    std::fs::write(
+        &p,
+        s.replacen("resource_id = \"r1\"", "resource_id = \"..;\"", 1),
+    )
+    .unwrap();
+    let o = env.scan(&env.url(), &["--dry-run"], &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    let e = err(&o);
+    assert!(
+        e.contains(
+            "idor-second-identity (GET /api/resource/{id}) [not run: path leaves base_path]"
+        ),
+        "{e}"
+    );
+    assert!(!e.contains("/app/api/resource"), "{e}");
+    assert!(e.contains("auth-bypass-admin (GET /app/admin)"), "{e}");
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn dry_run_shows_the_composed_idor_path_when_the_resource_id_is_safe() {
+    let t = target_server();
+    let env = Env::new(t.port, true);
+    set_base_path(&env, "/app");
+    let o = env.scan(&env.url(), &["--dry-run"], &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(
+        err(&o).contains("idor-second-identity (GET /app/api/resource/{id})\n"),
+        "{}",
+        err(&o)
+    );
+}

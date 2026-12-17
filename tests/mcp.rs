@@ -759,3 +759,30 @@ fn a_url_with_a_path_gets_the_agent_hint_not_the_one_for_the_operator() {
     m.finish();
     assert_eq!(t.hits.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn plan_marks_an_idor_whose_resource_id_would_leave_the_prefix() {
+    let t = target_server();
+    let (dir, path) = env_with_base_path(t.port);
+    let mut s = std::fs::read_to_string(&path).unwrap();
+    s.push_str(
+        "[target.auth.identity_a]\ntype = \"bearer\"\nvalue = \"tok-a\"\nresource_id = \"..;\"\n\
+         [target.auth.identity_b]\ntype = \"bearer\"\nvalue = \"tok-b\"\nresource_id = \"r2\"\n",
+    );
+    std::fs::write(&path, s).unwrap();
+    let mut m = Mcp::start(dir.path(), &path);
+    m.handshake();
+    let r = m.call(2, "plan", json!({"target": url(&t), "profile": "full"}));
+    assert!(!is_error(&r), "{r}");
+    let plan: Value = serde_json::from_str(&text(&r, 0)).unwrap();
+    let idor = plan["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "idor-second-identity")
+        .unwrap();
+    assert!(idor["path"].is_null(), "{idor}");
+    assert_eq!(idor["note"], "not run: path leaves base_path");
+    m.finish();
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+}

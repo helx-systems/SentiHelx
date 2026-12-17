@@ -721,36 +721,24 @@ fn validate_base_path(url: &str, base: &str) -> Result<(), ConfigError> {
     if base.contains("//") {
         return Err(invalid("must not contain '//'"));
     }
-    let bytes = base.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'%' {
-            let hex = bytes.get(i + 1..i + 3).unwrap_or_default();
-            let byte = std::str::from_utf8(hex)
-                .ok()
-                .filter(|h| h.len() == 2)
-                .and_then(|h| u8::from_str_radix(h, 16).ok());
-            // ASCII stays literal: an encoded `.`, `/`, `\`, `;` or space is how a prefix escapes.
-            let Some(byte) = byte.filter(|&v| v >= 0x80) else {
-                return Err(invalid(BASE_PATH_CHARS));
-            };
-            if hex.iter().any(u8::is_ascii_lowercase) {
-                return Err(invalid("percent-escapes must use uppercase hex digits"));
-            }
-            decoded.push(byte);
-            i += 3;
-        } else if b.is_ascii_alphanumeric() || b"._~-/".contains(&b) {
-            decoded.push(b);
-            i += 1;
-        } else {
-            return Err(invalid(BASE_PATH_CHARS));
-        }
+    if base
+        .bytes()
+        .any(|b| !(b.is_ascii_alphanumeric() || b"._~-/%".contains(&b)))
+    {
+        return Err(invalid(BASE_PATH_CHARS));
     }
-    // Rejects overlong forms (`%C0%AE` is `.` for some servers), surrogates and truncated sequences.
-    if std::str::from_utf8(&decoded).is_err() {
-        return Err(invalid("percent-escapes must form valid UTF-8"));
+    match check_escapes(base) {
+        Err(EscapeError::Ascii) => return Err(invalid(BASE_PATH_CHARS)),
+        Err(EscapeError::Utf8) => return Err(invalid("percent-escapes must form valid UTF-8")),
+        Ok(()) => {}
+    }
+    // `check_escapes` guarantees two hex digits after every `%`.
+    if base
+        .split('%')
+        .skip(1)
+        .any(|r| r.bytes().take(2).any(|b| b.is_ascii_lowercase()))
+    {
+        return Err(invalid("percent-escapes must use uppercase hex digits"));
     }
     if base.split('/').any(|s| s == "." || s == "..") {
         return Err(invalid("must not contain '.' or '..' segments"));
@@ -762,6 +750,40 @@ fn validate_base_path(url: &str, base: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum EscapeError {
+    /// A `%` without two hex digits, or an escape of an ASCII byte (`%2e`, `%2f`, `%3b`, `%25`, `%20`).
+    Ascii,
+    /// The decoded bytes are not UTF-8: overlong forms (`%C0%AE` is `.` for some servers), surrogates, truncated sequences.
+    Utf8,
+}
+
+/// Every `%XX` of `s` must be a byte of 0x80 or more, and the bytes with them decoded must be valid UTF-8, so
+/// an escape can only spell a non-ASCII character. Shared by `base_path` and the path below it.
+fn check_escapes(s: &str) -> Result<(), EscapeError> {
+    let bytes = s.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let byte = bytes
+                .get(i + 1..i + 3)
+                .and_then(|h| std::str::from_utf8(h).ok())
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+                .filter(|&v| v >= 0x80)
+                .ok_or(EscapeError::Ascii)?;
+            decoded.push(byte);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    std::str::from_utf8(&decoded)
+        .map(drop)
+        .map_err(|_| EscapeError::Utf8)
+}
+
 const BASE_PATH_CHARS: &str =
     "only letters, digits, '.', '_', '~', '-', '/' and %XX for non-ASCII bytes are allowed";
 
@@ -769,9 +791,10 @@ impl Target {
     /// The path to request for the check path `path`: `base_path` + `path`. The only place that composes it
     /// (runner, `--dry-run` and the MCP plan share it), so the plan never shows a path the runner does not send.
     /// With a `base_path` the result must stay below it: `Err` for a path that does not start with `/`, that
-    /// the URL parser resolves out of the prefix (`/../x`, `/%2e%2e/x`) or that carries a separator a server may
-    /// reinterpret (`;`, `%2e`, `%2f`, `%5c`). The `{id}` of a template is checked as literal text; the real
-    /// `resource_id` goes through the same check when it is sent. Without `base_path`, `path` is returned as is.
+    /// the URL parser resolves out of the prefix (`/../x`, `/%2e%2e/x`), that has a `;` or whose `%XX` escapes
+    /// are not non-ASCII UTF-8 (`%2e`, `%2f`, `%5c`, `%3b`, `%25`, `%20`, an overlong `%C0%AE`): a server may read
+    /// those as separators or dots. The `{id}` of a template is checked as literal text; `planned_path` checks the
+    /// real `resource_id`, and the runner does when it sends. Without `base_path`, `path` is returned as is.
     pub fn request_path(&self, path: &str) -> Result<String, &'static str> {
         const LEAVES: &str = "path leaves base_path";
         let Some(base) = &self.base_path else {
@@ -786,15 +809,24 @@ impl Target {
             .origin()
             .ascii_serialization();
         let sent = Url::parse(&format!("{origin}{composed}")).map_err(|_| LEAVES)?;
-        let tail = sent
-            .path()
-            .strip_prefix(&format!("{base}/"))
-            .ok_or(LEAVES)?;
-        let tail = tail.to_ascii_lowercase();
-        if [";", "%2e", "%2f", "%5c"].iter().any(|s| tail.contains(s)) {
+        if !sent.path().starts_with(&format!("{base}/")) {
+            return Err(LEAVES);
+        }
+        // The query and the fragment are not part of the path a server routes on.
+        let routed = path.split(['?', '#']).next().unwrap_or_default();
+        if routed.contains(';') || check_escapes(routed).is_err() {
             return Err(LEAVES);
         }
         Ok(composed)
+    }
+
+    /// `request_path` for the plan: a template's `{id}` is checked with the `resource_id` the runner will
+    /// substitute (identity A's), so the plan refuses what the runner would. The path shown keeps the `{id}`.
+    pub fn planned_path(&self, path: &str) -> Result<String, &'static str> {
+        if let Some(auth) = &self.auth {
+            self.request_path(&path.replace("{id}", &auth.identity_a.resource_id))?;
+        }
+        self.request_path(path)
     }
 }
 
@@ -2761,6 +2793,7 @@ resource_id = \"{b}\"
             ("/api/resource/42", "/app/api/resource/42"),
             ("/x?a=1", "/app/x?a=1"),
             ("/a/b/./c", "/app/a/b/./c"),
+            ("/%C3%B1", "/app/%C3%B1"),
         ] {
             assert_eq!(t.request_path(path), Ok(want.to_string()), "{path}");
         }
@@ -2792,6 +2825,13 @@ resource_id = \"{b}\"
             "/%5c../x",
             "/%5C../x",
             "/a%2eb/x",
+            // percent-escapes that are not non-ASCII UTF-8: overlong dots, double encoding, other ASCII bytes
+            "/%C0%AE%C0%AE/admin",
+            "/%252e%252e/x",
+            "/a%3bb",
+            "/a%20b",
+            "/a%zz",
+            "/%C3",
         ] {
             assert_eq!(
                 t.request_path(path),
@@ -2799,5 +2839,42 @@ resource_id = \"{b}\"
                 "{path:?}"
             );
         }
+    }
+
+    #[test]
+    fn planned_path_checks_the_template_with_the_real_resource_id() {
+        let mut t = based(Some("/app"));
+        let tpl = "/api/resource/{id}";
+        assert_eq!(
+            t.planned_path(tpl),
+            Ok("/app/api/resource/{id}".to_string())
+        );
+        let id = |rid: &str| Identity {
+            resource_id: rid.into(),
+            ..identity(None)
+        };
+        t.auth = Some(Auth {
+            identity_a: id("42"),
+            identity_b: id("77"),
+        });
+        assert_eq!(
+            t.planned_path(tpl),
+            Ok("/app/api/resource/{id}".to_string())
+        );
+        t.auth = Some(Auth {
+            identity_a: id("..;"),
+            identity_b: id("77"),
+        });
+        assert_eq!(
+            t.request_path(tpl),
+            Ok("/app/api/resource/{id}".to_string())
+        );
+        assert_eq!(t.planned_path(tpl), Err("path leaves base_path"));
+        // Only identity A's id is substituted by the runner.
+        t.auth = Some(Auth {
+            identity_a: id("42"),
+            identity_b: id("..;"),
+        });
+        assert!(t.planned_path(tpl).is_ok());
     }
 }

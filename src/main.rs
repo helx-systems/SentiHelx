@@ -752,7 +752,7 @@ fn print_plan(
         // What the runner would request; a path it refuses is shown as written, never composed.
         let (path, refused) = match shown(&effective) {
             None => ("-".to_string(), String::new()),
-            Some(p) => match target.request_path(p) {
+            Some(p) => match target.planned_path(p) {
                 Ok(composed) => (composed, String::new()),
                 Err(msg) => (p.to_string(), format!(" [not run: {msg}]")),
             },

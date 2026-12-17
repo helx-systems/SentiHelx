@@ -101,7 +101,7 @@ Returns:
 }
 ```
 
-`path` is the path `scan` would request. When the operator set a `base_path` for the target, it already includes the prefix (`/app/api/*`). If a check would leave the prefix, `path` is `null` and the check carries `"note": "not run: path leaves base_path"`. Pass the origin as `target`, never the prefix: the operator sets `base_path` in `targets.toml`.
+`path` is the path `scan` would request. When the operator set a `base_path` for the target, it already includes the prefix (`/app/api/*`). If a check would leave the prefix, `path` is `null` and the check carries `"note": "not run: path leaves base_path"`. The IDOR template is judged with the `resource_id` of identity A, so a `resource_id` that would leave the prefix shows up here too. Pass the origin as `target`, never the prefix: the operator sets `base_path` in `targets.toml`.
 
 ### scan
 
