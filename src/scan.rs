@@ -257,6 +257,22 @@ mod tests {
     }
 
     #[test]
+    fn authorize_returns_the_entry_with_its_base_path_and_never_takes_one_from_the_url() {
+        let t = config::load_targets(
+            "[[target]]\nurl = \"https://a.example.com\"\nowner = true\nbase_path = \"/app\"\n\
+             [[target]]\nurl = \"https://b.example.com\"\nowner = true\n",
+        )
+        .unwrap();
+        let a = authorize(&t, "https://A.example.com:443/").unwrap();
+        assert_eq!(a.base_path.as_deref(), Some("/app"));
+        assert_eq!(
+            authorize(&t, "https://b.example.com").unwrap().base_path,
+            None
+        );
+        assert!(authorize(&t, "https://a.example.com/app").is_err());
+    }
+
+    #[test]
     fn authorize_rejects_an_unlisted_url_and_redacts_credentials() {
         let t = targets(&["https://a.example.com"]);
         for url in [

@@ -1209,6 +1209,7 @@ mod tests {
             allow_private: true,
             auth,
             paths: Default::default(),
+            base_path: None,
         }
     }
 
