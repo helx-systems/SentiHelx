@@ -1,0 +1,250 @@
+name: Smoke test of a release
+
+# Tests the binaries PUBLISHED in a GitHub Release, on real hardware of each OS. It builds nothing.
+#   - release published: tests the release that was just published.
+#   - workflow_dispatch: tests any tag, including a DRAFT, before publishing it:
+#       gh workflow run smoke.yml -f tag=v0.1.0
+#   - pull_request that touches this file: tests the latest published release.
+#
+# A draft release is invisible to a token with contents: read (probed on 2026-12-17: `gh release
+# download` answered "release not found" and the releases list omitted the draft; with
+# contents: write the draft downloaded). So the smoke job holds contents: write, and the token is
+# given only to the download step, never to the steps that run the binary under test.
+#
+# Windows does not run the expect cases (no PTY tool in the runner). The Windows prompts were
+# tested by hand in a real PTY (ConPTY) on 2026-12-17, 7/7.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to test, for example v0.1.0 (a draft works)"
+        required: true
+        type: string
+  pull_request:
+    paths: [.github/workflows/smoke.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    name: Resolve the tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - name: Resolve and validate the tag
+        id: tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          case "$EVENT" in
+            release) TAG="$RELEASE_TAG" ;;
+            workflow_dispatch) TAG="$INPUT_TAG" ;;
+            *) TAG=$(gh release view --json tagName --jq .tagName) ;;
+          esac
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad tag"; exit 1; }
+          echo "Testing $TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  smoke:
+    name: Smoke (${{ matrix.target }})
+    needs: resolve
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, target: aarch64-apple-darwin, ext: tar.gz, arch: arm64 }
+          # Intel hardware, not Rosetta: the binary runs natively.
+          - { os: macos-15-intel, target: x86_64-apple-darwin, ext: tar.gz, arch: x86_64 }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, ext: tar.gz }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: zip }
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+      TARGET: ${{ matrix.target }}
+      EXT: ${{ matrix.ext }}
+      ARCH: ${{ matrix.arch }}
+      GH_REPO: ${{ github.repository }}
+      URL: http://127.0.0.1:3000
+    steps:
+      - name: Validate the tag
+        shell: bash
+        run: '[[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad tag"; exit 1; }'
+
+      # The tag's checkout is needed only for scripts/demo_target.py.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.resolve.outputs.tag }}
+          persist-credentials: false
+
+      - name: Download the asset and verify its checksum
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          T=$(cd "$RUNNER_TEMP" && pwd)
+          mkdir "$T/dl"
+          cd "$T/dl"
+          NAME="sentihelx-$TAG-$TARGET"
+          gh release download "$TAG" --pattern "$NAME.$EXT" --pattern "$NAME.$EXT.sha256"
+          ls -l
+          if [ "$RUNNER_OS" = macOS ]; then SUM="shasum -a 256"; else SUM=sha256sum; fi
+          # v0.1.0's Windows .sha256 has CRLF (release.yml writes LF since); strip CR so older tags still verify.
+          tr -d '\r' < "$NAME.$EXT.sha256" | $SUM -c -
+          {
+            echo "T=$T"
+            echo "NAME=$NAME"
+          } >> "$GITHUB_ENV"
+
+      - name: Extract and check the version
+        shell: bash
+        run: |
+          cd "$T/dl"
+          if [ "$EXT" = zip ]; then python -m zipfile -e "$NAME.$EXT" .; BIN="$T/dl/$NAME/sentihelx.exe"; else tar -xzf "$NAME.$EXT"; BIN="$T/dl/$NAME/sentihelx"; fi
+          test -f "$BIN" || { echo "binary not found at $BIN"; ls -R; exit 1; }
+          echo "BIN=$BIN" >> "$GITHUB_ENV"
+          if [ -n "$ARCH" ]; then
+            archs=$(lipo -archs "$BIN")
+            echo "lipo -archs: $archs"
+            [ "$archs" = "$ARCH" ] || { echo "expected $ARCH, got $archs"; exit 1; }
+          fi
+          version=$("$BIN" --version)
+          echo "--version: $version"
+          [[ "$version" == "sentihelx ${TAG#v}" ]] || { echo "version is not exactly sentihelx ${TAG#v}"; exit 1; }
+          "$BIN" checks > "$T/checks.out"
+          head -3 "$T/checks.out"
+
+      # Tests the command the README documents for the quarantine flag. It does not prove that
+      # Gatekeeper blocks the binary: that needs a download through a browser.
+      - name: Clear the macOS quarantine flag as the README says
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          cd "$T/dl/$NAME"
+          xattr -w com.apple.quarantine "0081;$(printf %x $(date +%s));Safari;" ./sentihelx
+          xattr -p com.apple.quarantine ./sentihelx || { echo "the quarantine flag was not set"; exit 1; }
+          xattr -d com.apple.quarantine ./sentihelx
+          if xattr -p com.apple.quarantine ./sentihelx 2>/dev/null; then echo "the flag is still there"; exit 1; fi
+          ./sentihelx --version
+
+      - name: Start the demo target
+        shell: bash
+        run: |
+          PY=python3
+          if [ "$RUNNER_OS" = Windows ]; then PY=python; fi
+          LOG="$T/demo.log"
+          "$PY" -u scripts/demo_target.py --port 3000 > /dev/null 2> "$LOG" &
+          {
+            echo "DEMO_PID=$!"
+            echo "LOG=$LOG"
+          } >> "$GITHUB_ENV"
+          for i in $(seq 1 30); do
+            if curl -fsS -o /dev/null "$URL/"; then echo "demo target answers (try $i)"; exit 0; fi
+            sleep 1
+          done
+          echo "the demo target did not answer on $URL"
+          cat "$LOG"
+          exit 1
+
+      - name: init --i-own-this
+        shell: bash
+        run: |
+          mkdir "$T/work"
+          cd "$T/work"
+          "$BIN" init "$URL" --i-own-this
+          cat targets.toml
+          grep -q '^owner = true' targets.toml || { echo "owner = true missing from targets.toml"; exit 1; }
+
+      - name: scan
+        shell: bash
+        run: |
+          reqs() { grep -c '^\[demo_target\]' "$LOG" || true; }
+          cd "$T/work"
+          before=$(reqs)
+          set +e
+          "$BIN" scan "$URL" --yes > scan.out 2> scan.err
+          rc=$?
+          set -e
+          cat scan.err
+          # docs/cli.md: exit 0 for a scan with findings and no --fail-on.
+          [ "$rc" = 0 ] || { echo "scan exited $rc, expected 0"; exit 1; }
+          vuln=$(grep -c VULNERABLE scan.err || true)
+          [ "$vuln" = 7 ] || { echo "expected 7 VULNERABLE lines, got $vuln"; exit 1; }
+          grep -q 'idor-second-identity... NotRun' scan.err || { echo "idor-second-identity did not come out NotRun"; exit 1; }
+          test -s sentihelx-report.md || { echo "sentihelx-report.md was not written"; exit 1; }
+          after=$(reqs)
+          echo "demo requests: $((after - before))"
+          [ "$after" -gt "$before" ] || { echo "the demo target received no requests"; exit 1; }
+
+      - name: Install expect
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y expect
+
+      # Confirmation prompts through a real PTY. Not on Windows: see the note at the top.
+      - name: Prompts with expect
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          reqs() { grep -c '^\[demo_target\]' "$LOG" || true; }
+          cat > "$T/pty.exp" <<'EOF'
+          # usage: pty.exp <bin> <subcommand> <url> <prompt> <answer> [<prompt> <answer> ...]
+          set timeout 30
+          set bin [lindex $argv 0]
+          set sub [lindex $argv 1]
+          set url [lindex $argv 2]
+          spawn $bin $sub $url
+          foreach {prompt ans} [lrange $argv 3 end] {
+            expect {
+              -ex $prompt { send $ans }
+              timeout { puts "\nTIMEOUT waiting for: $prompt"; exit 99 }
+              eof { puts "\nEOF before: $prompt"; exit 98 }
+            }
+          }
+          expect eof
+          catch wait result
+          exit [lindex $result 3]
+          EOF
+          OWN="Do you own or have permission to test $URL? [y/N]"
+          SEND="Send these checks to the target? [y/N]"
+
+          echo "== init, answer y"
+          mkdir "$T/e1" && cd "$T/e1"
+          expect "$T/pty.exp" "$BIN" init "$URL" "$OWN" y
+          grep -q '^owner = true' targets.toml || { echo "init y: owner = true missing"; exit 1; }
+
+          echo; echo "== init, answer n"
+          mkdir "$T/e2" && cd "$T/e2"
+          before=$(reqs)
+          rc=0; expect "$T/pty.exp" "$BIN" init "$URL" "$OWN" n || rc=$?
+          [ "$rc" = 2 ] || { echo "init n: exit $rc, expected 2"; exit 1; }
+          [ ! -e targets.toml ] || { echo "init n: targets.toml was written"; exit 1; }
+          [ "$(reqs)" = "$before" ] || { echo "init n: the demo received requests"; exit 1; }
+
+          echo; echo "== scan of an unlisted url: y to ownership, n to sending"
+          mkdir "$T/e3" && cd "$T/e3"
+          before=$(reqs)
+          rc=0; expect "$T/pty.exp" "$BIN" scan "$URL" "$OWN" y "$SEND" n || rc=$?
+          [ "$rc" = 2 ] || { echo "scan n: exit $rc, expected 2"; exit 1; }
+          [ "$(reqs)" = "$before" ] || { echo "scan n: the demo received requests"; exit 1; }
+          echo; echo "expect cases passed"
+
+      - name: Demo target log
+        if: failure()
+        shell: bash
+        run: cat "$LOG" || true
+
+      - name: Stop the demo target
+        if: always() && env.DEMO_PID != ''
+        shell: bash
+        run: kill "$DEMO_PID" || true
