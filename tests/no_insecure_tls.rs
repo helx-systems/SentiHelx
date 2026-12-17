@@ -1,5 +1,5 @@
-//! #16: no hay forma de desactivar la verificación TLS. El rechazo de un certificado autofirmado real no tiene
-//! test (exigiría dev-dependencies); esta guardia asegura que el flag que lo apagaría no entra a `src/`.
+//! There is no way to disable TLS verification. Rejecting a real self-signed certificate has no
+//! test (it would need dev-dependencies); this guard ensures the flag that would turn it off never enters `src/`.
 
 use std::path::{Path, PathBuf};
 
@@ -16,19 +16,19 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 #[test]
 fn src_never_disables_tls_verification() {
-    // Cubre `..._certs` y `..._hostnames`. La aguja se arma en dos partes para que este archivo no la contenga.
+    // Covers `..._certs` and `..._hostnames`. The needle is built in two parts so this file does not contain it.
     let needle = concat!("danger_accept_", "invalid");
     let mut files = Vec::new();
     rust_files(
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
         &mut files,
     );
-    assert!(!files.is_empty(), "no se encontró src/");
+    assert!(!files.is_empty(), "src/ not found");
     for f in files {
         let text = std::fs::read_to_string(&f).unwrap();
         assert!(
             !text.contains(needle),
-            "{} desactiva la verificación TLS",
+            "{} disables TLS verification",
             f.display()
         );
     }

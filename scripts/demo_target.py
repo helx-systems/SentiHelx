@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Servidor HTTP de demostración reproducible para centinela (Issue #29).
+"""Reproducible demo HTTP server for sentihelx.
 
-Simula un target local con las 8 vulnerabilidades detectadas por el catálogo,
-o en modo remediado (--fixed) para verificar el re-scan en verde.
+Simulates a local target with the 8 vulnerabilities detected by the catalog,
+or in fixed mode (--fixed) to verify a clean re-scan.
 
-Uso:
+Usage:
     python scripts/demo_target.py [--port 3000] [--fixed]
 """
 import argparse
@@ -18,12 +18,12 @@ class DemoServer(http.server.ThreadingHTTPServer):
 
 def make_handler(fixed: bool):
     class DemoHandler(http.server.BaseHTTPRequestHandler):
-        # Sin número de versión en `Server` (headers-security-basic lo marcaría en modo --fixed)
+        # No version number in `Server` (headers-security-basic would flag it in --fixed mode)
         server_version = "demo"
         sys_version = ""
 
         def log_message(self, fmt, *args):
-            # Salida limpia en terminal
+            # Clean terminal output
             sys.stderr.write(f"[demo_target] {self.command} {self.path} -> {args[1]}\n")
 
         def send_security_headers(self):
@@ -36,8 +36,8 @@ def make_handler(fixed: bool):
                 self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
                 self.send_header("X-Frame-Options", "DENY")
             else:
-                # Vulnerable: CSP con 'unsafe-inline' en script-src y style-src; sin nosniff,
-                # Referrer-Policy ni X-Frame-Options
+                # Vulnerable: CSP with 'unsafe-inline' in script-src and style-src; no nosniff,
+                # Referrer-Policy or X-Frame-Options
                 self.send_header(
                     "Content-Security-Policy",
                     "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'",
@@ -47,10 +47,10 @@ def make_handler(fixed: bool):
             origin = self.headers.get("Origin", "")
             self.send_response(200)
             if fixed:
-                # No refleja origen malicioso ni credenciales
+                # Does not reflect a malicious origin or credentials
                 self.send_header("Access-Control-Allow-Origin", "http://127.0.0.1:3000")
             else:
-                # CORS vulnerable: refleja cualquier origen con credenciales
+                # Vulnerable CORS: reflects any origin with credentials
                 if origin:
                     self.send_header("Access-Control-Allow-Origin", origin)
                     self.send_header("Access-Control-Allow-Credentials", "true")
@@ -60,7 +60,7 @@ def make_handler(fixed: bool):
         def do_GET(self):
             path = self.path.split("?")[0]
 
-            # 1. Archivos expuestos (exposed-files)
+            # 1. Exposed files (exposed-files)
             if path in ("/.env", "/.git/HEAD"):
                 if fixed:
                     self.send_response(404)
@@ -71,12 +71,12 @@ def make_handler(fixed: bool):
                     self.send_header("Content-Type", "text/plain")
                     self.end_headers()
                     if path == "/.env":
-                        self.wfile.write(b"DB_PASSWORD=secreto_demo_123\nSECRET_KEY=demo_key\n")
+                        self.wfile.write(b"DB_PASSWORD=demo_secret_123\nSECRET_KEY=demo_key\n")
                     else:
                         self.wfile.write(b"ref: refs/heads/main\n")
                 return
 
-            # 2. Bypass de autenticación (auth-bypass-admin)
+            # 2. Authentication bypass (auth-bypass-admin)
             if path == "/admin":
                 if fixed:
                     self.send_response(403)
@@ -86,17 +86,17 @@ def make_handler(fixed: bool):
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html")
                     self.end_headers()
-                    self.wfile.write(b"<h1>Panel de Administracion Abierto</h1>")
+                    self.wfile.write(b"<h1>Open Admin Panel</h1>")
                 return
 
-            # 3. IDOR entre identidades (idor-second-identity)
+            # 3. IDOR between identities (idor-second-identity)
             if path.startswith("/api/resource/"):
                 resource_id = path.replace("/api/resource/", "")
                 auth_header = self.headers.get("Authorization", "")
                 token = auth_header.replace("Bearer ", "").strip()
 
-                # Alice tiene token 'demo_token_alice' y recurso 1
-                # Bob tiene token 'demo_token_bob' y recurso 2
+                # Alice has token 'demo_token_alice' and resource 1
+                # Bob has token 'demo_token_bob' and resource 2
                 is_authorized = (token == "demo_token_alice" and resource_id == "1") or (
                     token == "demo_token_bob" and resource_id == "2"
                 )
@@ -112,7 +112,7 @@ def make_handler(fixed: bool):
                         self.end_headers()
                         self.wfile.write(b'{"error": "Forbidden"}')
                 else:
-                    # Vulnerable: cualquier token lee cualquier recurso (IDOR)
+                    # Vulnerable: any token reads any resource (IDOR)
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.end_headers()
@@ -121,8 +121,8 @@ def make_handler(fixed: bool):
                     )
                 return
 
-            # 4. Raíz: headers, cookies, CSP. Cualquier otra ruta (baselines aleatorios,
-            # sondas de exposed-files) cae en el 404 por defecto.
+            # 4. Root: headers, cookies, CSP. Any other path (random baselines,
+            # exposed-files probes) falls to the default 404.
             if path != "/":
                 self.send_response(404)
                 self.end_headers()
@@ -134,10 +134,10 @@ def make_handler(fixed: bool):
             self.send_security_headers()
 
             if fixed:
-                self.send_header("Set-Cookie", "session=segura_xyz; HttpOnly; Secure; SameSite=Lax")
+                self.send_header("Set-Cookie", "session=safe_xyz; HttpOnly; Secure; SameSite=Lax")
             else:
-                # Cookie sin HttpOnly ni Secure
-                self.send_header("Set-Cookie", "session=insegura_123; Path=/")
+                # Cookie without HttpOnly or Secure
+                self.send_header("Set-Cookie", "session=unsafe_123; Path=/")
 
             self.end_headers()
             self.wfile.write(b"<!doctype html><html><body><h1>Demo Target</h1></body></html>")
@@ -145,22 +145,22 @@ def make_handler(fixed: bool):
     return DemoHandler
 
 def main():
-    parser = argparse.ArgumentParser(description="Target de prueba reproducible para centinela")
-    parser.add_argument("--port", type=int, default=3000, help="Puerto TCP a escuchar (default: 3000)")
-    parser.add_argument("--fixed", action="store_true", help="Modo remediado (todas las pruebas pasan limpias)")
+    parser = argparse.ArgumentParser(description="Reproducible demo target for sentihelx")
+    parser.add_argument("--port", type=int, default=3000, help="TCP port to listen on (default: 3000)")
+    parser.add_argument("--fixed", action="store_true", help="Fixed mode (all checks pass clean)")
     args = parser.parse_args()
 
-    mode_str = "REMEDIADO (seguro)" if args.fixed else "VULNERABLE (expone fallas del catalogo)"
-    print(f"[demo_target] Servidor escuchando en http://127.0.0.1:{args.port}")
-    print(f"[demo_target] Modo: {mode_str}")
-    print("[demo_target] Presiona Ctrl+C para detener.")
+    mode_str = "FIXED (secure)" if args.fixed else "VULNERABLE (exposes the catalog's flaws)"
+    print(f"[demo_target] Server listening on http://127.0.0.1:{args.port}")
+    print(f"[demo_target] Mode: {mode_str}")
+    print("[demo_target] Press Ctrl+C to stop.")
 
     handler = make_handler(args.fixed)
     with DemoServer(("127.0.0.1", args.port), handler) as httpd:
         try:
             httpd.serve_forever()
         except KeyboardInterrupt:
-            print("\n[demo_target] Deteniendo servidor...")
+            print("\n[demo_target] Stopping server...")
 
 if __name__ == "__main__":
     main()

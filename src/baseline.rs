@@ -1,8 +1,8 @@
-//! Comparación con un reporte JSON anterior (`scan --baseline`, #31).
+//! Comparison with a previous JSON report (`scan --baseline`).
 //!
-//! El baseline es entrada no confiable: solo se leen esquema, URL, huella, fecha y, por prueba,
-//! `test_id`, `status` y `vulnerable`. Nada de texto libre del baseline (evidencia, etiquetas,
-//! justificaciones) llega al reporte nuevo. La comparación es por id de prueba.
+//! The baseline is untrusted input: only schema, URL, fingerprint, date and, per check,
+//! `test_id`, `status` and `vulnerable` are read. No free text from the baseline (evidence, labels,
+//! rationales) reaches the new report. The comparison is by check id.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -19,16 +19,16 @@ use crate::redact::{redact_body, redact_urls, strip_ansi};
 use crate::report::{is_vulnerable_ran, REPORT_SCHEMA};
 use crate::types::{Finding, Status};
 
-/// Un reporte real pesa unos KiB; este tope solo frena un archivo hostil o equivocado.
+/// A real report weighs a few KiB; this cap only stops a hostile or wrong file.
 pub const MAX_BASELINE_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Resultado de una prueba en una corrida.
+/// Outcome of one check in one run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Vulnerable,
-    /// Corrió y no es vulnerable.
+    /// Ran and is not vulnerable.
     Clean,
-    /// No corrió, timeout o degradada (429): no hay veredicto.
+    /// Did not run, timed out or degraded (429): no verdict.
     NoVerdict,
 }
 
@@ -41,7 +41,7 @@ pub enum Class {
 }
 
 impl Class {
-    /// Texto de máquina (snake_case) para el JSON.
+    /// Machine text (snake_case) for the JSON.
     pub fn code(self) -> &'static str {
         match self {
             Class::Fixed => "fixed",
@@ -69,30 +69,30 @@ impl fmt::Display for BaselineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Read { path, detail } => {
-                write!(f, "no se pudo leer el baseline {path}: {detail}")
+                write!(f, "could not read baseline {path}: {detail}")
             }
             Self::TooLarge { path } => write!(
                 f,
-                "el baseline {path} excede el tope de {} MiB",
+                "baseline {path} exceeds the {} MiB limit",
                 MAX_BASELINE_BYTES / (1024 * 1024)
             ),
-            Self::Json(e) => write!(f, "el baseline no es JSON válido: {e}"),
-            Self::NotObject => write!(f, "el baseline debe ser un objeto JSON"),
+            Self::Json(e) => write!(f, "baseline is not valid JSON: {e}"),
+            Self::NotObject => write!(f, "baseline must be a JSON object"),
             Self::Schema => write!(
                 f,
-                "el baseline no declara el esquema {REPORT_SCHEMA} (solo se compara contra un reporte JSON de centinela)"
+                "baseline does not declare schema {REPORT_SCHEMA} (it can only be compared against a sentihelx JSON report)"
             ),
             Self::NoTarget => write!(
                 f,
-                "el baseline no trae la URL ni la huella del target (reporte anterior a --baseline): regenéralo con esta versión de centinela"
+                "baseline has no target URL or fingerprint (report predates --baseline): regenerate it with this version of sentihelx"
             ),
-            Self::Field(msg) => write!(f, "baseline inválido: {msg}"),
+            Self::Field(msg) => write!(f, "invalid baseline: {msg}"),
             Self::DuplicateId(id) => {
-                write!(f, "baseline inválido: id de prueba repetido: {id}")
+                write!(f, "invalid baseline: duplicate test id: {id}")
             }
             Self::TargetMismatch { baseline, current } => write!(
                 f,
-                "el baseline es de otro target: baseline {baseline}, actual {current}"
+                "baseline is for another target: baseline {baseline}, current {current}"
             ),
         }
     }
@@ -100,15 +100,15 @@ impl fmt::Display for BaselineError {
 
 #[derive(Debug)]
 pub struct Baseline {
-    /// Ya normalizada con `display_url`.
+    /// Already normalized with `display_url`.
     pub url: String,
     pub fingerprint: String,
     pub generated_at: Option<String>,
     pub tests: Vec<(String, Outcome)>,
 }
 
-/// URL tal como se escribe en el reporte y se compara: sin ANSI, sin userinfo ni secretos de
-/// query o fragmento, sin `/` final. Idempotente.
+/// URL as written in the report and compared: no ANSI, no userinfo or query/fragment
+/// secrets, no trailing `/`. Idempotent.
 pub fn display_url(url: &str) -> String {
     redact_urls(&strip_ansi(url))
         .trim_end_matches('/')
@@ -119,7 +119,7 @@ fn field(msg: impl Into<String>) -> BaselineError {
     BaselineError::Field(msg.into())
 }
 
-/// Lee `path` con tope `MAX_BASELINE_BYTES` y valida UTF-8.
+/// Reads `path` capped at `MAX_BASELINE_BYTES` and validates UTF-8.
 pub(crate) fn read_capped(path: &Path) -> Result<String, BaselineError> {
     let shown = path.display().to_string();
     let read_err = |detail: String| BaselineError::Read {
@@ -133,16 +133,16 @@ pub(crate) fn read_capped(path: &Path) -> Result<String, BaselineError> {
     if buf.len() as u64 > MAX_BASELINE_BYTES {
         return Err(BaselineError::TooLarge { path: shown });
     }
-    String::from_utf8(buf).map_err(|_| read_err("no es UTF-8".into()))
+    String::from_utf8(buf).map_err(|_| read_err("not UTF-8".into()))
 }
 
-/// Lee `path` con tope de tamaño y lo valida.
+/// Reads `path` with a size cap and validates it.
 pub fn load(path: &Path) -> Result<Baseline, BaselineError> {
     let src = read_capped(path)?;
     parse(&src)
 }
 
-/// Valida un reporte `centinela.report/1` y extrae solo lo necesario; tolera campos desconocidos.
+/// Validates a `sentihelx.report/1` report and extracts only what is needed; tolerates unknown fields.
 pub fn parse(src: &str) -> Result<Baseline, BaselineError> {
     let root: Value = serde_json::from_str(src).map_err(|e| BaselineError::Json(e.to_string()))?;
     let root = root.as_object().ok_or(BaselineError::NotObject)?;
@@ -159,7 +159,7 @@ pub fn parse(src: &str) -> Result<Baseline, BaselineError> {
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     {
-        return Err(field("la huella del target no son 12 hexadecimales"));
+        return Err(field("target fingerprint is not 12 hex digits"));
     }
     let generated_at = match root.get("generated_at") {
         None | Some(Value::Null) => None,
@@ -168,7 +168,7 @@ pub fn parse(src: &str) -> Result<Baseline, BaselineError> {
                 .as_str()
                 .filter(|d| OffsetDateTime::parse(d, &Rfc3339).is_ok());
             Some(
-                date.ok_or_else(|| field("generated_at no es una fecha RFC 3339"))?
+                date.ok_or_else(|| field("generated_at is not an RFC 3339 date"))?
                     .to_string(),
             )
         }
@@ -176,7 +176,7 @@ pub fn parse(src: &str) -> Result<Baseline, BaselineError> {
     let items = root
         .get("findings")
         .and_then(Value::as_array)
-        .ok_or_else(|| field("findings falta o no es una lista"))?;
+        .ok_or_else(|| field("findings is missing or not a list"))?;
     let mut tests: Vec<(String, Outcome)> = Vec::with_capacity(items.len());
     let mut seen: HashSet<String> = HashSet::with_capacity(items.len());
     for (i, item) in items.iter().enumerate() {
@@ -187,14 +187,14 @@ pub fn parse(src: &str) -> Result<Baseline, BaselineError> {
             get("vulnerable").and_then(Value::as_bool),
         ) else {
             return Err(field(format!(
-                "findings[{i}] sin test_id, status o vulnerable válidos"
+                "findings[{i}] without a valid test_id, status or vulnerable"
             )));
         };
-        // Un id con saltos de línea o controles podría fabricar estructura en el reporte; el
-        // mensaje no lo repite.
+        // An id with newlines or control characters could forge structure in the report; the
+        // message does not repeat it.
         if id_has_invalid_shape(id) {
             return Err(field(format!(
-                "findings[{i}]: test_id con más de {MAX_ID_BYTES} bytes o con caracteres de control"
+                "findings[{i}]: test_id longer than {MAX_ID_BYTES} bytes or with control characters"
             )));
         }
         let id = redact_body(&strip_ansi(id));
@@ -222,12 +222,12 @@ pub struct Comparison {
     pub baseline_fingerprint: String,
     pub current_fingerprint: String,
     pub fingerprint_matches: bool,
-    /// Pruebas con clase: primero las de la corrida actual en orden de catálogo, luego las que
-    /// solo existían en el baseline.
+    /// Checks with a class: first those of the current run in catalog order, then those that
+    /// only existed in the baseline.
     pub entries: Vec<(String, Class)>,
-    /// Pruebas que corrieron limpias y que no se listan.
+    /// Checks that ran clean and are not listed.
     pub clean: usize,
-    /// Pruebas sin veredicto hoy y que tampoco lo tenían en el baseline (no se listan).
+    /// Checks with no verdict today that also had none in the baseline (not listed).
     pub no_verdict: usize,
 }
 
@@ -236,10 +236,10 @@ impl Comparison {
         self.entries.iter().filter(|(_, c)| *c == class).count()
     }
 
-    /// Línea de consola: solo conteos.
+    /// Console line: counts only.
     pub fn summary(&self) -> String {
         format!(
-            "Comparación con el baseline: {} arreglado(s), {} nuevo(s), {} sigue(n), {} sin comparar, {} sin hallazgo, {} sin veredicto en ambas corridas",
+            "Baseline comparison: {} fixed, {} new, {} persisting, {} not comparable, {} clean, {} without a verdict in both runs",
             self.count(Class::Fixed),
             self.count(Class::New),
             self.count(Class::Persisting),
@@ -258,7 +258,7 @@ impl Comparison {
 }
 
 impl Baseline {
-    /// Mismo target: las formas redactadas y normalizadas de ambos lados coinciden.
+    /// Same target: the redacted, normalized forms of both sides match.
     pub fn check_target(&self, url: &str) -> Result<(), BaselineError> {
         let current = display_url(url);
         if self.url == current {
@@ -295,7 +295,7 @@ impl Baseline {
     }
 }
 
-/// Mismo criterio que el campo `vulnerable` del JSON: `is_vulnerable_ran`.
+/// Same criterion as the `vulnerable` field of the JSON: `is_vulnerable_ran`.
 fn outcome_of(f: &Finding) -> Outcome {
     if is_vulnerable_ran(f) {
         Outcome::Vulnerable
@@ -312,17 +312,17 @@ pub struct Classification {
     pub no_verdict: usize,
 }
 
-/// Clase de una prueba según su resultado en el baseline (`None` = no estaba o no hay dato) y hoy
-/// (`None` = ya no está en el catálogo). Un `None` de salida = no se lista.
+/// Class of a check given its baseline outcome (`None` = absent or no data) and today's
+/// (`None` = no longer in the catalog). An output `None` = not listed.
 fn class_of(base: Option<Outcome>, now: Option<Outcome>) -> Option<Class> {
     use Outcome::{Clean, NoVerdict, Vulnerable};
     match (now, base) {
         (Some(Vulnerable), Some(Vulnerable)) => Some(Class::Persisting),
         (Some(Vulnerable), _) => Some(Class::New),
-        // "Arreglado" exige evidencia: antes vulnerable y hoy corrió limpia.
+        // "Fixed" requires evidence: vulnerable before and ran clean today.
         (Some(Clean), Some(Vulnerable)) => Some(Class::Fixed),
         (Some(Clean), _) => None,
-        // Sin veredicto hoy: solo es una pérdida si el baseline sí lo tenía.
+        // No verdict today: only a loss if the baseline did have one.
         (Some(NoVerdict), Some(Vulnerable | Clean)) => Some(Class::NotComparable),
         (Some(NoVerdict), _) => None,
         (None, Some(Vulnerable)) => Some(Class::NotComparable),
@@ -330,7 +330,7 @@ fn class_of(base: Option<Outcome>, now: Option<Outcome>) -> Option<Class> {
     }
 }
 
-/// Función pura: clasifica cada prueba por id. `base` y `cur` van en su orden de origen.
+/// Pure function: classifies each check by id. `base` and `cur` come in their source order.
 pub fn classify(base: &[(String, Outcome)], cur: &[(String, Outcome)]) -> Classification {
     let find =
         |list: &[(String, Outcome)], id: &str| list.iter().find(|(i, _)| i == id).map(|(_, o)| *o);
@@ -368,13 +368,13 @@ mod tests {
         (r.entries.first().map(|e| e.1), r.clean, r.no_verdict)
     }
 
-    /// Tabla exhaustiva: estado actual x situación del baseline (ausente, no vulnerable, sin
-    /// correr, vulnerable). `Some(Clean)` en el conteo = `clean == 1`.
+    /// Exhaustive table: current state x baseline situation (absent, not vulnerable, not
+    /// run, vulnerable). `Some(Clean)` in the count = `clean == 1`.
     #[test]
     fn classification_table_is_exhaustive() {
         use Class::*;
         let bases = [None, Some(Clean), Some(NoVerdict), Some(Vulnerable)];
-        // (actual, [clase por cada base], [clean por cada base], [sin veredicto en ambas])
+        // (current, [class per base], [clean per base], [no verdict in both])
         let table = [
             (
                 Some(Vulnerable),
@@ -388,7 +388,7 @@ mod tests {
                 [1, 1, 1, 0],
                 [0; 4],
             ),
-            // sin veredicto hoy: se lista solo si el baseline sí tenía veredicto (se perdió dato)
+            // no verdict today: listed only if the baseline had a verdict (data was lost)
             (
                 Some(NoVerdict),
                 [None, Some(NotComparable), None, Some(NotComparable)],
@@ -407,7 +407,7 @@ mod tests {
                 assert_eq!(
                     one(*base, cur),
                     (classes[i], cleans[i], no_verdicts[i]),
-                    "actual {cur:?} contra baseline {base:?}"
+                    "current {cur:?} vs baseline {base:?}"
                 );
             }
         }
@@ -415,7 +415,7 @@ mod tests {
 
     fn report(extra_target: &str, findings: &str) -> String {
         format!(
-            r#"{{"schema":"centinela.report/1","target":{{"url":"http://127.0.0.1:9","fingerprint":"0123456789ab"{extra_target}}},"findings":{findings}}}"#
+            r#"{{"schema":"sentihelx.report/1","target":{{"url":"http://127.0.0.1:9","fingerprint":"0123456789ab"{extra_target}}},"findings":{findings}}}"#
         )
     }
 
@@ -425,11 +425,11 @@ mod tests {
 
     #[test]
     fn parse_reads_only_the_needed_fields_and_ignores_unknown_ones() {
-        let src = r#"{"schema":"centinela.report/1","futuro":{"x":1},"target":{"url":"http://127.0.0.1:9","fingerprint":"0123456789ab","otro":true},"findings":[
-              {"test_id":"a","status":"ran","vulnerable":true,"evidence":"Bearer SECRETO","label":"confirmed","nuevo":1},
+        let src = r#"{"schema":"sentihelx.report/1","future":{"x":1},"target":{"url":"http://127.0.0.1:9","fingerprint":"0123456789ab","other":true},"findings":[
+              {"test_id":"a","status":"ran","vulnerable":true,"evidence":"Bearer SECRET","label":"confirmed","new":1},
               {"test_id":"b","status":"ran","vulnerable":false},
               {"test_id":"c","status":"timed_out","vulnerable":true},
-              {"test_id":"d","status":"quien_sabe","vulnerable":false}]}"#;
+              {"test_id":"d","status":"who_knows","vulnerable":false}]}"#;
         let b = parse(src).unwrap();
         assert_eq!(b.url, "http://127.0.0.1:9");
         assert_eq!(b.fingerprint, "0123456789ab");
@@ -457,41 +457,43 @@ mod tests {
                 .as_deref(),
             Some("2026-11-15T10:00:00Z")
         );
-        assert!(parse(&with("\\u001b[2Jayer")).is_err());
+        assert!(parse(&with("\\u001b[2Jyesterday")).is_err());
     }
 
     #[test]
     fn parse_rejects_malformed_baselines_with_a_clear_message() {
         let cases: Vec<(String, &str)> = vec![
-            ("no es json".into(), "JSON"),
-            ("[]".into(), "objeto"),
-            (r#"{"findings":[]}"#.into(), "esquema"),
-            (r#"{"schema":"centinela.report/2","findings":[]}"#.into(), "esquema"),
-            (r#"{"schema":5,"findings":[]}"#.into(), "esquema"),
-            // generado antes de #31: sin target
-            (r#"{"schema":"centinela.report/1","findings":[]}"#.into(), "regenéralo"),
+            ("not json".into(), "JSON"),
+            ("[]".into(), "object"),
+            (r#"{"findings":[]}"#.into(), "schema"),
+            (r#"{"schema":"sentihelx.report/2","findings":[]}"#.into(), "schema"),
+            (r#"{"schema":5,"findings":[]}"#.into(), "schema"),
+            // generated before the target block existed
+            (r#"{"schema":"sentihelx.report/1","findings":[]}"#.into(), "regenerate"),
             (
-                r#"{"schema":"centinela.report/1","target":{"fingerprint":"0123456789ab"},"findings":[]}"#.into(),
-                "regenéralo",
+                r#"{"schema":"sentihelx.report/1","target":{"fingerprint":"0123456789ab"},"findings":[]}"#.into(),
+                "regenerate",
             ),
             (
                 report("", "[]").replace("0123456789ab", "ZZ\\u001b[2J"),
-                "huella",
+                "fingerprint",
             ),
             (report("", "5"), "findings"),
             (report("", &format!("[{}]", r#"{"test_id":"a","status":"ran"}"#)), "findings"),
             (report("", &format!("[{}]", r#"{"test_id":1,"status":"ran","vulnerable":true}"#)), "findings"),
             (
                 report("", &format!("[{},{}]", f("a", "ran", true), f("a", "ran", false))),
-                "repetid",
+                "duplicate",
             ),
         ];
         for (src, needle) in cases {
-            let e = parse(&src).err().unwrap_or_else(|| panic!("aceptó: {src}"));
+            let e = parse(&src)
+                .err()
+                .unwrap_or_else(|| panic!("accepted: {src}"));
             let msg = e.to_string();
             assert!(
                 msg.contains(needle),
-                "{msg:?} no contiene {needle:?} ({src})"
+                "{msg:?} does not contain {needle:?} ({src})"
             );
             assert!(!msg.contains('\u{1b}'), "{msg:?}");
         }
@@ -515,7 +517,7 @@ mod tests {
         assert!(b.check_target("http://127.0.0.1:9").is_ok());
         assert!(b.check_target("http://127.0.0.1:9/").is_ok());
         assert!(b.check_target("http://127.0.0.1:10").is_err());
-        // el baseline guarda la forma ya redactada: debe coincidir con la actual sin redactar
+        // the baseline stores the already-redacted form: it must match the current one unredacted
         let url = "http://u:p@h.test/x?token=S1&a=1";
         let stored = display_url(url);
         assert!(
@@ -524,7 +526,7 @@ mod tests {
         );
         let src = report("", "[]").replace("http://127.0.0.1:9", &stored);
         assert!(parse(&src).unwrap().check_target(url).is_ok());
-        // redactar dos veces no cambia nada
+        // redacting twice changes nothing
         assert_eq!(display_url(&stored), stored);
     }
 
@@ -532,11 +534,11 @@ mod tests {
     fn mismatch_message_names_both_redacted_urls() {
         let b = parse(&report("", "[]")).unwrap();
         let msg = b
-            .check_target("http://otro.test/?token=S1")
+            .check_target("http://other.test/?token=S1")
             .unwrap_err()
             .to_string();
         assert!(
-            msg.contains("127.0.0.1:9") && msg.contains("otro.test"),
+            msg.contains("127.0.0.1:9") && msg.contains("other.test"),
             "{msg}"
         );
         assert!(!msg.contains("S1"), "{msg}");
@@ -545,16 +547,16 @@ mod tests {
     #[test]
     fn load_rejects_missing_and_oversized_files() {
         let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("nada.json");
+        let missing = dir.path().join("missing.json");
         assert!(load(&missing)
             .unwrap_err()
             .to_string()
-            .contains("nada.json"));
+            .contains("missing.json"));
         let big = dir.path().join("big.json");
         std::fs::write(&big, vec![b' '; MAX_BASELINE_BYTES as usize + 1]).unwrap();
         let msg = load(&big).unwrap_err().to_string();
-        assert!(msg.contains("excede el tope de 4 MiB"), "{msg}");
-        assert!(!msg.contains("no es un reporte"), "{msg}");
+        assert!(msg.contains("exceeds the 4 MiB limit"), "{msg}");
+        assert!(!msg.contains("not a report"), "{msg}");
         let ok = dir.path().join("ok.json");
         std::fs::write(&ok, report("", "[]")).unwrap();
         assert!(load(&ok).is_ok());
@@ -564,7 +566,7 @@ mod tests {
     fn parse_rejects_control_characters_and_oversized_ids_without_echoing_them() {
         let long = "a".repeat(201);
         for id in [
-            "x\\n## Sección falsa\\n- [enlace](http://evil)",
+            "x\\n## Fake section\\n- [link](http://evil)",
             "a\\tb",
             "\\u001b[2Jevil",
             "x\\r",
@@ -574,7 +576,7 @@ mod tests {
             let msg = parse(&src).unwrap_err().to_string();
             assert!(msg.contains("test_id"), "{msg}");
             assert!(
-                !msg.contains("falsa") && !msg.contains("evil") && !msg.contains("aaaa"),
+                !msg.contains("Fake") && !msg.contains("evil") && !msg.contains("aaaa"),
                 "{msg}"
             );
         }
@@ -591,15 +593,15 @@ mod tests {
         let t = std::time::Instant::now();
         let b = parse(&src).unwrap();
         let elapsed = t.elapsed();
-        eprintln!("parse de 50000 ids: {elapsed:?}");
+        eprintln!("parse of 50000 ids: {elapsed:?}");
         assert_eq!(b.tests.len(), 50_000);
         assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
-        // la comparación contra un catálogo chico tampoco se degrada
+        // the comparison against a small catalog does not degrade either
         let cur: Vec<(String, Outcome)> =
             (0..9).map(|i| (format!("t{i}"), Outcome::Clean)).collect();
         let t = std::time::Instant::now();
         let r = classify(&b.tests, &cur);
-        eprintln!("classify con 50000 ids: {:?}", t.elapsed());
+        eprintln!("classify with 50000 ids: {:?}", t.elapsed());
         assert_eq!(r.clean, 9);
         assert!(t.elapsed() < std::time::Duration::from_secs(2));
     }
@@ -608,7 +610,7 @@ mod tests {
     fn compare_counts_only_tests_without_verdict_in_both_runs() {
         let b = parse(&report("", &format!("[{}]", f("a", "not_run", false)))).unwrap();
         let c = b.compare(&[], "0123456789ab");
-        // `a` ya no está en el catálogo y no tenía veredicto: ni se lista ni se cuenta
+        // `a` is no longer in the catalog and had no verdict: neither listed nor counted
         assert!(c.entries.is_empty());
         assert_eq!(c.no_verdict, 0);
     }

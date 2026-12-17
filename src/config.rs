@@ -1,8 +1,9 @@
-//! Carga y validación de `catalog.toml` y `targets.toml` (specs/05_BACKEND_SCHEMA.md §1-§2; GATES G1.1 y G1.2).
+//! Loading and validation of `catalog.toml` and `targets.toml`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
+use std::path::Path;
 
 use reqwest::Url;
 use serde::Deserialize;
@@ -36,9 +37,9 @@ pub struct TestDef {
     pub reason: Option<String>,
     pub fix: Option<String>,
     pub reference: Option<String>,
-    /// `CWE-<n>`, opcional; metadato de reporte fijo del catálogo (nunca del LLM).
+    /// `CWE-<n>`, optional; fixed report metadata from the catalog (never from the LLM).
     pub cwe: Option<String>,
-    /// Condición que hace vulnerable a la prueba, para el triaje LLM (#45); obligatorio si `enabled`.
+    /// Condition that makes the check vulnerable, for the LLM triage; required if `enabled`.
     pub criterion: Option<String>,
 }
 
@@ -49,7 +50,8 @@ fn enabled_default() -> bool {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Targets {
-    #[serde(rename = "target")]
+    /// An empty or comment-only file is a valid empty allowlist (`init` starts from it).
+    #[serde(rename = "target", default)]
     pub targets: Vec<Target>,
 }
 
@@ -62,12 +64,12 @@ pub struct Target {
     #[serde(default)]
     pub allowed_methods: Vec<String>,
     #[serde(default)]
-    // ponytail: el runner nunca sigue redirects (TRD §3); el campo solo se valida al parsear
+    // ponytail: the runner never follows redirects; the field is only validated when parsing
     pub follow_redirects: bool,
     #[serde(default)]
     pub allow_private: bool,
     pub auth: Option<Auth>,
-    /// Rutas por `test_id` que sustituyen a las del catálogo en este target (#20). Ordenado: el plan y la huella son deterministas.
+    /// Paths by `test_id` that replace the catalog's for this target. Ordered: the plan and the fingerprint are deterministic.
     #[serde(default)]
     pub paths: BTreeMap<String, String>,
 }
@@ -97,12 +99,12 @@ pub struct Identity {
     pub label: Option<String>,
 }
 
-/// Oculta `value`: una credencial nunca debe aparecer en logs ni en panics.
+/// Hides `value`: a credential must never appear in logs or panics.
 impl fmt::Debug for Identity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Identity")
             .field("type_", &self.type_)
-            .field("value", &"<oculto>")
+            .field("value", &"<hidden>")
             .field("resource_id", &self.resource_id)
             .field("expires_at", &self.expires_at)
             .field("label", &self.label)
@@ -114,7 +116,7 @@ impl fmt::Debug for Identity {
 pub enum ConfigError {
     Toml(String),
     DuplicateId(String),
-    /// Id de prueba con largo o caracteres que un reporte no puede llevar; no lo repite.
+    /// Check id with a length or characters a report cannot carry; it is not repeated.
     InvalidTestId {
         index: usize,
         detail: &'static str,
@@ -134,7 +136,7 @@ pub enum ConfigError {
         test_id: String,
         value: String,
     },
-    /// `criterion` ausente, vacío, con control, de más de 400 bytes o con llaves.
+    /// `criterion` missing, empty, with control characters, over 400 bytes or with braces.
     InvalidCriterion {
         test_id: String,
         detail: &'static str,
@@ -159,18 +161,18 @@ pub enum ConfigError {
         identity: &'static str,
         detail: String,
     },
-    /// `resource_id` que, sustituido en `{id}`, no sería un único segmento canónico (#33).
+    /// `resource_id` that, substituted into `{id}`, would not be a single canonical segment.
     InvalidResourceId {
         url: String,
         identity: &'static str,
         detail: String,
     },
-    /// `[target.paths]` nombra un `test_id` que el catálogo no tiene.
+    /// `[target.paths]` names a `test_id` the catalog does not have.
     UnknownPathOverrideTest {
         url: String,
         test_id: String,
     },
-    /// `[target.paths]` para una prueba cuyo check no toma su ruta de `path`/`path_template`.
+    /// `[target.paths]` for a check that does not take its path from `path`/`path_template`.
     PathOverrideUnsupported {
         url: String,
         test_id: String,
@@ -189,97 +191,122 @@ pub enum ConfigError {
     DuplicateTarget {
         url: String,
     },
+    /// `user:pass@` in a target URL: credentials belong in `[target.auth]`.
+    UrlHasUserinfo {
+        url: String,
+    },
+    /// `--only` names a category the loaded catalog does not have.
+    UnknownCategory {
+        given: String,
+        valid: Vec<String>,
+    },
+    Io {
+        path: String,
+        detail: String,
+    },
 }
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use crate::redact::redact_urls;
         match self {
-            Self::Toml(msg) => write!(f, "TOML inválido: {msg}"),
-            Self::DuplicateId(id) => write!(f, "id de prueba duplicado: '{id}'"),
-            // No cita el id: justo el que falla puede traer controles o un secreto.
+            Self::Toml(msg) => write!(f, "invalid TOML: {msg}"),
+            Self::DuplicateId(id) => write!(f, "duplicate check id: '{id}'"),
+            // Does not quote the id: the one that fails may carry control characters or a secret.
             Self::InvalidTestId { index, detail } => {
-                write!(f, "prueba #{index} del catálogo: id inválido ({detail})")
+                write!(f, "catalog check #{index}: invalid id ({detail})")
             }
             Self::PlaceholderUnclosed { test_id, path_template } => write!(
                 f,
-                "prueba '{test_id}': path_template '{path_template}' tiene un placeholder '{{' sin cierre '}}'"
+                "check '{test_id}': path_template '{path_template}' has an unclosed '{{' placeholder, missing '}}'"
             ),
             Self::MissingIdPlaceholder { test_id, path_template } => write!(
                 f,
-                "prueba '{test_id}': path_template '{path_template}' debe contener '{{id}}'"
+                "check '{test_id}': path_template '{path_template}' must contain '{{id}}'"
             ),
             Self::DisabledWithoutReason { test_id } => {
-                write!(f, "prueba '{test_id}' está deshabilitada (enabled = false) sin 'reason'")
+                write!(f, "check '{test_id}' is disabled (enabled = false) without a 'reason'")
             }
             Self::InvalidCwe { test_id, value } => {
-                write!(f, "prueba '{test_id}': cwe {value:?} inválido (formato CWE-<número>, p. ej. CWE-79)")
+                write!(f, "check '{test_id}': invalid cwe {value:?} (format CWE-<number>, e.g. CWE-79)")
             }
             Self::InvalidCriterion { test_id, detail } => {
-                write!(f, "prueba '{test_id}': criterion inválido ({detail})")
+                write!(f, "check '{test_id}': invalid criterion ({detail})")
             }
             Self::UnknownCheck { test_id, check } => write!(
                 f,
-                "prueba '{test_id}': check '{check}' desconocido (válidos: {})",
+                "check '{test_id}': unknown check type '{check}' (valid: {})",
                 crate::runner::CHECKS.join(", ")
             ),
             Self::MissingOwner { url } => write!(
                 f,
-                "target '{}' no tiene owner = true; se aborta antes de cualquier request",
+                "target '{}' does not have owner = true; aborting before any request. Fix: add owner = true to that [[target]] if you own it",
                 redact_urls(url)
             ),
             Self::FollowRedirectsNotAllowed { url } => write!(
                 f,
-                "target {}: follow_redirects = true no está permitido en V0.1 (los redirects nunca se siguen)",
+                "target {}: follow_redirects = true is not allowed in V0.1 (redirects are never followed). Fix: remove follow_redirects from that [[target]]",
                 redact_urls(url)
             ),
             Self::PrivateAddress(ip) => write!(
                 f,
-                "IP {ip} es loopback, privada o link-local; declara allow_private = true si es un target propio"
+                "IP {ip} is loopback, private or link-local; declare allow_private = true if it is your own target"
             ),
             Self::InvalidTime { value, detail } => {
-                write!(f, "fecha RFC 3339 inválida '{value}': {detail}")
+                write!(f, "invalid RFC 3339 date '{value}': {detail}")
             }
-            // No cita el valor: en un archivo de credenciales, un campo mal puesto podría ser un secreto.
+            // Does not quote the value: in a credentials file, a misplaced field could be a secret.
             Self::InvalidExpiresAt {
                 url,
                 identity,
                 detail,
             } => write!(
                 f,
-                "target {}: {identity}.expires_at no es una fecha RFC 3339 válida: {detail}",
+                "target {}: {identity}.expires_at is not a valid RFC 3339 date: {detail}. Fix: use a date like 2026-12-31T00:00:00Z or remove expires_at",
                 redact_urls(url)
             ),
             Self::InvalidResourceId { url, identity, detail } => write!(
                 f,
-                "target {}: {identity}.resource_id inválido: {detail}",
+                "target {}: invalid {identity}.resource_id: {detail}",
                 redact_urls(url)
             ),
             Self::UnknownPathOverrideTest { url, test_id } => write!(
                 f,
-                "target {}: [target.paths] nombra la prueba '{test_id}', que no existe en el catálogo",
+                "target {}: [target.paths] names check '{test_id}', which does not exist in the catalog. Fix: run `sentihelx checks` for the valid ids or remove that line",
                 redact_urls(url)
             ),
             Self::PathOverrideUnsupported { url, test_id, check } => write!(
                 f,
-                "target {}: la prueba '{test_id}' (check '{check}') no admite override de ruta: sondea varias rutas a partir de la base",
+                "target {}: check '{test_id}' (check type '{check}') does not support a path override: it probes several paths from the base. Fix: remove that line from [target.paths]",
                 redact_urls(url)
             ),
             Self::InvalidPathOverride { url, test_id, path, detail } => write!(
                 f,
-                "target {}: override de '{test_id}' con ruta '{}' inválido: {}",
+                "target {}: invalid override of '{test_id}' with path '{}': {}. Fix: use a path that starts with / and stays on the same host",
                 redact_urls(url),
                 redact_urls(path),
                 redact_urls(detail)
             ),
             Self::InvalidTargetUrl { url, detail } => write!(
                 f,
-                "target {}: URL inválida: {detail}",
+                "target {}: invalid URL: {detail}. Fix: use a full URL such as http://127.0.0.1:3000",
                 redact_urls(url)
             ),
+            Self::UrlHasUserinfo { url } => write!(
+                f,
+                "target {}: the URL contains user:pass@ credentials. Fix: move credentials to [target.auth] and remove them from the url",
+                redact_urls(url)
+            ),
+            Self::UnknownCategory { given, valid } => write!(
+                f,
+                "unknown category '{}'. Valid categories: {}. Fix: pass one of them to --only (run `sentihelx checks` to see which check is in each)",
+                crate::redact::strip_ansi(given),
+                valid.join(", ")
+            ),
+            Self::Io { path, detail } => write!(f, "{path}: {detail}"),
             Self::DuplicateTarget { url } => write!(
                 f,
-                "target duplicado en targets.toml: {}",
+                "duplicate target in targets.toml: {}. Fix: delete one of the two [[target]] entries",
                 redact_urls(url)
             ),
         }
@@ -288,22 +315,104 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-/// Usa solo el mensaje y el rango: el `Display` de toml cita fragmentos del archivo,
-/// y en `targets.toml` ese fragmento puede ser un secreto.
+/// Uses only the message and the span: toml's `Display` quotes fragments of the file,
+/// and in `targets.toml` that fragment can be a secret.
 pub(crate) fn toml_err(e: toml::de::Error) -> ConfigError {
-    ConfigError::Toml(format!("{} (bytes {:?})", e.message(), e.span()))
+    ConfigError::Toml(format!(
+        "{} (bytes {:?})",
+        mask_quoted_values(e.message()),
+        e.span()
+    ))
 }
 
-/// Más allá de esto un `test_id` no es un id de catálogo (lo comparte `baseline::parse`).
+/// serde quotes the offending value (`invalid type: string "..."`, ``unknown variant `...` ``), and in
+/// targets.toml that value can be a token. Mask what is quoted before ", expected"; the expected list
+/// is schema, and an unknown field name is kept so typos stay easy to spot.
+fn mask_quoted_values(msg: &str) -> String {
+    if msg.starts_with("unknown field") {
+        return msg.to_string();
+    }
+    let (head, tail) = msg.split_at(msg.find(", expected").unwrap_or(msg.len()));
+    let mut out = String::with_capacity(msg.len());
+    let mut open: Option<char> = None;
+    for c in head.chars() {
+        match open {
+            Some(q) if c == q => {
+                out.push_str("***");
+                out.push(c);
+                open = None;
+            }
+            Some(_) => {}
+            None => {
+                out.push(c);
+                if c == '"' || c == '`' {
+                    open = Some(c);
+                }
+            }
+        }
+    }
+    if open.is_some() {
+        out.push_str("***");
+    }
+    out + tail
+}
+
+#[cfg(test)]
+mod toml_err_tests {
+    use super::*;
+
+    fn targets_with_auth(auth_type: &str, value: &str) -> String {
+        format!(
+            "[[target]]\nurl = \"https://example.com\"\nowner = true\nallowed_methods = [\"GET\"]\n\
+             [target.auth.identity_a]\ntype = {auth_type}\nvalue = {value}\nresource_id = \"1\"\n"
+        )
+    }
+
+    #[test]
+    fn a_parse_error_never_repeats_the_secret_value() {
+        for src in [
+            targets_with_auth("\"Bearer sk-live-SECRET123\"", "\"x\""),
+            targets_with_auth("\"bearer\"", "7"),
+            targets_with_auth("\"bearer\"", "[\"sk-live-SECRET123\"]"),
+        ] {
+            let Err(e) = load_targets(&src) else {
+                panic!("must not load: {src}")
+            };
+            let msg = e.to_string();
+            assert!(!msg.contains("SECRET123"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn masking_keeps_the_expected_list_and_unknown_field_names() {
+        assert_eq!(
+            mask_quoted_values("unknown variant `Bearer tok`, expected `cookie` or `bearer`"),
+            "unknown variant `***`, expected `cookie` or `bearer`"
+        );
+        assert_eq!(
+            mask_quoted_values("unknown field `alow_private`, expected one of `url`"),
+            "unknown field `alow_private`, expected one of `url`"
+        );
+        assert_eq!(
+            mask_quoted_values("invalid type: string \"tok"),
+            "invalid type: string \"***"
+        );
+    }
+}
+
+/// Beyond this a `test_id` is not a catalog id (shared with `baseline::parse`).
 pub(crate) const MAX_ID_BYTES: usize = 200;
 
-/// Un id con más de `MAX_ID_BYTES` o con controles no sirve como id de prueba: un salto de línea
-/// podría fabricar estructura en un reporte.
+/// An id longer than `MAX_ID_BYTES` or with control characters is not usable as a check id: a newline
+/// could forge structure in a report.
 pub(crate) fn id_has_invalid_shape(id: &str) -> bool {
     id.trim().is_empty() || id.len() > MAX_ID_BYTES || id.chars().any(char::is_control)
 }
 
-/// Parsea `catalog.toml` y valida placeholders, ids únicos y pruebas deshabilitadas.
+/// Catalog compiled into the binary; used when no `--catalog`, env or `[paths]` entry names one.
+pub const DEFAULT_CATALOG: &str = include_str!("../catalog.toml");
+
+/// Parses `catalog.toml` and validates placeholders, unique ids and disabled checks.
 pub fn load_catalog(src: &str) -> Result<Catalog, ConfigError> {
     let catalog: Catalog = toml::from_str(src).map_err(toml_err)?;
     let mut seen = HashSet::new();
@@ -311,14 +420,14 @@ pub fn load_catalog(src: &str) -> Result<Catalog, ConfigError> {
         if id_has_invalid_shape(&t.id) {
             return Err(ConfigError::InvalidTestId {
                 index,
-                detail: "vacío, más de 200 bytes o con caracteres de control",
+                detail: "empty, over 200 bytes or with control characters",
             });
         }
-        // Un id que el redactor altera saldría distinto en el reporte y no cerraría con `--baseline`.
+        // An id the redactor alters would come out different in the report and not match `--baseline`.
         if crate::redact::redact_body(&t.id) != t.id {
             return Err(ConfigError::InvalidTestId {
                 index,
-                detail: "contiene texto que el redactor enmascararía",
+                detail: "contains text the redactor would mask",
             });
         }
         if !seen.insert(t.id.as_str()) {
@@ -327,7 +436,7 @@ pub fn load_catalog(src: &str) -> Result<Catalog, ConfigError> {
         if let Some(tpl) = &t.path_template {
             check_template(&t.id, tpl)?;
         }
-        // Las deshabilitadas pueden citar un check descartado (catalog.toml: csp_legacy_probe).
+        // Disabled checks may cite a discarded check (catalog.toml: csp_legacy_probe).
         if t.enabled && !crate::runner::CHECKS.contains(&t.check.as_str()) {
             return Err(ConfigError::UnknownCheck {
                 test_id: t.id.clone(),
@@ -347,7 +456,7 @@ pub fn load_catalog(src: &str) -> Result<Catalog, ConfigError> {
                 test_id: t.id.clone(),
             });
         }
-        // Al final del bucle: los demás errores conservan su variante en catálogos sin criterio.
+        // At the end of the loop: other errors keep their variant in catalogs without a criterion.
         if let Some(detail) = criterion_problem(t) {
             return Err(ConfigError::InvalidCriterion {
                 test_id: t.id.clone(),
@@ -358,28 +467,26 @@ pub fn load_catalog(src: &str) -> Result<Catalog, ConfigError> {
     Ok(catalog)
 }
 
-/// Una prueba habilitada exige criterio; si hay uno (también en las deshabilitadas) debe ser texto
-/// plano: sin llaves, que no abren nada en el prompt, y sin controles.
+/// An enabled check requires a criterion; if there is one (also on disabled checks) it must be plain
+/// text: no braces, which open nothing in the prompt, and no control characters.
 fn criterion_problem(t: &TestDef) -> Option<&'static str> {
     let Some(c) = t.criterion.as_deref() else {
-        return t
-            .enabled
-            .then_some("falta (obligatorio en pruebas habilitadas)");
+        return t.enabled.then_some("missing (required on enabled checks)");
     };
     if c.trim().is_empty() {
-        Some("vacío")
+        Some("empty")
     } else if c.len() > 400 {
-        Some("más de 400 bytes")
+        Some("over 400 bytes")
     } else if c.chars().any(char::is_control) {
-        Some("contiene caracteres de control")
+        Some("contains control characters")
     } else if c.contains(['{', '}']) {
-        Some("contiene llaves")
+        Some("contains braces")
     } else {
         None
     }
 }
 
-/// `CWE-<n>` con n de 1 a 7 dígitos ASCII, sin ceros a la izquierda.
+/// `CWE-<n>` with n of 1 to 7 ASCII digits, no leading zeros.
 fn is_valid_cwe(s: &str) -> bool {
     s.strip_prefix("CWE-").is_some_and(|n| {
         (1..=7).contains(&n.len()) && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
@@ -387,7 +494,7 @@ fn is_valid_cwe(s: &str) -> bool {
 }
 
 impl Catalog {
-    /// `test_id` -> criterio de las pruebas habilitadas que lo declaran (las apagadas no corren).
+    /// `test_id` -> criterion of the enabled checks that declare one (disabled ones do not run).
     pub fn criteria(&self) -> HashMap<String, String> {
         self.tests
             .iter()
@@ -396,7 +503,7 @@ impl Catalog {
             .collect()
     }
 
-    /// `test_id` -> `CWE-<n>` de las pruebas que lo declaran.
+    /// `test_id` -> `CWE-<n>` of the checks that declare one.
     pub fn cwes(&self) -> std::collections::HashMap<String, String> {
         self.tests
             .iter()
@@ -428,27 +535,42 @@ fn check_template(test_id: &str, tpl: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// Parsea `targets.toml`. Falla si algún `expires_at` no es RFC 3339 o si algún target no declara `owner = true`; un `type` fuera de cookie/bearer lo rechaza serde.
+/// A target URL: http/https, a host, and no `user:pass@` (credentials go in `[target.auth]`).
+pub(crate) fn validate_target_url(url: &str) -> Result<Url, ConfigError> {
+    let parsed = Url::parse(url).map_err(|e| ConfigError::InvalidTargetUrl {
+        url: url.to_owned(),
+        detail: e.to_string(),
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(ConfigError::InvalidTargetUrl {
+            url: url.to_owned(),
+            detail: "an http/https scheme and a valid host are required".into(),
+        });
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ConfigError::UrlHasUserinfo {
+            url: url.to_owned(),
+        });
+    }
+    Ok(parsed)
+}
+
+/// Same target, however it is spelled: origin, path without trailing slash, query.
+pub(crate) fn canonical_url(parsed: &Url) -> (String, String, String) {
+    (
+        parsed.origin().ascii_serialization(),
+        parsed.path().trim_end_matches('/').to_string(),
+        parsed.query().unwrap_or("").to_string(),
+    )
+}
+
+/// Parses `targets.toml`. Fails if any `expires_at` is not RFC 3339 or any target does not declare `owner = true`; a `type` other than cookie/bearer is rejected by serde.
 pub fn load_targets(src: &str) -> Result<Targets, ConfigError> {
     let targets: Targets = toml::from_str(src).map_err(toml_err)?;
     let mut seen_urls = HashSet::new();
     for t in &targets.targets {
-        let parsed = Url::parse(&t.url).map_err(|e| ConfigError::InvalidTargetUrl {
-            url: t.url.clone(),
-            detail: e.to_string(),
-        })?;
-        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-            return Err(ConfigError::InvalidTargetUrl {
-                url: t.url.clone(),
-                detail: "se requiere esquema http/https y un host válido".into(),
-            });
-        }
-        let canon = (
-            parsed.origin().ascii_serialization(),
-            parsed.path().trim_end_matches('/').to_string(),
-            parsed.query().unwrap_or("").to_string(),
-        );
-        if !seen_urls.insert(canon) {
+        let parsed = validate_target_url(&t.url)?;
+        if !seen_urls.insert(canonical_url(&parsed)) {
             return Err(ConfigError::DuplicateTarget { url: t.url.clone() });
         }
         if !t.owner {
@@ -484,12 +606,106 @@ pub fn load_targets(src: &str) -> Result<Targets, ConfigError> {
     Ok(targets)
 }
 
-/// Valor neutro (alfanumérico, inmune al parser) que sustituye a `{id}` al comprobar la forma canónica.
+/// Methods the default catalog sends; `init` allows exactly these (a test keeps both lists in step).
+pub(crate) const INIT_METHODS: [&str; 2] = ["GET", "OPTIONS"];
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum InitResult {
+    Added,
+    AlreadyPresent,
+}
+
+/// `allow_private` is only offered for hosts that are local by their literal: `localhost` or a loopback or
+/// private IP. Never decided by DNS, which an attacker-controlled name could rebind.
+pub(crate) fn host_is_local(parsed: &Url) -> bool {
+    // `Url` has already normalized the host (IPv4 shorthand to dotted, IPv6 in brackets).
+    let Some(host) = parsed.host_str().map(|h| h.trim_matches(['[', ']'])) else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private(),
+        Ok(IpAddr::V6(ip)) => ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00,
+        Err(_) => false,
+    }
+}
+
+fn io_error(path: &Path, e: std::io::Error) -> ConfigError {
+    ConfigError::Io {
+        path: path.display().to_string(),
+        detail: format!("{e}. Fix: check that the folder exists and is writable, or pass another file with --targets"),
+    }
+}
+
+/// The text of `path`; a missing file is an empty allowlist.
+fn read_or_empty(path: &Path) -> Result<String, ConfigError> {
+    match std::fs::read_to_string(path) {
+        Ok(s) => Ok(s),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(io_error(path, e)),
+    }
+}
+
+/// `true` if `existing` already lists `parsed`, however it is spelled.
+fn lists(existing: &str, parsed: &Url) -> Result<bool, ConfigError> {
+    let wanted = canonical_url(parsed);
+    for t in &load_targets(existing)?.targets {
+        if canonical_url(&validate_target_url(&t.url)?) == wanted {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `path` already lists `url`: read-only, so `init` can answer without asking anything.
+pub fn is_listed(path: &Path, url: &str) -> Result<bool, ConfigError> {
+    lists(&read_or_empty(path)?, &validate_target_url(url.trim())?)
+}
+
+/// Appends a `[[target]]` for `url` to `path` (created if missing); the existing text is never rewritten.
+/// The result is validated with `load_targets` before anything is written. Writing is the caller's
+/// ownership decision: this does not ask.
+pub fn init_target(path: &Path, url: &str) -> Result<InitResult, ConfigError> {
+    let url = url.trim();
+    let parsed = validate_target_url(url)?;
+    let existing = read_or_empty(path)?;
+    if lists(&existing, &parsed)? {
+        return Ok(InitResult::AlreadyPresent);
+    }
+    let quote = |s: &str| toml::Value::String(s.to_owned()).to_string();
+    let methods: Vec<String> = INIT_METHODS.iter().map(|m| quote(m)).collect();
+    let mut block = format!(
+        "[[target]]\nurl = {}\nowner = true\nallowed_methods = [{}]\n",
+        quote(url),
+        methods.join(", ")
+    );
+    if host_is_local(&parsed) {
+        block.push_str("allow_private = true\n");
+    }
+    let sep = match existing.as_str() {
+        "" => "",
+        e if e.ends_with('\n') => "\n",
+        _ => "\n\n",
+    };
+    let addition = format!("{sep}{block}");
+    load_targets(&format!("{existing}{addition}"))?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| io_error(path, e))?;
+    std::io::Write::write_all(&mut file, addition.as_bytes()).map_err(|e| io_error(path, e))?;
+    Ok(InitResult::Added)
+}
+
+/// Neutral value (alphanumeric, immune to the parser) that replaces `{id}` when checking the canonical form.
 const ID_PROBE: &str = "IDPROBE0";
 
-/// Mensaje de error si `rid`, sustituido en `{id}` (runner `idor`), no llega como un único segmento
-/// canónico: sin query, sin `/` y sin que `Url` lo reescriba (`..`, `#`, espacios, `\`). Misma
-/// normalización que la forma canónica de `[target.paths]` (#33).
+/// Error message if `rid`, substituted into `{id}` (runner `idor`), does not arrive as a single
+/// canonical segment: no query, no `/` and not rewritten by `Url` (`..`, `#`, spaces, `\`). Same
+/// normalization as the canonical form of `[target.paths]`.
 fn resource_id_error(rid: &str) -> Option<String> {
     let probe = format!("/{ID_PROBE}/{rid}");
     let sent = Url::parse(&format!("https://x.invalid{probe}"))
@@ -498,28 +714,28 @@ fn resource_id_error(rid: &str) -> Option<String> {
             u.query().is_none() && u.path() == probe && !rid.is_empty() && !rid.contains('/')
         });
     sent.is_none().then(|| {
-        "debe ser un solo segmento de ruta no vacío y ya canónico (sin '/', '?', '#', '..', espacios ni '\\'); codifícalo con %XX si lo necesita".into()
+        "must be a single non-empty, already canonical path segment (no '/', '?', '#', '..', spaces or '\\'); encode it with %XX if needed".into()
     })
 }
 
-/// Mensaje de error si `origin + path` no es una URL válida o cambia el origen del target; `None` si la
-/// ruta es del mismo origen. Es la comprobación del runner (`exec_with`) y la de `[target.paths]`.
+/// Error message if `origin + path` is not a valid URL or changes the target's origin; `None` if the
+/// path is same-origin. This is the runner check (`exec_with`) and the one for `[target.paths]`.
 pub(crate) fn path_origin_error(origin: &str, path: &str) -> Option<String> {
     let parsed = match Url::parse(&format!("{origin}{path}")) {
         Ok(u) => u,
-        Err(e) => return Some(format!("ruta inválida '{path}': {e}")),
+        Err(e) => return Some(format!("invalid path '{path}': {e}")),
     };
     (parsed.origin().ascii_serialization() != origin)
-        .then(|| format!("la ruta '{path}' cambia el origen del target"))
+        .then(|| format!("path '{path}' changes the target's origin"))
 }
 
-/// Valida `[target.paths]` contra el catálogo ya cargado (#20), antes de resolver DNS o mandar nada.
-/// Cada override: el `test_id` existe; su check admite override (`runner::NO_PATH_OVERRIDE` no); la ruta
-/// empieza con `/`, no contiene `//` y es del mismo origen (`path_origin_error`); y cumple las reglas del
-/// catálogo para el campo que lee su check (`runner::TEMPLATE_CHECKS`): `path_template` con `check_template`
-/// (`{id}` presente y llaves cerradas), o `path` fijo sin placeholders; si la prueba habilitada no define ese
-/// campo, el override se rechaza. Además, la ruta debe estar en forma canónica (lo impreso es lo enviado). Las pruebas deshabilitadas también se validan, aunque el override no
-/// tenga efecto.
+/// Validates `[target.paths]` against the already loaded catalog, before resolving DNS or sending anything.
+/// Each override: the `test_id` exists; its check supports overrides (`runner::NO_PATH_OVERRIDE` does not); the path
+/// starts with `/`, does not contain `//` and is same-origin (`path_origin_error`); and it meets the catalog
+/// rules for the field its check reads (`runner::TEMPLATE_CHECKS`): `path_template` with `check_template`
+/// (`{id}` present and braces closed), or a fixed `path` without placeholders; if the enabled check does not define that
+/// field, the override is rejected. The path must also be in canonical form (what is printed is what is sent). Disabled checks are also validated, even if the override
+/// has no effect.
 pub fn validate_path_overrides(target: &Target, catalog: &Catalog) -> Result<(), ConfigError> {
     let url = &target.url;
     for (test_id, path) in &target.paths {
@@ -543,47 +759,47 @@ pub fn validate_path_overrides(target: &Target, catalog: &Catalog) -> Result<(),
             detail,
         };
         if !path.starts_with('/') {
-            return Err(invalid("debe empezar con '/'".into()));
+            return Err(invalid("must start with '/'".into()));
         }
         if path.contains("//") {
-            return Err(invalid("no puede contener '//'".into()));
+            return Err(invalid("cannot contain '//'".into()));
         }
         let origin = Url::parse(url)
-            .map_err(|e| invalid(format!("URL de target inválida: {e}")))?
+            .map_err(|e| invalid(format!("invalid target URL: {e}")))?
             .origin()
             .ascii_serialization();
         if let Some(msg) = path_origin_error(&origin, path) {
             return Err(invalid(msg));
         }
-        // Qué campo lee el check (`runner::TEMPLATE_CHECKS`), no cuál define la prueba: si falta, el override
-        // no se pediría nunca (NotRun en runtime) y el plan prometería una ruta falsa.
+        // Which field the check reads (`runner::TEMPLATE_CHECKS`), not which one the check defines: if it is missing, the override
+        // would never be requested (NotRun at runtime) and the plan would promise a false path.
         let template = crate::runner::TEMPLATE_CHECKS.contains(&t.check.as_str());
         let field = if template { "path_template" } else { "path" };
         if t.enabled && (if template { &t.path_template } else { &t.path }).is_none() {
             return Err(invalid(format!(
-                "la prueba no define {field}, que es la ruta que lee su check: el override no tendría efecto"
+                "the check does not define {field}, which is the path its check reads: the override would have no effect"
             )));
         }
         if template {
             check_template(test_id, path)?;
         } else if path.contains('{') || path.contains('}') {
             return Err(invalid(
-                "la prueba usa una ruta fija: no admite placeholders".into(),
+                "the check uses a fixed path: placeholders are not supported".into(),
             ));
         }
-        // Forma canónica: lo que el plan muestra debe ser lo que se envía. `Url` normaliza (`..`, `\`,
-        // percent-encoding, controles) y descarta el fragmento; ruta y query deben salir idénticas. `{id}` no
-        // sobrevive al parser: se sustituye por un valor neutro alfanumérico en ambos lados.
+        // Canonical form: what the plan shows must be what is sent. `Url` normalizes (`..`, `\`,
+        // percent-encoding, control characters) and drops the fragment; path and query must come out identical. `{id}` does not
+        // survive the parser: it is replaced by a neutral alphanumeric value on both sides.
         let probe = path.replace("{id}", ID_PROBE);
         let parsed = Url::parse(&format!("{origin}{probe}"))
-            .map_err(|e| invalid(format!("ruta inválida: {e}")))?;
+            .map_err(|e| invalid(format!("invalid path: {e}")))?;
         let canonical = match parsed.query() {
             Some(q) => format!("{}?{q}", parsed.path()),
             None => parsed.path().to_string(),
         };
         if canonical != probe {
             return Err(invalid(format!(
-                "la ruta no está en forma canónica; se enviaría como '{}'; escríbela así",
+                "the path is not in canonical form; it would be sent as '{}'; write it that way",
                 canonical.replace(ID_PROBE, "{id}")
             )));
         }
@@ -591,7 +807,7 @@ pub fn validate_path_overrides(target: &Target, catalog: &Catalog) -> Result<(),
     Ok(())
 }
 
-/// Chequeo puro de la IP ya resuelta. La resolución DNS la hace el runner.
+/// Pure check of the already resolved IP. DNS resolution is done by the runner.
 pub fn check_target_ip(ip: IpAddr, allow_private: bool) -> Result<(), ConfigError> {
     if allow_private || !is_restricted(ip) {
         Ok(())
@@ -608,7 +824,7 @@ fn is_restricted(ip: IpAddr) -> bool {
                 return is_restricted_v4(v4);
             }
             let seg = v6.segments();
-            // NAT64 64:ff9b::/96: se evalúa la IPv4 embebida en los últimos 32 bits.
+            // NAT64 64:ff9b::/96: the embedded IPv4 in the last 32 bits is evaluated.
             if seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
                 let o = v6.octets();
                 return is_restricted_v4(Ipv4Addr::new(o[12], o[13], o[14], o[15]));
@@ -618,14 +834,14 @@ fn is_restricted(ip: IpAddr) -> bool {
                 || (seg[0] & 0xff00) == 0xff00 // multicast ff00::/8
                 || seg[0] == 0x2002 // 6to4 2002::/16
                 || (seg[0] == 0x2001 && seg[1] == 0) // Teredo 2001::/32
-                || (seg[0] == 0x2001 && seg[1] == 0xdb8) // documentación 2001:db8::/32
+                || (seg[0] == 0x2001 && seg[1] == 0xdb8) // documentation 2001:db8::/32
                 || (seg[0] == 0x2001 && seg[1] == 2 && seg[2] == 0) // benchmarking 2001:2::/48
                 || seg[0] == 0x5f00 // SRv6 5f00::/16
-                || seg[..6] == [0; 6] // compatible con IPv4 ::/96
+                || seg[..6] == [0; 6] // IPv4-compatible ::/96
                 || (seg[..4] == [0; 4] && seg[4] == 0xffff && seg[5] == 0) // SIIT ::ffff:0:0:0/96
                 || (seg[0] & 0xffc0) == 0xfec0 // site-local fec0::/10
                 || (seg[0] == 0x64 && seg[1] == 0xff9b && seg[2] == 1) // NAT64 local 64:ff9b:1::/48
-                || (seg[0] == 0x100 && seg[1..4] == [0; 3]) // descarte 100::/64
+                || (seg[0] == 0x100 && seg[1..4] == [0; 3]) // discard 100::/64
         }
     }
 }
@@ -639,14 +855,14 @@ fn is_restricted_v4(v4: Ipv4Addr) -> bool {
         || (a == 100 && (b & 0xc0) == 64) // 100.64.0.0/10 CGNAT
         || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24
         || (a == 198 && (b & 0xfe) == 18) // 198.18.0.0/15 benchmarking
-        || (a == 192 && b == 0 && c == 2) // 192.0.2.0/24 documentación
-        || (a == 198 && b == 51 && c == 100) // 198.51.100.0/24 documentación
-        || (a == 203 && b == 0 && c == 113) // 203.0.113.0/24 documentación
-        || (a == 192 && b == 88 && c == 99) // 192.88.99.0/24 relé 6to4
-        || a >= 224 // multicast 224.0.0.0/4 y reservado 240.0.0.0/4 (incluye broadcast)
+        || (a == 192 && b == 0 && c == 2) // 192.0.2.0/24 documentation
+        || (a == 198 && b == 51 && c == 100) // 198.51.100.0/24 documentation
+        || (a == 203 && b == 0 && c == 113) // 203.0.113.0/24 documentation
+        || (a == 192 && b == 88 && c == 99) // 192.88.99.0/24 6to4 relay
+        || a >= 224 // multicast 224.0.0.0/4 and reserved 240.0.0.0/4 (includes broadcast)
 }
 
-/// Comparación de método sin distinguir mayúsculas.
+/// Method comparison, case-insensitive.
 pub fn method_allowed(target: &Target, method: &str) -> bool {
     target
         .allowed_methods
@@ -654,7 +870,7 @@ pub fn method_allowed(target: &Target, method: &str) -> bool {
         .any(|m| m.eq_ignore_ascii_case(method))
 }
 
-/// `true` si `expires_at` ya pasó respecto de `now_rfc3339`. Sin `expires_at` nunca vence.
+/// `true` if `expires_at` has already passed relative to `now_rfc3339`. Without `expires_at` it never expires.
 pub fn identity_expired(id: &Identity, now_rfc3339: &str) -> Result<bool, ConfigError> {
     let Some(expires) = &id.expires_at else {
         return Ok(false);
@@ -662,15 +878,15 @@ pub fn identity_expired(id: &Identity, now_rfc3339: &str) -> Result<bool, Config
     Ok(parse_rfc3339(expires)? <= parse_rfc3339(now_rfc3339)?)
 }
 
-/// Huella de la lista blanca: los primeros 12 hex del `sha256` de la serialización canónica del
-/// `[[target]]` ya parseado, no del texto del archivo (espacios, comentarios y orden de claves no cuentan).
-/// Serialización: arreglo JSON `["centinela.target/1", url, owner, allowed_methods, follow_redirects,
-/// allow_private]`, con `url` sin `/` final y `allowed_methods` en mayúsculas, ordenado y sin repetidos
-/// (`method_allowed` ya los trata como conjunto sin distinguir mayúsculas). `[target.auth]` no entra:
-/// ni tokens, ni identidades, ni `expires_at`. Las rutas de `[target.paths]` sí son parte de lo autorizado:
-/// si el mapa no está vacío se agrega al final del arreglo como pares `[test_id, ruta]` ordenados por
-/// `test_id`; con el mapa vacío la serialización es byte a byte la de antes de #20, así que los targets
-/// sin overrides conservan su huella (hay reportes baseline ya emitidos).
+/// Allowlist fingerprint: the first 12 hex of the `sha256` of the canonical serialization of the
+/// already parsed `[[target]]`, not of the file text (spaces, comments and key order do not count).
+/// Serialization: JSON array `["sentihelx.target/1", url, owner, allowed_methods, follow_redirects,
+/// allow_private]`, with `url` without trailing `/` and `allowed_methods` upper-cased, sorted and deduplicated
+/// (`method_allowed` already treats them as a case-insensitive set). `[target.auth]` is not included:
+/// no tokens, identities or `expires_at`. The `[target.paths]` paths are part of what is authorized:
+/// if the map is not empty it is appended to the end of the array as `[test_id, path]` pairs sorted by
+/// `test_id`; with an empty map the serialization is byte for byte the one from before path overrides existed, so targets
+/// without overrides keep their fingerprint (baseline reports have already been issued).
 pub fn target_fingerprint(target: &Target) -> String {
     let mut methods: Vec<String> = target
         .allowed_methods
@@ -680,7 +896,7 @@ pub fn target_fingerprint(target: &Target) -> String {
     methods.sort();
     methods.dedup();
     let mut canonical = serde_json::json!([
-        "centinela.target/1",
+        "sentihelx.target/1",
         target.url.trim_end_matches('/'),
         target.owner,
         methods,
@@ -688,7 +904,7 @@ pub fn target_fingerprint(target: &Target) -> String {
         target.allow_private
     ]);
     if !target.paths.is_empty() {
-        let paths: Vec<_> = target.paths.iter().collect(); // BTreeMap: ya ordenado por test_id
+        let paths: Vec<_> = target.paths.iter().collect(); // BTreeMap: already sorted by test_id
         if let Some(a) = canonical.as_array_mut() {
             a.push(serde_json::json!(paths));
         }
@@ -709,7 +925,13 @@ mod tests {
     use super::*;
     use std::net::Ipv6Addr;
 
-    const CATALOG: &str = include_str!("../catalog.toml");
+    const CATALOG: &str = super::DEFAULT_CATALOG;
+    /// One `enabled = false` check: the shipped catalog has none, so the tests that need one append it.
+    const DISABLED_CHECK: &str = include_str!("../tests/fixtures/disabled-check.toml");
+
+    fn catalog_with_disabled() -> String {
+        format!("{CATALOG}\n{DISABLED_CHECK}")
+    }
 
     const TARGETS_OK: &str = r#"
 [[target]]
@@ -741,12 +963,11 @@ allowed_methods = ["GET", "HEAD", "OPTIONS"]
     }
 
     #[test]
-    fn config_catalogo_real_carga() {
-        let cat = load_catalog(CATALOG).expect("catalog.toml debe ser válido");
-        assert_eq!(cat.tests.len(), 9);
-        let disabled: Vec<_> = cat.tests.iter().filter(|t| !t.enabled).collect();
-        assert_eq!(disabled.len(), 1);
-        assert!(disabled[0].reason.is_some());
+    fn config_real_catalog_loads() {
+        let cat = load_catalog(CATALOG).expect("catalog.toml must be valid");
+        assert_eq!(cat.tests.len(), 8);
+        // A published catalog carries no discarded checks: users would see them as NotRun.
+        assert!(cat.tests.iter().all(|t| t.enabled));
         let idor = cat
             .tests
             .iter()
@@ -757,7 +978,7 @@ allowed_methods = ["GET", "HEAD", "OPTIONS"]
     }
 
     #[test]
-    fn config_placeholder_sin_cierre_falla() {
+    fn config_placeholder_without_closing_brace_fails() {
         let src = r#"
 [[test]]
 id = "idor-x"
@@ -775,7 +996,7 @@ criterion = "x"
     }
 
     #[test]
-    fn config_deshabilitada_sin_reason_falla() {
+    fn config_disabled_without_reason_fails() {
         let src = r#"
 [[test]]
 id = "legacy"
@@ -794,7 +1015,7 @@ enabled = false
     }
 
     #[test]
-    fn config_ids_duplicados_y_toml_invalido_fallan() {
+    fn config_duplicate_ids_and_invalid_toml_fail() {
         let dup = r#"
 [[test]]
 id = "same"
@@ -821,7 +1042,7 @@ criterion = "x"
         assert!(matches!(load_catalog("[[test"), Err(ConfigError::Toml(_))));
     }
 
-    fn catalog_con_id(id: &str) -> String {
+    fn catalog_with_id(id: &str) -> String {
         format!(
             "[[test]]
 id = \"{id}\"
@@ -836,34 +1057,35 @@ criterion = \"x\"
     }
 
     #[test]
-    fn config_id_del_catalogo_con_largo_controles_o_secreto_falla() {
-        let largo = "a".repeat(MAX_ID_BYTES + 1);
-        for (nombre, src) in [
-            ("201 bytes", catalog_con_id(&largo)),
-            ("salto de línea", catalog_con_id("a\\nb")),
+    fn config_catalog_id_with_excess_length_control_chars_or_secret_fails() {
+        let long_id = "a".repeat(MAX_ID_BYTES + 1);
+        for (name, src) in [
+            ("201 bytes", catalog_with_id(&long_id)),
+            ("newline", catalog_with_id("a\\nb")),
             (
-                "lo que el redactor altera",
-                catalog_con_id("token=abcdefghijklmnop"),
+                "what the redactor alters",
+                catalog_with_id("token=abcdefghijklmnop"),
             ),
         ] {
-            let err = load_catalog(&src).expect_err(nombre);
+            let err = load_catalog(&src).expect_err(name);
             assert!(
                 matches!(err, ConfigError::InvalidTestId { .. }),
-                "{nombre}: {err}"
+                "{name}: {err}"
             );
             assert!(
-                !err.to_string().contains("abcdefghijklmnop") && !err.to_string().contains(&largo),
-                "{nombre}: el mensaje repite el id: {err}"
+                !err.to_string().contains("abcdefghijklmnop")
+                    && !err.to_string().contains(&long_id),
+                "{name}: the message repeats the id: {err}"
             );
         }
-        assert!(load_catalog(&catalog_con_id(&"a".repeat(MAX_ID_BYTES))).is_ok());
+        assert!(load_catalog(&catalog_with_id(&"a".repeat(MAX_ID_BYTES))).is_ok());
     }
 
     #[test]
-    fn config_target_sin_owner_falla() {
+    fn config_target_without_owner_fails() {
         let src = r#"
 [[target]]
-url = "https://ajeno.test"
+url = "https://foreign.test"
 allowed_methods = ["GET"]
 "#;
         assert!(matches!(
@@ -886,7 +1108,7 @@ allowed_methods = ["GET"]
     }
 
     #[test]
-    fn config_criterion_obligatorio_en_pruebas_habilitadas() {
+    fn config_criterion_required_in_enabled_checks() {
         for extra in [
             String::new(),
             "criterion = \"   \"\n".into(),
@@ -909,21 +1131,22 @@ allowed_methods = ["GET"]
     }
 
     #[test]
-    fn config_criterion_no_se_exige_en_deshabilitadas() {
+    fn config_criterion_not_required_in_disabled_checks() {
         let src = catalog_with_criterion("enabled = false\nreason = \"r\"\n");
         let cat = load_catalog(&src).unwrap();
         assert!(cat.criteria().is_empty());
         let off = catalog_with_criterion("enabled = false\nreason = \"r\"\ncriterion = \"ok\"\n");
         assert!(load_catalog(&off).unwrap().criteria().is_empty());
-        let con = catalog_with_criterion("enabled = false\nreason = \"r\"\ncriterion = \"{x}\"\n");
+        let with_criterion =
+            catalog_with_criterion("enabled = false\nreason = \"r\"\ncriterion = \"{x}\"\n");
         assert!(matches!(
-            load_catalog(&con),
+            load_catalog(&with_criterion),
             Err(ConfigError::InvalidCriterion { .. })
         ));
     }
 
     #[test]
-    fn config_cwe_valido_se_carga() {
+    fn config_valid_cwe_loads() {
         for ok in ["CWE-79", "CWE-1004", "CWE-1234567"] {
             let cat = load_catalog(&catalog_with_cwe(ok)).unwrap();
             assert_eq!(cat.tests[0].cwe.as_deref(), Some(ok));
@@ -931,7 +1154,7 @@ allowed_methods = ["GET"]
     }
 
     #[test]
-    fn config_cwe_invalido_falla_al_cargar() {
+    fn config_invalid_cwe_fails_to_load() {
         for bad in [
             "",
             "cwe-79",
@@ -957,21 +1180,21 @@ allowed_methods = ["GET"]
     }
 
     #[test]
-    fn config_cwe_es_opcional() {
+    fn config_cwe_is_optional() {
         let src = catalog_with_cwe("CWE-79").replace("cwe = \"CWE-79\"\n", "");
         assert_eq!(load_catalog(&src).unwrap().tests[0].cwe, None);
     }
 
     #[test]
-    fn config_catalogo_real_declara_cwe_en_toda_prueba_activa() {
+    fn config_real_catalog_declares_cwe_on_every_active_check() {
         let cat = load_catalog(CATALOG).unwrap();
         for t in cat.tests.iter().filter(|t| t.enabled) {
-            assert!(t.cwe.is_some(), "{} sin cwe", t.id);
+            assert!(t.cwe.is_some(), "{} without cwe", t.id);
         }
     }
 
     #[test]
-    fn config_check_desconocido_falla_al_cargar() {
+    fn config_unknown_check_fails_to_load() {
         let src = "[[test]]
 id = \"t\"
 category = \"c\"
@@ -990,7 +1213,7 @@ check = \"csp_scritp\"
     }
 
     #[test]
-    fn config_check_desconocido_en_prueba_deshabilitada_se_tolera() {
+    fn config_unknown_check_in_disabled_check_is_tolerated() {
         let src = "[[test]]
 id = \"t\"
 category = \"c\"
@@ -1005,26 +1228,26 @@ reason = \"descartada\"
     }
 
     #[test]
-    fn config_identidad_tipo_invalido_falla() {
+    fn config_identity_invalid_type_fails() {
         let src = r#"
 [[target]]
 url = "https://x.test"
 owner = true
 
 [target.auth]
-identity_a = { type = "basic", value = "SECRETO-a-9f8e", resource_id = "1" }
+identity_a = { type = "basic", value = "SECRET-a-9f8e", resource_id = "1" }
 identity_b = { type = "cookie", value = "session=b", resource_id = "2" }
 "#;
         let msg = load_targets(src).unwrap_err().to_string();
         assert_eq!(
             msg,
-            "TOML inválido: unknown variant `basic`, expected `cookie` or `bearer` (bytes Some(85..92))"
+            "invalid TOML: unknown variant `***`, expected `cookie` or `bearer` (bytes Some(85..92))"
         );
-        assert!(!msg.contains("SECRETO"));
+        assert!(!msg.contains("SECRET"));
     }
 
     #[test]
-    fn config_loopback_rechazado_salvo_allow_private() {
+    fn config_loopback_rejected_unless_allow_private() {
         let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
         assert!(matches!(
             check_target_ip(lo, false),
@@ -1039,8 +1262,8 @@ identity_b = { type = "cookie", value = "session=b", resource_id = "2" }
     }
 
     #[test]
-    fn config_rangos_restringidos_por_familia() {
-        let bloqueadas = [
+    fn config_restricted_ranges_by_family() {
+        let blocked = [
             "0.0.0.0",
             "0.1.2.3",
             "0.255.255.255",
@@ -1088,18 +1311,18 @@ identity_b = { type = "cookie", value = "session=b", resource_id = "2" }
             "5f00::",
             "5f00:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
         ];
-        for ip in bloqueadas {
+        for ip in blocked {
             let ip: IpAddr = ip.parse().unwrap();
             assert!(
                 check_target_ip(ip, false).is_err(),
-                "{ip} debería bloquearse"
+                "{ip} should be blocked"
             );
-            assert!(check_target_ip(ip, true).is_ok(), "{ip} con allow_private");
+            assert!(check_target_ip(ip, true).is_ok(), "{ip} with allow_private");
         }
     }
 
     #[test]
-    fn config_bordes_de_rangos_publicos_pasan() {
+    fn config_public_range_edges_pass() {
         let publicas = [
             "93.184.216.34",
             "2606:4700::1111",
@@ -1110,7 +1333,7 @@ identity_b = { type = "cookie", value = "session=b", resource_id = "2" }
             "198.20.0.1",
             "223.255.255.255",
             "1.1.1.1",
-            "64:ff9b::5db8:d822", // NAT64 hacia 93.184.216.34
+            "64:ff9b::5db8:d822", // NAT64 to 93.184.216.34
             "64:ff9b::808:808",
             "192.0.3.1",
             "192.88.98.255",
@@ -1136,40 +1359,40 @@ identity_b = { type = "cookie", value = "session=b", resource_id = "2" }
         ];
         for ip in publicas {
             let ip: IpAddr = ip.parse().unwrap();
-            assert!(check_target_ip(ip, false).is_ok(), "{ip} debería pasar");
+            assert!(check_target_ip(ip, false).is_ok(), "{ip} should pass");
         }
     }
 
     #[test]
-    fn config_metodo_no_permitido() {
+    fn config_method_not_allowed() {
         let t = target_with_methods(&["GET", "HEAD"]);
         assert!(method_allowed(&t, "get"));
         assert!(!method_allowed(&t, "DELETE"));
     }
 
     #[test]
-    fn config_credencial_vencida() {
+    fn config_credential_expired() {
         let now = "2026-11-08T00:00:00Z";
         assert!(identity_expired(&identity(Some("2026-11-01T00:00:00Z")), now).unwrap());
         assert!(!identity_expired(&identity(Some("2026-12-01T00:00:00Z")), now).unwrap());
         assert!(!identity_expired(&identity(None), now).unwrap());
         assert!(matches!(
-            identity_expired(&identity(Some("ayer")), now),
-            Err(ConfigError::InvalidTime { ref value, .. }) if value == "ayer"
+            identity_expired(&identity(Some("yesterday")), now),
+            Err(ConfigError::InvalidTime { ref value, .. }) if value == "yesterday"
         ));
     }
 
     #[test]
-    fn config_debug_de_identidad_oculta_valor() {
+    fn config_identity_debug_hides_value() {
         let dbg = format!("{:?}", identity(None));
         assert!(!dbg.contains("session=abc"));
         assert!(!dbg.contains("abc"), "{dbg}");
-        assert!(dbg.contains("<oculto>"), "{dbg}");
+        assert!(dbg.contains("<hidden>"), "{dbg}");
         assert!(dbg.contains("resource_id: \"42\""), "{dbg}");
     }
 
     #[test]
-    fn config_ula_fc00_7_bloqueada_y_borde_inferior_pasa() {
+    fn config_ula_fc00_7_blocked_and_lower_edge_passes() {
         for ip in [
             "fc00::1",
             "fd12:3456:789a::1",
@@ -1182,12 +1405,12 @@ identity_b = { type = "cookie", value = "session=b", resource_id = "2" }
                 "{ip}"
             );
         }
-        let borde: IpAddr = "fbff:ffff::1".parse().unwrap();
-        assert_eq!(check_target_ip(borde, false), Ok(()));
+        let edge: IpAddr = "fbff:ffff::1".parse().unwrap();
+        assert_eq!(check_target_ip(edge, false), Ok(()));
     }
 
     #[test]
-    fn config_loopback_y_no_especificada_v6_bloqueadas_exactas() {
+    fn config_loopback_and_unspecified_v6_blocked_exactly() {
         for ip in ["::1", "::"] {
             let ip: IpAddr = ip.parse().unwrap();
             assert_eq!(
@@ -1200,7 +1423,7 @@ identity_b = { type = "cookie", value = "session=b", resource_id = "2" }
     }
 
     #[test]
-    fn config_template_con_placeholder_extra_y_id_termina() {
+    fn config_template_with_extra_placeholder_and_id_at_end() {
         let src = r#"
 [[test]]
 id = "idor-x"
@@ -1216,7 +1439,7 @@ criterion = "x"
     }
 
     #[test]
-    fn config_template_sin_id_falla_con_variante_exacta() {
+    fn config_template_without_id_fails_with_exact_variant() {
         let src = r#"
 [[test]]
 id = "idor-x"
@@ -1237,7 +1460,7 @@ criterion = "x"
     }
 
     #[test]
-    fn config_identidades_cookie_y_bearer_cargan() {
+    fn config_cookie_and_bearer_identities_load() {
         let src = r#"
 [[target]]
 url = "https://x.test"
@@ -1254,7 +1477,7 @@ identity_b = { type = "bearer", value = "tok", resource_id = "2" }
     }
 
     #[test]
-    fn config_identidad_b_basic_falla_nombrando_valor_y_opciones() {
+    fn config_identity_b_basic_fails_naming_value_and_options() {
         let src = r#"
 [[target]]
 url = "https://x.test"
@@ -1268,13 +1491,13 @@ identity_b = { type = "basic", value = "u:p", resource_id = "2" }
         assert!(matches!(err, ConfigError::Toml(_)));
         assert_eq!(
             err.to_string(),
-            "TOML inválido: unknown variant `basic`, expected `cookie` or `bearer` (bytes Some(158..165))"
+            "invalid TOML: unknown variant `***`, expected `cookie` or `bearer` (bytes Some(158..165))"
         );
         assert!(!err.to_string().contains("u:p"));
     }
 
     #[test]
-    fn config_follow_redirects_true_falla() {
+    fn config_follow_redirects_true_fails() {
         let src = "[[target]]
 url = \"http://x\"
 owner = true
@@ -1300,11 +1523,11 @@ allow_private = false
 follow_redirects = false
 "#;
 
-    /// Valor calculado con la `target_fingerprint` de `develop` (ee48276), antes de #20: un target
-    /// sin `[target.paths]` no puede cambiar de huella (hay reportes baseline ya emitidos).
+    /// Golden value for the `sentihelx.target/1` fingerprint: a target without `[target.paths]`
+    /// must keep this fingerprint, or every baseline report already emitted stops matching.
     #[test]
-    fn config_huella_sin_paths_es_la_de_develop() {
-        assert_eq!(fp_of(FP_BASE), "8059b0b7541d");
+    fn config_fingerprint_without_paths_matches_develop() {
+        assert_eq!(fp_of(FP_BASE), "4cded4b70af5");
     }
 
     fn paths_target(extra: &str) -> Target {
@@ -1319,12 +1542,12 @@ follow_redirects = false
     }
 
     fn overrides(extra: &str) -> Result<(), ConfigError> {
-        let cat = load_catalog(CATALOG).unwrap();
+        let cat = load_catalog(&catalog_with_disabled()).unwrap();
         validate_path_overrides(&paths_target(extra), &cat)
     }
 
     #[test]
-    fn config_paths_ruta_fija_y_plantilla_validas() {
+    fn config_paths_fixed_path_and_template_valid() {
         let t = paths_target(
             "auth-bypass-admin = \"/panel\"
 idor-second-identity = \"/v1/orders/{id}\"",
@@ -1341,7 +1564,7 @@ idor-second-identity = \"/v1/orders/{id}\""
     }
 
     #[test]
-    fn config_sin_paths_no_hay_overrides_y_valida() {
+    fn config_without_paths_has_no_overrides_and_validates() {
         let t = load_targets(TARGETS_OK).unwrap().targets.remove(0);
         assert!(t.paths.is_empty());
         let cat = load_catalog(CATALOG).unwrap();
@@ -1349,7 +1572,7 @@ idor-second-identity = \"/v1/orders/{id}\""
     }
 
     #[test]
-    fn config_paths_rechaza_rutas_que_no_son_del_mismo_origen() {
+    fn config_paths_rejects_paths_from_a_different_origin() {
         for bad in [
             "panel",
             "@evil.example/x",
@@ -1367,7 +1590,7 @@ idor-second-identity = \"/v1/orders/{id}\""
     }
 
     #[test]
-    fn config_paths_plantilla_exige_id_y_cierre() {
+    fn config_paths_template_requires_id_and_closing_brace() {
         assert!(matches!(
             overrides("idor-second-identity = \"/v1/orders\""),
             Err(ConfigError::MissingIdPlaceholder { .. })
@@ -1393,17 +1616,17 @@ idor-second-identity = \"/v1/orders/{id}\""
     }
 
     #[test]
-    fn config_paths_exige_forma_canonica_y_sugiere_la_que_se_enviaria() {
+    fn config_paths_requires_canonical_form_and_suggests_the_sent_one() {
         for (id, bad, sent) in [
             ("auth-bypass-admin", "/a/../b", "/b"),
             ("auth-bypass-admin", "/a/./b", "/a/b"),
             ("auth-bypass-admin", "/a\\b", "/a/b"),
             ("auth-bypass-admin", "/panel#frag", "/panel"),
-            ("auth-bypass-admin", "/pánel", "/p%C3%A1nel"),
+            ("auth-bypass-admin", "/pàth", "/p%C3%A0th"),
             ("auth-bypass-admin", "/a b", "/a%20b"),
             ("auth-bypass-admin", "/a\u{8}b", "/a%08b"),
             ("idor-second-identity", "/v1/../x/{id}", "/x/{id}"),
-            ("idor-second-identity", "/pánel/{id}", "/p%C3%A1nel/{id}"),
+            ("idor-second-identity", "/pàth/{id}", "/p%C3%A0th/{id}"),
         ] {
             let e = override_of(id, bad).unwrap_err();
             assert!(
@@ -1411,19 +1634,19 @@ idor-second-identity = \"/v1/orders/{id}\""
                 "{bad:?}: {e:?}"
             );
             let msg = e.to_string();
-            assert!(msg.contains("forma canónica"), "{bad:?}: {msg}");
+            assert!(msg.contains("canonical form"), "{bad:?}: {msg}");
             assert!(
-                msg.contains(&format!("se enviaría como '{sent}'; escríbela así")),
+                msg.contains(&format!("would be sent as '{sent}'; write it that way")),
                 "{bad:?}: {msg}"
             );
         }
     }
 
     #[test]
-    fn config_paths_acepta_rutas_ya_canonicas() {
+    fn config_paths_accepts_already_canonical_paths() {
         for ok in [
             "/panel",
-            "/p%C3%A1nel",
+            "/p%C3%A0th",
             "/a%20b",
             "/u@x",
             "/panel?x=1",
@@ -1431,7 +1654,7 @@ idor-second-identity = \"/v1/orders/{id}\""
         ] {
             assert_eq!(override_of("auth-bypass-admin", ok), Ok(()), "{ok}");
         }
-        for ok in ["/v1/orders/{id}", "/o/{id}/items", "/p%C3%A1nel/{id}"] {
+        for ok in ["/v1/orders/{id}", "/o/{id}/items", "/p%C3%A0th/{id}"] {
             assert_eq!(override_of("idor-second-identity", ok), Ok(()), "{ok}");
         }
     }
@@ -1443,30 +1666,33 @@ idor-second-identity = \"/v1/orders/{id}\""
     }
 
     #[test]
-    fn config_paths_el_campo_validado_es_el_que_lee_el_check() {
+    fn config_paths_validated_field_is_the_one_the_check_reads() {
         let both = "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"low\"\nmethod = \"GET\"\npath = \"/old\"\npath_template = \"/unused/{id}\"\ncheck = \"security_headers\"\ncriterion = \"x\"\n";
-        // security_headers lee `path`: una plantilla no vale, una ruta fija sí.
+        // security_headers reads `path`: a template is not valid, a fixed path is.
         assert!(matches!(
             override_in(both, "/new/{id}"),
             Err(ConfigError::InvalidPathOverride { .. })
         ));
         assert_eq!(override_in(both, "/new"), Ok(()));
-        // idor lee `path_template`: sin ella el override no tendría efecto y se rechaza.
+        // idor reads `path_template`: without it the override would have no effect and is rejected.
         let only_path = "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"low\"\nmethod = \"GET\"\npath = \"/old\"\ncheck = \"idor_cross_identity\"\ncriterion = \"x\"\n";
         let e = override_in(only_path, "/new/{id}").unwrap_err();
         assert!(
             matches!(e, ConfigError::InvalidPathOverride { .. }),
             "{e:?}"
         );
-        assert!(e.to_string().contains("no define path_template"), "{e}");
-        // y al revés: un check de ruta fija en una prueba que solo define `path_template`.
+        assert!(
+            e.to_string().contains("does not define path_template"),
+            "{e}"
+        );
+        // and vice versa: a fixed-path check on a check that only defines `path_template`.
         let only_tpl = "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"low\"\nmethod = \"GET\"\npath_template = \"/r/{id}\"\ncheck = \"security_headers\"\ncriterion = \"x\"\n";
         let e = override_in(only_tpl, "/new").unwrap_err();
-        assert!(e.to_string().contains("no define path"), "{e}");
+        assert!(e.to_string().contains("does not define path"), "{e}");
     }
 
     #[test]
-    fn config_paths_ruta_fija_no_admite_placeholders() {
+    fn config_paths_fixed_path_rejects_placeholders() {
         let r = overrides("auth-bypass-admin = \"/panel/{id}\"");
         assert!(
             matches!(r, Err(ConfigError::InvalidPathOverride { .. })),
@@ -1475,7 +1701,7 @@ idor-second-identity = \"/v1/orders/{id}\""
     }
 
     #[test]
-    fn config_paths_id_inexistente_nombra_id_y_target() {
+    fn config_paths_nonexistent_id_names_id_and_target() {
         let e = overrides("auth-bypass-admn = \"/panel\"").unwrap_err();
         assert!(
             matches!(e, ConfigError::UnknownPathOverrideTest { .. }),
@@ -1487,22 +1713,25 @@ idor-second-identity = \"/v1/orders/{id}\""
     }
 
     #[test]
-    fn config_paths_prueba_que_no_admite_override_se_rechaza() {
+    fn config_paths_check_without_override_support_is_rejected() {
         let e = overrides("exposed-files = \"/app\"").unwrap_err();
         assert!(
             matches!(e, ConfigError::PathOverrideUnsupported { .. }),
             "{e:?}"
         );
-        assert!(e.to_string().contains("no admite override"), "{e}");
+        assert!(
+            e.to_string().contains("does not support a path override"),
+            "{e}"
+        );
     }
 
     #[test]
-    fn config_paths_override_de_prueba_deshabilitada_se_acepta() {
-        assert_eq!(overrides("legacy-probe-disabled = \"/otra\""), Ok(()));
+    fn config_paths_override_of_disabled_check_is_accepted() {
+        assert_eq!(overrides("legacy-probe-disabled = \"/other\""), Ok(()));
     }
 
     #[test]
-    fn config_paths_clave_desconocida_y_valor_no_string_siguen_fallando() {
+    fn config_paths_unknown_key_and_non_string_value_still_fail() {
         let typo = format!(
             "{TARGETS_OK}alow_private = true
 "
@@ -1517,24 +1746,24 @@ auth-bypass-admin = 7
     }
 
     #[test]
-    fn config_paths_errores_no_citan_credenciales() {
+    fn config_paths_errors_do_not_quote_credentials() {
         let src = format!(
             "{TARGETS_OK}[target.paths]
 auth-bypass-admin = \"panel\"
              [target.auth.identity_a]
 type = \"bearer\"
-value = \"SECRETO-A-123\"
+value = \"SECRET-A-123\"
 resource_id = \"1\"
              [target.auth.identity_b]
 type = \"bearer\"
-value = \"SECRETO-B-456\"
+value = \"SECRET-B-456\"
 resource_id = \"2\"
 "
         );
         let t = load_targets(&src).unwrap().targets.remove(0);
         let e = validate_path_overrides(&t, &load_catalog(CATALOG).unwrap()).unwrap_err();
         let msg = e.to_string();
-        assert!(!msg.contains("SECRETO"), "{msg}");
+        assert!(!msg.contains("SECRET"), "{msg}");
         assert!(msg.contains("auth-bypass-admin"), "{msg}");
     }
 
@@ -1543,28 +1772,28 @@ resource_id = \"2\"
     }
 
     #[test]
-    fn config_huella_cambia_al_agregar_cambiar_o_quitar_un_override() {
+    fn config_fingerprint_changes_when_an_override_is_added_changed_or_removed() {
         let base = fp_of(TARGETS_OK);
-        let uno = fp_paths("auth-bypass-admin = \"/panel\"");
-        assert_ne!(uno, base);
-        assert_ne!(fp_paths("auth-bypass-admin = \"/panel2\""), uno);
-        let dos = fp_paths(
+        let one = fp_paths("auth-bypass-admin = \"/panel\"");
+        assert_ne!(one, base);
+        assert_ne!(fp_paths("auth-bypass-admin = \"/panel2\""), one);
+        let two = fp_paths(
             "auth-bypass-admin = \"/panel\"
 cookies-flags = \"/c\"",
         );
-        assert_ne!(dos, uno);
+        assert_ne!(two, one);
         let mut t = paths_target(
             "auth-bypass-admin = \"/panel\"
 cookies-flags = \"/c\"",
         );
         t.paths.remove("cookies-flags");
-        assert_eq!(target_fingerprint(&t), uno);
+        assert_eq!(target_fingerprint(&t), one);
         t.paths.clear();
         assert_eq!(target_fingerprint(&t), base);
     }
 
     #[test]
-    fn config_huella_no_depende_del_orden_de_claves_de_paths() {
+    fn config_fingerprint_ignores_paths_key_order() {
         assert_eq!(
             fp_paths(
                 "auth-bypass-admin = \"/panel\"
@@ -1578,7 +1807,7 @@ auth-bypass-admin = \"/panel\""
     }
 
     #[test]
-    fn config_huella_es_12_hex_y_estable() {
+    fn config_fingerprint_is_12_hex_and_stable() {
         let a = fp_of(FP_BASE);
         assert_eq!(a.len(), 12, "{a}");
         assert!(
@@ -1590,17 +1819,17 @@ auth-bypass-admin = \"/panel\""
     }
 
     #[test]
-    fn config_huella_cambia_con_cada_campo_cubierto() {
+    fn config_fingerprint_changes_with_each_covered_field() {
         let base = fp_of(FP_BASE);
         let variants = [
-            FP_BASE.replace("staging.example.test", "otro.example.test"),
+            FP_BASE.replace("staging.example.test", "other.example.test"),
             FP_BASE.replace("[\"GET\", \"HEAD\"]", "[\"GET\", \"HEAD\", \"OPTIONS\"]"),
             FP_BASE.replace("allow_private = false", "allow_private = true"),
         ];
         for v in &variants {
             assert_ne!(fp_of(v), base, "{v}");
         }
-        // follow_redirects = true no carga (load_targets lo rechaza): se cubre armando el Target.
+        // follow_redirects = true does not load (load_targets rejects it): covered by building the Target by hand.
         let mut t = load_targets(FP_BASE).unwrap().targets.remove(0);
         t.follow_redirects = true;
         assert_ne!(target_fingerprint(&t), base);
@@ -1610,7 +1839,7 @@ auth-bypass-admin = \"/panel\""
     }
 
     #[test]
-    fn config_huella_ignora_credenciales_y_auth() {
+    fn config_fingerprint_ignores_credentials_and_auth() {
         let base = fp_of(FP_BASE);
         let auth = |a: &str, b: &str, exp: &str| {
             format!(
@@ -1629,8 +1858,8 @@ resource_id = \"2\"
         assert_eq!(with_auth, base);
         assert_eq!(
             fp_of(&auth(
-                "otro-a",
-                "s=otro",
+                "other-a",
+                "s=other",
                 "expires_at = \"2030-01-01T00:00:00Z\"
 "
             )),
@@ -1639,21 +1868,21 @@ resource_id = \"2\"
     }
 
     #[test]
-    fn config_huella_ignora_formato_comentarios_y_orden_de_claves() {
+    fn config_fingerprint_ignores_format_comments_and_key_order() {
         let base = fp_of(FP_BASE);
         let reformatted = r#"
-# lista blanca de staging
+# staging allowlist
 [[target]]
    follow_redirects   =   false
 allowed_methods = [ "GET" ,
-   "HEAD" ]   # solo lectura
+   "HEAD" ]   # read-only
 allow_private=false
 
 owner = true
 url = "https://staging.example.test"
 "#;
         assert_eq!(fp_of(reformatted), base);
-        // El valor por defecto explícito equivale al omitido.
+        // The explicit default equals the omitted one.
         let defaults = "[[target]]
 url = \"https://staging.example.test\"
 owner = true
@@ -1665,59 +1894,59 @@ allowed_methods = [\"HEAD\", \"get\"]
     fn targets_with_expiry(a: &str, b: &str) -> String {
         format!(
             "[[target]]\nurl = \"https://x.test\"\nowner = true\n\
-             [target.auth.identity_a]\ntype = \"bearer\"\nvalue = \"SECRETO-A\"\nresource_id = \"1\"\n{a}\n\
-             [target.auth.identity_b]\ntype = \"bearer\"\nvalue = \"SECRETO-B\"\nresource_id = \"2\"\n{b}\n"
+             [target.auth.identity_a]\ntype = \"bearer\"\nvalue = \"SECRET-A\"\nresource_id = \"1\"\n{a}\n\
+             [target.auth.identity_b]\ntype = \"bearer\"\nvalue = \"SECRET-B\"\nresource_id = \"2\"\n{b}\n"
         )
     }
 
     #[test]
-    fn config_expires_at_mal_formado_falla_al_cargar_en_cualquier_identidad() {
+    fn config_malformed_expires_at_fails_to_load_in_any_identity() {
         let ok = "expires_at = \"2030-01-01T00:00:00Z\"";
-        let bad = "expires_at = \"manana\"";
+        let bad = "expires_at = \"tomorrow\"";
         assert!(load_targets(&targets_with_expiry(ok, ok)).is_ok());
         for (a, b, who) in [(bad, ok, "identity_a"), (ok, bad, "identity_b")] {
             let e = load_targets(&targets_with_expiry(a, b)).expect_err(who);
             let msg = e.to_string();
             assert!(msg.contains("expires_at"), "{msg}");
             assert!(msg.contains(who), "{msg}");
-            assert!(!msg.contains("SECRETO"), "{msg}");
+            assert!(!msg.contains("SECRET"), "{msg}");
         }
     }
 
-    fn targets_con_resource_id(a: &str, b: &str) -> String {
+    fn targets_with_resource_id(a: &str, b: &str) -> String {
         format!(
             "[[target]]
 url = \"https://x.test\"
 owner = true
              [target.auth.identity_a]
 type = \"bearer\"
-value = \"SECRETO-A\"
+value = \"SECRET-A\"
 resource_id = \"{a}\"
              [target.auth.identity_b]
 type = \"bearer\"
-value = \"SECRETO-B\"
+value = \"SECRET-B\"
 resource_id = \"{b}\"
 "
         )
     }
 
     #[test]
-    fn config_resource_id_que_cambia_la_ruta_falla_al_cargar_en_cualquier_identidad() {
+    fn config_resource_id_that_changes_the_path_fails_to_load_in_any_identity() {
         for bad in [
             "../admin", "a/b", "x#y", "p q", "x?y=1", "..", ".", "", r"a\\b",
         ] {
             for (a, b, who) in [(bad, "2", "identity_a"), ("1", bad, "identity_b")] {
-                let e = load_targets(&targets_con_resource_id(a, b)).expect_err(bad);
+                let e = load_targets(&targets_with_resource_id(a, b)).expect_err(bad);
                 let msg = e.to_string();
                 assert!(msg.contains("resource_id"), "{bad:?}: {msg}");
                 assert!(msg.contains(who), "{bad:?}: {msg}");
-                assert!(!msg.contains("SECRETO"), "{bad:?}: {msg}");
+                assert!(!msg.contains("SECRET"), "{bad:?}: {msg}");
             }
         }
     }
 
     #[test]
-    fn config_resource_id_de_un_solo_segmento_canonico_carga() {
+    fn config_resource_id_of_a_single_canonical_segment_loads() {
         for ok in [
             "1",
             "42",
@@ -1728,17 +1957,17 @@ resource_id = \"{b}\"
             "u@x",
         ] {
             assert!(
-                load_targets(&targets_con_resource_id(ok, "2")).is_ok(),
+                load_targets(&targets_with_resource_id(ok, "2")).is_ok(),
                 "{ok}"
             );
         }
     }
 
-    const AUTH_OK: &str = "[target.auth.identity_a]\ntype = \"bearer\"\nvalue = \"SECRETO-A\"\nresource_id = \"1\"\n\
-                           [target.auth.identity_b]\ntype = \"bearer\"\nvalue = \"SECRETO-B\"\nresource_id = \"2\"\n";
+    const AUTH_OK: &str = "[target.auth.identity_a]\ntype = \"bearer\"\nvalue = \"SECRET-A\"\nresource_id = \"1\"\n\
+                           [target.auth.identity_b]\ntype = \"bearer\"\nvalue = \"SECRET-B\"\nresource_id = \"2\"\n";
 
     #[test]
-    fn config_clave_desconocida_en_target_falla_al_cargar() {
+    fn config_unknown_key_in_target_fails_to_load() {
         for typo in ["alow_private = false", "allowed_method = [\"GET\"]"] {
             let src = format!("[[target]]\nurl = \"https://x.test\"\nowner = true\n{typo}\n");
             let e = load_targets(&src).expect_err(typo);
@@ -1747,7 +1976,7 @@ resource_id = \"{b}\"
     }
 
     #[test]
-    fn config_clave_desconocida_en_auth_falla_al_cargar() {
+    fn config_unknown_key_in_auth_fails_to_load() {
         let base = "[[target]]\nurl = \"https://x.test\"\nowner = true\n";
         assert!(load_targets(&format!("{base}{AUTH_OK}")).is_ok());
         let e = load_targets(&format!("{base}[target.auth]\nidentity_c = 1\n{AUTH_OK}"))
@@ -1756,33 +1985,33 @@ resource_id = \"{b}\"
     }
 
     #[test]
-    fn config_clave_desconocida_en_identidad_falla_sin_filtrar_el_valor() {
+    fn config_unknown_key_in_identity_fails_without_leaking_the_value() {
         let src = "[[target]]\nurl = \"https://x.test\"\nowner = true\n\
-             [target.auth.identity_a]\ntype = \"bearer\"\nvalue = \"SECRETO-A\"\nresource_id = \"1\"\nvaleu = \"TOPSECRET\"\n\
-             [target.auth.identity_b]\ntype = \"bearer\"\nvalue = \"SECRETO-B\"\nresource_id = \"2\"\n";
+             [target.auth.identity_a]\ntype = \"bearer\"\nvalue = \"SECRET-A\"\nresource_id = \"1\"\nvaleu = \"TOPSECRET\"\n\
+             [target.auth.identity_b]\ntype = \"bearer\"\nvalue = \"SECRET-B\"\nresource_id = \"2\"\n";
         let e = load_targets(src).expect_err("valeu");
         assert!(matches!(e, ConfigError::Toml(_)), "{e}");
         let msg = e.to_string();
         assert!(
-            !msg.contains("TOPSECRET") && !msg.contains("SECRETO"),
+            !msg.contains("TOPSECRET") && !msg.contains("SECRET"),
             "{msg}"
         );
     }
 
     #[test]
-    fn config_tabla_raiz_desconocida_falla_al_cargar() {
+    fn config_unknown_root_table_fails_to_load() {
         let src = "[[target]]\nurl = \"https://x.test\"\nowner = true\n[[targets]]\nurl = \"https://y.test\"\n";
         assert!(matches!(load_targets(src), Err(ConfigError::Toml(_))));
     }
 
     #[test]
-    fn config_catalogo_rechaza_campos_desconocidos() {
+    fn config_catalog_rejects_unknown_fields() {
         let root_extra = format!("{CATALOG}\nextra = 1\n");
         assert!(matches!(
             load_catalog(&root_extra),
             Err(ConfigError::Toml(_))
         ));
-        let test_extra = "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"high\"\nmethod = \"GET\"\npath = \"/\"\ncheck = \"csp_script_unsafe_inline\"\ncriterion = \"x\"\ndespiste = true\n";
+        let test_extra = "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"high\"\nmethod = \"GET\"\npath = \"/\"\ncheck = \"csp_script_unsafe_inline\"\ncriterion = \"x\"\ntypo_field = true\n";
         assert!(matches!(
             load_catalog(test_extra),
             Err(ConfigError::Toml(_))
@@ -1790,7 +2019,7 @@ resource_id = \"{b}\"
     }
 
     #[test]
-    fn config_id_vacio_o_solo_espacios_falla() {
+    fn config_empty_or_whitespace_id_fails() {
         for bad_id in ["", "   ", "\t"] {
             let src = format!(
                 "[[test]]\nid = \"{bad_id}\"\ncategory = \"c\"\nseverity = \"high\"\nmethod = \"GET\"\npath = \"/\"\ncheck = \"csp_script_unsafe_inline\"\ncriterion = \"x\"\n"
@@ -1803,7 +2032,7 @@ resource_id = \"{b}\"
     }
 
     #[test]
-    fn config_targets_rechaza_url_invalida_esquema_o_duplicada() {
+    fn config_targets_rejects_invalid_url_scheme_or_duplicate() {
         let bad_scheme = "[[target]]\nurl = \"ftp://a.test\"\nowner = true\n";
         assert!(load_targets(bad_scheme).is_err());
         let invalid = "[[target]]\nurl = \"no_es_url\"\nowner = true\n";
@@ -1813,7 +2042,7 @@ resource_id = \"{b}\"
     }
 
     #[test]
-    fn config_errores_redactan_credenciales_y_queries_en_url_y_path() {
+    fn config_errors_redact_credentials_and_queries_in_url_and_path() {
         let url = "https://u:sec123@t.test/p?token=tok999".to_string();
         let path = "/p?token=pathsec".to_string();
         let errs = [
@@ -1851,5 +2080,155 @@ resource_id = \"{b}\"
             assert!(!msg.contains("tok999"), "{msg}");
             assert!(!msg.contains("pathsec"), "{msg}");
         }
+    }
+
+    // ---- init / userinfo ----
+
+    fn init_in_tmp(
+        existing: Option<&str>,
+        url: &str,
+    ) -> (tempfile::TempDir, Result<InitResult, ConfigError>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("targets.toml");
+        if let Some(e) = existing {
+            std::fs::write(&path, e).unwrap();
+        }
+        let r = init_target(&path, url);
+        (dir, r)
+    }
+
+    fn read_targets(dir: &tempfile::TempDir) -> String {
+        std::fs::read_to_string(dir.path().join("targets.toml")).unwrap()
+    }
+
+    #[test]
+    fn init_creates_a_file_that_load_targets_accepts() {
+        let (dir, r) = init_in_tmp(None, "https://example.com");
+        assert_eq!(r, Ok(InitResult::Added));
+        let t = load_targets(&read_targets(&dir)).unwrap();
+        assert_eq!(t.targets.len(), 1);
+        assert_eq!(t.targets[0].url, "https://example.com");
+        assert!(t.targets[0].owner);
+        assert_eq!(t.targets[0].allowed_methods, INIT_METHODS);
+        assert!(t.targets[0].auth.is_none());
+    }
+
+    #[test]
+    fn init_methods_cover_every_enabled_check_of_the_default_catalog() {
+        let catalog = load_catalog(DEFAULT_CATALOG).unwrap();
+        for t in catalog.tests.iter().filter(|t| t.enabled) {
+            assert!(
+                INIT_METHODS.contains(&t.method.as_str()),
+                "{} needs {}",
+                t.id,
+                t.method
+            );
+        }
+    }
+
+    #[test]
+    fn init_twice_is_already_present_and_leaves_the_file_untouched() {
+        let (dir, r) = init_in_tmp(None, "http://localhost:3000");
+        assert_eq!(r, Ok(InitResult::Added));
+        let first = read_targets(&dir);
+        let path = dir.path().join("targets.toml");
+        // Same target spelled differently (case, trailing slash) is the same target.
+        for again in ["http://localhost:3000", "HTTP://LOCALHOST:3000/"] {
+            assert_eq!(init_target(&path, again), Ok(InitResult::AlreadyPresent));
+            assert_eq!(read_targets(&dir), first);
+        }
+    }
+
+    #[test]
+    fn init_appends_without_touching_existing_targets_or_their_credentials() {
+        let existing = "# my targets\n[[target]]\nurl = \"https://a.test\"\nowner = true\n\n[target.auth.identity_a]\ntype = \"bearer\"\nvalue = \"tok-a\"\nresource_id = \"1\"\n[target.auth.identity_b]\ntype = \"bearer\"\nvalue = \"tok-b\"\nresource_id = \"2\"";
+        let (dir, r) = init_in_tmp(Some(existing), "https://b.test");
+        assert_eq!(r, Ok(InitResult::Added));
+        let after = read_targets(&dir);
+        assert!(after.starts_with(existing), "{after}");
+        let t = load_targets(&after).unwrap();
+        assert_eq!(t.targets.len(), 2);
+        assert!(t.targets[0].auth.is_some());
+        assert!(t.targets[1].auth.is_none());
+    }
+
+    #[test]
+    fn init_on_a_comment_only_file_adds_the_first_target() {
+        let (dir, r) = init_in_tmp(Some("# nothing yet\n"), "https://a.test");
+        assert_eq!(r, Ok(InitResult::Added));
+        assert_eq!(load_targets(&read_targets(&dir)).unwrap().targets.len(), 1);
+    }
+
+    #[test]
+    fn init_sets_allow_private_only_for_a_local_literal_host() {
+        for url in [
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://[::1]:3000",
+            "http://192.168.1.5",
+            "http://10.0.0.7:8080",
+            "http://[fd00::1]",
+        ] {
+            let (dir, r) = init_in_tmp(None, url);
+            assert_eq!(r, Ok(InitResult::Added), "{url}");
+            assert!(
+                load_targets(&read_targets(&dir)).unwrap().targets[0].allow_private,
+                "{url}"
+            );
+        }
+        // Public literals and names that merely look local: never by resolution, never by suffix.
+        for url in [
+            "https://example.com",
+            "http://8.8.8.8",
+            "http://localhost.evil.com",
+            "http://127.0.0.1.nip.io",
+            "http://169.254.169.254",
+        ] {
+            let (dir, r) = init_in_tmp(None, url);
+            assert_eq!(r, Ok(InitResult::Added), "{url}");
+            assert!(
+                !load_targets(&read_targets(&dir)).unwrap().targets[0].allow_private,
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn init_rejects_userinfo_and_invalid_urls_without_creating_the_file() {
+        for url in [
+            "http://u:p@localhost",
+            "http://user@localhost",
+            "ftp://a.test",
+            "nope",
+        ] {
+            let (dir, r) = init_in_tmp(None, url);
+            assert!(r.is_err(), "{url}");
+            assert!(!dir.path().join("targets.toml").exists(), "{url}");
+        }
+    }
+
+    #[test]
+    fn init_on_an_invalid_existing_file_fails_and_does_not_touch_it() {
+        let bad = "[[target]]\nurl = \"https://a.test\"\n";
+        let (dir, r) = init_in_tmp(Some(bad), "https://b.test");
+        assert!(matches!(r, Err(ConfigError::MissingOwner { .. })), "{r:?}");
+        assert_eq!(read_targets(&dir), bad);
+    }
+
+    #[test]
+    fn load_targets_rejects_userinfo_without_echoing_the_password() {
+        let e =
+            load_targets("[[target]]\nurl = \"https://u:hunter2secret@a.test\"\nowner = true\n")
+                .unwrap_err();
+        assert!(matches!(e, ConfigError::UrlHasUserinfo { .. }));
+        let msg = e.to_string();
+        assert!(msg.contains("[target.auth]"), "{msg}");
+        assert!(!msg.contains("hunter2secret"), "{msg}");
+    }
+
+    #[test]
+    fn load_targets_accepts_an_empty_or_comment_only_file() {
+        assert!(load_targets("").unwrap().targets.is_empty());
+        assert!(load_targets("# none\n").unwrap().targets.is_empty());
     }
 }

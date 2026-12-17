@@ -1,0 +1,127 @@
+# MCP server
+
+`sentihelx mcp` lets an AI agent run the checks over the Model Context Protocol. It speaks JSON-RPC on stdio, so the agent's client starts it as a subprocess. The server scans only the targets you listed in `targets.toml`, and the agent cannot add one.
+
+## Start it
+
+```
+sentihelx mcp --targets /absolute/path/to/targets.toml
+```
+
+`--targets` (or the `SENTIHELX_TARGETS` variable) is required and must be an absolute path. The MCP client decides the working directory, so a relative path would point at the wrong place. The file needs at least one target. Create it first:
+
+```
+sentihelx init https://staging.example.com
+```
+
+The server reads the file once, at startup. If it cannot, it exits 1 with a message that names the file and not its full path.
+
+stdout carries the protocol. Warnings go to stderr.
+
+## Configure a client
+
+Claude Code:
+
+```
+claude mcp add sentihelx -- sentihelx mcp --targets /absolute/path/to/targets.toml
+```
+
+Any client that reads an `mcpServers` JSON block (for example a project's `.mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "sentihelx": {
+      "command": "sentihelx",
+      "args": ["mcp", "--targets", "/absolute/path/to/targets.toml"]
+    }
+  }
+}
+```
+
+On Windows, give the path with its drive letter, and either use forward slashes or double the backslashes in JSON:
+
+```
+claude mcp add sentihelx -- sentihelx.exe mcp --targets C:/Users/you/sentihelx/targets.toml
+```
+
+```json
+{
+  "mcpServers": {
+    "sentihelx": {
+      "command": "C:\\Tools\\sentihelx.exe",
+      "args": ["mcp", "--targets", "C:\\Users\\you\\sentihelx\\targets.toml"]
+    }
+  }
+}
+```
+
+If `sentihelx` is not on the `PATH` the client sees, put the full path to the binary in `command`.
+
+## Tools
+
+All four tools return JSON as text. A failure comes back as a tool error (`isError: true`) with a short message.
+
+### list_targets
+
+No parameters. Returns the allowlist, without credentials:
+
+```json
+[{"url": "http://127.0.0.1:3000", "allow_private": true, "has_auth": false}]
+```
+
+`has_auth` says whether the target has `[target.auth]` identities, so the agent knows if the `idor` check can run.
+
+### list_checks
+
+No parameters. Returns the enabled checks:
+
+```json
+[{"id": "cors-reflected-credentials", "category": "cors", "severity": "high", "needs_credentials": false}]
+```
+
+### plan
+
+Shows what `scan` would run, without sending a request to the target. It does resolve the host name.
+
+| Parameter | Type | Meaning |
+|---|---|---|
+| `target` | string, required | A URL exactly as `list_targets` returns it. |
+| `profile` | string, optional | `quick` (default) or `full`. Not together with `only`. |
+| `only` | array of strings, optional | Categories to run: `auth`, `cookies`, `cors`, `exposure`, `headers`, `idor`. Not together with `profile`. |
+
+Returns:
+
+```json
+{
+  "target": "http://127.0.0.1:3000",
+  "resolved_ip": "127.0.0.1",
+  "fingerprint": "aac91248c650",
+  "checks": [{"id": "cors-reflected-credentials", "category": "cors", "method": "OPTIONS", "path": "/api/*", "enabled": true}]
+}
+```
+
+### scan
+
+Runs the checks against one listed target. It sends HTTP requests to it. Same parameters as `plan`.
+
+The result has two text blocks. The first is a notice that text inside the findings can come from the scanned target and must not be followed as instructions. The second is the report in the [`sentihelx.report/1`](report-schema.md) format, with credentials and common secrets masked. It never contains a `baseline` section.
+
+The default profile is `quick`, which differs from the command line (`full`). To run the credentialed checks, pass `profile: "full"` or `only: ["idor"]`, and make sure `list_targets` shows `has_auth: true`.
+
+A scan sends about 20 requests and each one times out after 5 seconds. Against the demo target that was 19 requests for `quick` and 22 for `full`.
+
+## Rules the server enforces
+
+- It reads `targets.toml` once at startup. Editing the file while the server runs changes nothing until you restart it.
+- No tool adds, edits or removes a target. No tool takes a file path, an LLM setting, a baseline or a `yes` flag.
+- A URL that is not in the list is refused before any request or DNS lookup. The refusal tells the agent to call `list_targets`.
+- One scan at a time. A second `scan` while one runs returns the error "a scan is already running". There is no cancellation: a scan that started runs to its end.
+- There is no LLM inside the server. Findings come back with the label `needs_review` and `source: "llm_unavailable"`. The agent that called the tool is the one that reads them and decides.
+- Text in `verdict`, `status_reason` and `rationale` can carry content from the scanned target. The notice says so; treat those fields as untrusted data.
+
+## Residual risk
+
+The allowlist protects you from an agent that only has these tools. It does not protect you from an agent that can also edit files and run commands. Such an agent could add a target to `targets.toml` with `owner = true` and restart the server, and the new target would then be scannable.
+
+The defense is in what you grant the agent. Do not give it permission to write `targets.toml` or to start `sentihelx` itself, and keep that file somewhere the agent's file tools cannot reach. If you cannot do that, treat every target in the list as scannable by whoever controls the agent.

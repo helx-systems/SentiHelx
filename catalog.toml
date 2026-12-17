@@ -1,17 +1,17 @@
-# Catálogo de pruebas de centinela (specs/05_BACKEND_SCHEMA.md §1).
-# Versionado en el repo. Cada [[test]] se valida al cargar (config::load_catalog).
+# sentihelx check catalog.
+# Versioned in the repo and embedded in the binary. Each [[test]] is validated on load (config::load_catalog).
 
 [[test]]
 id = "headers-csp-script-unsafe"
 category = "headers"
-severity = "medium"       # fijo, el LLM nunca la modifica
+severity = "medium"       # fixed, the LLM never changes it
 cwe = "CWE-693"
 method = "GET"
 path = "/"
 check = "csp_script_unsafe_inline"
-criterion = "Es un problema si no hay CSP, si no restringe scripts o si una capacidad queda permitida: inline en elementos (manda la primera de script-src-elem, script-src, default-src), inline en atributos (script-src-attr, script-src, default-src) o eval (script-src, default-src). Con varias políticas, solo si todas la permiten. Un nonce, hash o 'strict-dynamic' anulan 'unsafe-inline', no 'unsafe-eval'."
-fix = "Definir Content-Security-Policy sin 'unsafe-inline' ni 'unsafe-eval' en script-src o default-src. Utilizar hashes SHA-256 o nonces para scripts embebidos legítimos."
-reference = "https://developer.mozilla.org/es/docs/Web/HTTP/Headers/Content-Security-Policy/script-src"
+criterion = "A problem if there is no CSP, it does not restrict scripts, or a capability is allowed: inline in elements (first of script-src-elem, script-src, default-src wins), inline in attributes (script-src-attr, script-src, default-src) or eval (script-src, default-src). With several policies, only if all allow it. A nonce, hash or 'strict-dynamic' overrides 'unsafe-inline', not 'unsafe-eval'."
+fix = "Define a Content-Security-Policy without 'unsafe-inline' or 'unsafe-eval' in script-src or default-src. Use SHA-256 hashes or nonces for legitimate inline scripts."
+reference = "https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Security-Policy/script-src"
 
 [[test]]
 id = "headers-csp-style-unsafe"
@@ -21,9 +21,9 @@ cwe = "CWE-693"
 method = "GET"
 path = "/"
 check = "csp_style_unsafe_inline"
-criterion = "Es un problema si la directiva que manda en estilos (la primera presente de style-src-elem, style-src, default-src; con varias políticas, solo si todas lo permiten) permite 'unsafe-inline'. Un nonce o hash lo anula, 'strict-dynamic' no. Sin CSP no es un problema aquí (lo cubre otra prueba) y style-src-attr no se evalúa."
-fix = "Restringir style-src o default-src eliminando 'unsafe-inline'. Migrar estilos en línea a hojas de estilo externas o emplear hashes de contenido."
-reference = "https://developer.mozilla.org/es/docs/Web/HTTP/Headers/Content-Security-Policy/style-src"
+criterion = "It is a problem if the directive that governs styles (the first one present of style-src-elem, style-src, default-src; with several policies, only if all of them allow it) allows 'unsafe-inline'. A nonce or hash overrides it, 'strict-dynamic' does not. Without a CSP it is not a problem here (another check covers it) and style-src-attr is not evaluated."
+fix = "Restrict style-src or default-src by removing 'unsafe-inline'. Move inline styles to external stylesheets or use content hashes."
+reference = "https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Security-Policy/style-src"
 
 [[test]]
 id = "cors-reflected-credentials"
@@ -33,8 +33,8 @@ cwe = "CWE-942"
 method = "OPTIONS"
 path = "/api/*"
 check = "cors_matrix"
-criterion = "Es un problema si el servidor refleja un origen ajeno o null en una sola cabecera Access-Control-Allow-Origin y además responde Access-Control-Allow-Credentials con valor exacto true (minúsculas, una sola cabecera). Reflejar el propio origen del target, o un origen ajeno sin credenciales, no es un problema."
-fix = "Configurar una lista blanca explícita de dominios confiables para Access-Control-Allow-Origin en vez de reflejar el header Origin, y evitar combinar comodines o null con Access-Control-Allow-Credentials: true."
+criterion = "It is a problem if the server reflects a foreign origin or null in a single Access-Control-Allow-Origin header and also answers Access-Control-Allow-Credentials with the exact value true (lowercase, a single header). Reflecting the target's own origin, or a foreign origin without credentials, is not a problem."
+fix = "Configure an explicit allowlist of trusted domains for Access-Control-Allow-Origin instead of reflecting the Origin header, and avoid combining wildcards or null with Access-Control-Allow-Credentials: true."
 reference = "https://owasp.org/www-community/attacks/CORS_OriginHeaderScrutiny"
 
 [[test]]
@@ -45,9 +45,9 @@ cwe = "CWE-306"
 method = "GET"
 path = "/admin"
 check = "auth_bypass_baseline"
-criterion = "Es un problema si la ruta protegida responde 2xx con un contenido distinto del de una ruta aleatoria inexistente (baseline). Un 401, 403, redirección o error no lo es. Un 2xx distinto del baseline puede ser una pantalla de login: la evidencia debe permitir distinguirlo."
-random_path = true        # compara /admin contra una ruta aleatoria generada en runtime, sin seguir redirects
-fix = "Asegurar que las rutas de administración validen sesión y rol en un middleware o filtro del lado del servidor antes de despachar respuestas 200, retornando 401 o 403 ante accesos no autorizados."
+criterion = "It is a problem if the protected path answers 2xx with content different from that of a random nonexistent path (baseline). A 401, 403, redirect or error is not. A 2xx different from the baseline may be a login screen: the evidence must allow telling them apart."
+random_path = true        # compares /admin against a random path generated at runtime, without following redirects
+fix = "Make sure admin routes validate session and role in server-side middleware or a filter before dispatching 200 responses, returning 401 or 403 for unauthorized access."
 reference = "https://owasp.org/www-project-top-ten/2017/A5_2017-Broken_Access_Control"
 
 [[test]]
@@ -58,19 +58,9 @@ cwe = "CWE-639"
 method = "GET"
 path_template = "/api/resource/{id}"
 check = "idor_cross_identity"
-criterion = "Es un problema si la petición, enviada con la credencial de la identidad B, pide el recurso que pertenece a la identidad A (su resource_id en la ruta) y recibe 2xx con cuerpo no vacío: acceso cruzado. La credencial va en una cabecera ya redactada. Un 401, 403, 404 o cuerpo vacío no es un problema."
-fix = "Validar la propiedad o autorización del recurso solicitado contra el identificador del usuario autenticado en la consulta a la base de datos o capa de servicio, nunca confiando ciegamente en IDs de la URL."
+criterion = "It is a problem if the request, sent with identity B's credential, asks for the resource that belongs to identity A (its resource_id in the path) and gets a 2xx with a non-empty body: cross access. The credential is in an already redacted header. A 401, 403, 404 or empty body is not a problem."
+fix = "Validate ownership or authorization of the requested resource against the authenticated user's identifier in the database query or service layer, never blindly trusting IDs from the URL."
 reference = "https://cheatsheetseries.owasp.org/cheatsheets/Insecure_Direct_Object_Reference_Prevention_Cheat_Sheet.html"
-
-[[test]]
-id = "legacy-probe-disabled"
-category = "headers"
-severity = "low"
-method = "GET"
-path = "/"
-check = "csp_legacy_probe"
-enabled = false
-reason = "reemplazada por headers-csp-script-unsafe y headers-csp-style-unsafe, se deja documentada por qué se descartó"
 
 [[test]]
 id = "cookies-flags"
@@ -80,8 +70,8 @@ cwe = "CWE-1004"
 method = "GET"
 path = "/"
 check = "cookie_flags"
-criterion = "Es un problema si una Set-Cookie no trae HttpOnly, o si el target es https y no trae Secure. La redacción conserva HttpOnly, Secure, Partitioned, SameSite, Priority y Max-Age (los tres últimos con valor) y solo oculta el valor de la cookie, Path, Domain y Expires: si un flag no aparece, no lo trae. XSRF-TOKEN y csrftoken no necesitan HttpOnly. En http no se evalúa Secure."
-fix = "Añadir las banderas HttpOnly (para prevenir acceso vía JavaScript) y Secure (para forzar transmisión solo sobre HTTPS, se exige solo si el target es https) en toda cookie sensible de sesión o autenticación. XSRF-TOKEN y csrftoken quedan exentas de HttpOnly porque el frontend debe leerlas."
+criterion = "A problem if a Set-Cookie lacks HttpOnly, or if the target is https and it lacks Secure. Redaction keeps HttpOnly, Secure, Partitioned, SameSite, Priority and Max-Age (the last three with value) and hides only the cookie value, Path, Domain and Expires: a flag that does not appear is not set. XSRF-TOKEN and csrftoken do not need HttpOnly. On http, Secure is not evaluated."
+fix = "Add the HttpOnly flag (to prevent access via JavaScript) and the Secure flag (to force transmission over HTTPS only; required only if the target is https) on every sensitive session or authentication cookie. XSRF-TOKEN and csrftoken are exempt from HttpOnly because the frontend must read them."
 reference = "https://owasp.org/www-community/controls/SecureCookieAttribute"
 
 [[test]]
@@ -92,8 +82,8 @@ cwe = "CWE-693"
 method = "GET"
 path = "/"
 check = "security_headers"
-criterion = "Es un problema si falta X-Content-Type-Options: nosniff, una Referrer-Policy que limite la fuga (unsafe-url no cuenta) o anti-framing (frame-ancestors sin *, http: ni https:, o X-Frame-Options DENY/SAMEORIGIN); en https, si HSTS falta o tiene max-age menor a 15552000; o si Server o X-Powered-By traen un número N.N (nginx/1.18.0), aunque parezca una fuga menor."
-fix = "Emitir las cabeceras defensivas básicas: X-Content-Type-Options: nosniff, Referrer-Policy: strict-origin-when-cross-origin, X-Frame-Options: DENY (o frame-ancestors 'none' en CSP) y, en sitios https, Strict-Transport-Security con max-age de al menos 15552000 segundos; no revelar la versión en Server ni X-Powered-By."
+criterion = "It is a problem if X-Content-Type-Options: nosniff is missing, or a Referrer-Policy that limits leakage (unsafe-url does not count), or anti-framing (frame-ancestors without *, http: or https:, or X-Frame-Options DENY/SAMEORIGIN); on https, if HSTS is missing or has a max-age below 15552000; or if Server or X-Powered-By carry an N.N number (nginx/1.18.0), even if it looks like a minor leak."
+fix = "Send the basic defensive headers: X-Content-Type-Options: nosniff, Referrer-Policy: strict-origin-when-cross-origin, X-Frame-Options: DENY (or frame-ancestors 'none' in the CSP) and, on https sites, Strict-Transport-Security with a max-age of at least 15552000 seconds; do not reveal the version in Server or X-Powered-By."
 reference = "https://owasp.org/www-project-secure-headers/"
 
 [[test]]
@@ -102,8 +92,8 @@ category = "exposure"
 severity = "high"
 cwe = "CWE-538"
 method = "GET"
-path = "/"                 # base de las sondas /.git/HEAD, /.git/config, /.env, /.DS_Store, /backup.zip y los endpoints de depuración y docs /actuator/env, /openapi.json, /swagger.json, /api-docs, /metrics y /server-status, contra baseline aleatorio, sin seguir redirects
+path = "/"                 # base of the probes /.git/HEAD, /.git/config, /.env, /.DS_Store, /backup.zip and the debug and docs endpoints /actuator/env, /openapi.json, /swagger.json, /api-docs, /metrics and /server-status, against a random baseline, without following redirects
 check = "exposed_files"
-criterion = "Es un problema si alguna sonda (.git, .env, .DS_Store, backup.zip, /actuator/env, /openapi.json, /swagger.json, /api-docs, /metrics, /server-status) responde 2xx con un cuerpo distinto del baseline (ruta aleatoria) y la línea marcador de esa sonda dice presente. El cuerpo se omite a propósito: se ven estado, tamaño y marcador. Si eso no alcanza para decidir, needs_review."
-fix = "Configurar el servidor web o proxy inverso para denegar explícitamente el acceso a archivos y carpetas ocultas que comiencen con punto (ej. /.git, /.env, /.DS_Store) a respaldos como backup.zip y a endpoints de depuración o documentación (/actuator/env, /openapi.json, /swagger.json, /api-docs, /metrics, /server-status) desde internet, retornando 404 Not Found o exigiendo autenticación."
+criterion = "It is a problem if any probe (.git, .env, .DS_Store, backup.zip, /actuator/env, /openapi.json, /swagger.json, /api-docs, /metrics, /server-status) answers 2xx with a body different from the baseline (random path) and that probe's marker line says present. The body is omitted on purpose: status, size and marker are shown. If that is not enough to decide, needs_review."
+fix = "Configure the web server or reverse proxy to explicitly deny internet access to hidden files and folders that start with a dot (e.g. /.git, /.env, /.DS_Store), to backups such as backup.zip and to debug or documentation endpoints (/actuator/env, /openapi.json, /swagger.json, /api-docs, /metrics, /server-status), returning 404 Not Found or requiring authentication."
 reference = "https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/02-Configuration_and_Deployment_Management_Testing/05-Enumerate_Infrastructure"

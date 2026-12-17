@@ -1,10 +1,18 @@
+//! stdout is reserved for data the user asked for explicitly: the report (`--report -`), the `eval` result and the
+//! `checks` table, all through `write_stdout`. The MCP server speaks JSON-RPC on it. Everything else
+//! (plan, progress, prompts, hints) goes to stderr.
+#![deny(clippy::print_stdout)]
+
 mod baseline;
 mod config;
 mod eval;
 mod llm;
+#[cfg(feature = "mcp")]
+mod mcp;
 mod redact;
 mod report;
 mod runner;
+mod scan;
 mod settings;
 mod triage;
 mod types;
@@ -28,8 +36,6 @@ pub(crate) fn is_interrupted() -> bool {
 }
 
 use clap::{Args, Parser, Subcommand};
-use time::format_description::well_known::Rfc3339;
-use time::OffsetDateTime;
 
 use crate::baseline::Baseline;
 use crate::config::{Catalog, Target};
@@ -44,10 +50,10 @@ use crate::types::{Finding, Label, Severity, Source, Status, Verdict};
 
 const LLM_TIMEOUT: Duration = Duration::from_secs(50);
 
-/// Los tests de integración acortan el timeout; en release es siempre 50 s.
+/// Integration tests shorten the timeout; in release it is always 50 s.
 fn llm_timeout() -> Duration {
     #[cfg(debug_assertions)]
-    if let Some(ms) = std::env::var("CENTINELA_TEST_LLM_TIMEOUT_MS")
+    if let Some(ms) = std::env::var("SENTIHELX_TEST_LLM_TIMEOUT_MS")
         .ok()
         .and_then(|v| v.parse().ok())
     {
@@ -59,14 +65,17 @@ const EXIT_CONFIG: u8 = 1;
 const EXIT_DECLINED: u8 = 2;
 const EXIT_FINDINGS: u8 = 4;
 const EXIT_INCOMPLETE: u8 = 5;
-/// Ctrl+C: 128 + SIGINT. La escritura atómica del reporte garantiza que no queda uno parcial.
+/// Ctrl+C: 128 + SIGINT. The atomic report write guarantees no partial report is left behind.
 const EXIT_INTERRUPTED: i32 = 130;
 
 #[derive(Parser)]
 #[command(
-    name = "centinela",
+    name = "sentihelx",
+    bin_name = "sentihelx",
     version,
-    about = "Escáner de seguridad local con triaje LLM"
+    about = "Local security scanner for targets you own",
+    arg_required_else_help = true,
+    after_help = "Examples:\n  sentihelx init http://127.0.0.1:3000\n  sentihelx scan http://127.0.0.1:3000\n  sentihelx scan https://staging.example.com --profile quick --format json"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -75,20 +84,55 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Corre el catálogo contra un target autorizado y genera el reporte
+    /// Run the checks against a target you own and write the report
     Scan(ScanArgs),
-    /// Mide precisión/recall del triaje contra el fixture expected.toml (no valida targets.toml)
+    /// Add a target you own to targets.toml (asks you to confirm ownership)
+    Init(InitArgs),
+    /// List the checks, their category and severity
+    Checks(ChecksArgs),
+    /// Measure triage precision/recall against the expected.toml fixture (does not validate targets.toml)
+    #[command(hide = true)]
     Eval(EvalArgs),
+    /// Serve the checks to an AI agent over MCP (stdio); it only scans the targets in targets.toml
+    #[cfg(feature = "mcp")]
+    Mcp(McpArgs),
+}
+
+#[cfg(feature = "mcp")]
+#[derive(Args)]
+struct McpArgs {
+    /// Absolute path to targets.toml (or env SENTIHELX_TARGETS); read once at startup
+    #[arg(long, env = "SENTIHELX_TARGETS")]
+    targets: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct InitArgs {
+    /// Target URL, e.g. http://127.0.0.1:3000
+    url: String,
+    /// Defaults to `targets.toml` (or env SENTIHELX_TARGETS)
+    #[arg(long, hide = true)]
+    targets: Option<PathBuf>,
+    /// Confirm ownership without a prompt (required when there is no terminal)
+    #[arg(long)]
+    i_own_this: bool,
+}
+
+#[derive(Args)]
+struct ChecksArgs {
+    /// Defaults to the catalog embedded in the binary (or env SENTIHELX_CATALOG)
+    #[arg(long, hide = true)]
+    catalog: Option<PathBuf>,
 }
 
 #[derive(Args)]
 struct EvalArgs {
     #[arg(long, default_value = "expected.toml")]
     expected: PathBuf,
-    /// Catálogo del que salen los criterios (mismo default que `scan`: `catalog.toml`, env CENTINELA_CATALOG o [paths])
+    /// Catalog the criteria come from (same default as `scan`: the embedded one, env SENTIHELX_CATALOG or [paths])
     #[arg(long)]
     catalog: Option<PathBuf>,
-    /// Además de stdout, escribe el reporte (atómico) en esta ruta
+    /// Besides stdout, write the report (atomically) to this path
     #[arg(long)]
     out: Option<PathBuf>,
     #[command(flatten)]
@@ -124,65 +168,78 @@ enum Format {
 impl Format {
     fn default_report(self) -> &'static str {
         match self {
-            Format::Md => "reporte.md",
-            Format::Json => "reporte.json",
-            Format::Sarif => "reporte.sarif",
+            Format::Md => "sentihelx-report.md",
+            Format::Json => "sentihelx-report.json",
+            Format::Sarif => "sentihelx-report.sarif",
         }
     }
 }
 
 #[derive(Args)]
 struct ScanArgs {
-    /// URL del target (debe estar en targets.toml con owner = true)
-    #[arg(long)]
-    target: String,
-    /// Imprime el plan y sale sin mandar ningún request
+    /// Target URL, e.g. http://127.0.0.1:3000 (if it is not in targets.toml you are asked to add it)
+    #[arg(
+        value_name = "URL",
+        required_unless_present = "target",
+        conflicts_with = "target"
+    )]
+    url: Option<String>,
+    /// Alias of the positional URL
+    #[arg(long, hide = true)]
+    target: Option<String>,
+    /// quick: headers, cors, cookies and exposure, no credentials. full: every enabled check
+    #[arg(long, value_enum, default_value = "full")]
+    profile: scan::Profile,
+    /// Run only these categories, comma-separated (see `sentihelx checks`)
+    #[arg(long, value_delimiter = ',', conflicts_with = "profile")]
+    only: Option<Vec<String>>,
+    /// Print the plan and exit without sending any request
     #[arg(long)]
     dry_run: bool,
-    /// Salta la confirmación interactiva
+    /// Skip the confirmation before sending requests (never adds a target to targets.toml)
     #[arg(long)]
     yes: bool,
-    /// Por defecto `targets.toml` (o env CENTINELA_TARGETS, o [paths] de centinela.toml)
-    #[arg(long)]
+    /// Defaults to `targets.toml` (or env SENTIHELX_TARGETS, or [paths] in sentihelx.toml)
+    #[arg(long, hide = true)]
     targets: Option<PathBuf>,
-    /// Por defecto `catalog.toml` (o env CENTINELA_CATALOG, o [paths])
-    #[arg(long)]
+    /// Defaults to the catalog embedded in the binary (or env SENTIHELX_CATALOG, or [paths])
+    #[arg(long, hide = true)]
     catalog: Option<PathBuf>,
-    /// Por defecto `reporte.md`, `reporte.json` o `reporte.sarif` según --format (o env CENTINELA_REPORT, o [paths])
+    /// Defaults to `sentihelx-report.md`, `sentihelx-report.json` or `sentihelx-report.sarif` depending on --format (or env SENTIHELX_REPORT, or [paths]); `-` writes the report to stdout and creates no file
     #[arg(long)]
     report: Option<PathBuf>,
-    /// Formato del reporte: md (humanos), json o sarif 2.1.0 (CI)
+    /// Report format: md (humans), json or sarif 2.1.0 (CI)
     #[arg(long, value_enum, default_value = "md")]
     format: Format,
-    /// Compara con un reporte JSON anterior (centinela.report/1) del mismo target
+    /// Compare with a previous JSON report (sentihelx.report/1) of the same target
     #[arg(long)]
     baseline: Option<PathBuf>,
     #[command(flatten)]
     llm: LlmArgs,
-    /// Código de salida 4 si hay hallazgos (o 5 si hay pruebas incompletas) con severidad >= umbral
+    /// Exit code 4 if there are findings (or 5 if checks are incomplete) with severity >= threshold
     #[arg(long, value_enum)]
     fail_on: Option<FailOnSeverity>,
-    /// Con --fail-on, permite que un veredicto likely_fp del LLM descarte el hallazgo del fallo de CI
-    #[arg(long, requires = "fail_on")]
+    /// With --fail-on, let an LLM likely_fp verdict drop the finding from the CI failure
+    #[arg(long, requires = "fail_on", hide = true)]
     trust_llm_fp: bool,
 }
 
-/// Selección de backend LLM compartida por `scan` y `eval`. Precedencia: flag > env > centinela.toml.
+/// LLM backend selection shared by `scan` and `eval`. Precedence: flag > env > sentihelx.toml.
 #[derive(Args)]
 struct LlmArgs {
-    /// Preset de solo texto (sin herramientas): `claude` u `ollama:<modelo>` (env CENTINELA_LLM)
+    /// Text-only preset (no tools): `claude` or `ollama:<model>` (env SENTIHELX_LLM)
     #[arg(long = "llm", conflicts_with_all = ["llm_cmd", "llm_url", "llm_model"])]
     preset: Option<String>,
-    /// Comando del LLM (prompt por stdin, respuesta por stdout), p. ej. `claude -p` (env CENTINELA_LLM_CMD)
-    #[arg(long, conflicts_with_all = ["llm_url", "llm_model"])]
+    /// LLM command (prompt on stdin, answer on stdout), e.g. `claude -p` (env SENTIHELX_LLM_CMD)
+    #[arg(long, conflicts_with_all = ["llm_url", "llm_model"], hide = true)]
     llm_cmd: Option<String>,
-    /// Endpoint compatible con OpenAI /v1/chat/completions (requiere --llm-model)
-    #[arg(long, requires = "llm_model")]
+    /// OpenAI-compatible /v1/chat/completions endpoint (requires --llm-model)
+    #[arg(long, requires = "llm_model", hide = true)]
     llm_url: Option<String>,
-    #[arg(long, requires = "llm_url")]
+    #[arg(long, requires = "llm_url", hide = true)]
     llm_model: Option<String>,
-    /// Archivo de configuración (por defecto `centinela.toml` en el cwd, si existe)
-    #[arg(long)]
+    /// Config file (defaults to `sentihelx.toml` in the cwd, if it exists)
+    #[arg(long, hide = true)]
     config: Option<PathBuf>,
 }
 
@@ -192,38 +249,43 @@ fn env_var(k: &str) -> Option<String> {
 
 fn check_env_vars() -> Result<(), CliError> {
     for k in [
-        "CENTINELA_LLM",
-        "CENTINELA_LLM_CMD",
-        "CENTINELA_LLM_KEY",
-        "CENTINELA_TARGETS",
-        "CENTINELA_CATALOG",
-        "CENTINELA_REPORT",
+        "SENTIHELX_LLM",
+        "SENTIHELX_LLM_CMD",
+        "SENTIHELX_LLM_KEY",
+        "SENTIHELX_TARGETS",
+        "SENTIHELX_CATALOG",
+        "SENTIHELX_REPORT",
     ] {
         if let Err(std::env::VarError::NotUnicode(_)) = std::env::var(k) {
             return Err(config_err(format!(
-                "la variable de entorno {k} no contiene UTF-8 válido"
+                "environment variable {k} does not contain valid UTF-8. Fix: unset it or set a UTF-8 value"
             )));
         }
     }
     Ok(())
 }
 
-/// Ruta del catálogo, compartida por `scan` y `eval`: flag > CENTINELA_CATALOG > [paths] > `catalog.toml`.
-fn catalog_path_of(flag: &Option<PathBuf>, file: &settings::FileConfig) -> PathBuf {
-    settings::resolve_path(
+/// Catalog shared by `scan` and `eval`: flag > SENTIHELX_CATALOG > [paths] > the catalog embedded in the binary.
+fn read_catalog(flag: &Option<PathBuf>, file: &settings::FileConfig) -> Result<Catalog, CliError> {
+    // Empty default: without an explicit path no file is read from the cwd.
+    let path = settings::resolve_path(
         flag.as_deref(),
-        "CENTINELA_CATALOG",
+        "SENTIHELX_CATALOG",
         &env_var,
         file.paths.as_ref().and_then(|p| p.catalog.as_deref()),
-        "catalog.toml",
-    )
-}
-
-fn read_catalog(path: &std::path::Path) -> Result<Catalog, CliError> {
-    let src = std::fs::read_to_string(path).map_err(|e| {
+        "",
+    );
+    if path.as_os_str().is_empty() {
+        return config::load_catalog(config::DEFAULT_CATALOG)
+            .map_err(|e| CliError::new(EXIT_CONFIG, format!("embedded catalog: {e}")));
+    }
+    let src = std::fs::read_to_string(&path).map_err(|e| {
         CliError::new(
             EXIT_CONFIG,
-            format!("no se pudo leer {}: {e}", path.display()),
+            format!(
+                "could not read {}: {e}. Fix: check the path given to --catalog or SENTIHELX_CATALOG",
+                path.display()
+            ),
         )
     })?;
     config::load_catalog(&src)
@@ -235,7 +297,7 @@ fn config_err(e: impl fmt::Display) -> CliError {
 }
 
 impl LlmArgs {
-    /// `None` = sin LLM configurado (no es error). La key HTTP es opcional y solo viene del entorno.
+    /// `None` = no LLM configured (not an error). The HTTP key is optional and only comes from the environment.
     fn backend(&self, file: &settings::FileConfig) -> Result<Option<Backend>, CliError> {
         let flags = settings::LlmFlags {
             preset: self.preset.as_deref(),
@@ -251,7 +313,7 @@ impl LlmArgs {
             settings::LlmChoice::Preset(cmd) => Backend::Preset(cmd),
             settings::LlmChoice::Cmd(cmd) => Backend::Cmd(cmd),
             settings::LlmChoice::Http { url, model } => {
-                let key = env_var("CENTINELA_LLM_KEY").filter(|k| !k.is_empty());
+                let key = env_var("SENTIHELX_LLM_KEY").filter(|k| !k.is_empty());
                 llm::validate_http_url_policy(&url, key.is_some()).map_err(config_err)?;
                 Backend::Http { url, model, key }
             }
@@ -259,7 +321,7 @@ impl LlmArgs {
     }
 }
 
-/// Error terminal del CLI con su código de salida.
+/// Terminal CLI error with its exit code.
 struct CliError {
     code: u8,
     msg: String,
@@ -274,19 +336,37 @@ impl CliError {
     }
 }
 
+/// The cooperative Ctrl+C handler serves the one-shot commands. The MCP server runs many scans in one process:
+/// the first SIGINT would leave `INTERRUPTED` set for good and every later scan would end `NotRun`. Without the
+/// handler the first SIGINT ends the server, which is what a client that stops it expects.
+fn installs_ctrlc_handler(command: &Command) -> bool {
+    #[cfg(feature = "mcp")]
+    if matches!(command, Command::Mcp(_)) {
+        return false;
+    }
+    let _ = command;
+    true
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    if let Err(e) = ctrlc::set_handler(|| {
-        if swap_interrupted() {
-            std::process::exit(EXIT_INTERRUPTED);
+    if installs_ctrlc_handler(&cli.command) {
+        if let Err(e) = ctrlc::set_handler(|| {
+            if swap_interrupted() {
+                std::process::exit(EXIT_INTERRUPTED);
+            }
+        }) {
+            eprintln!("error: could not install the Ctrl+C handler: {e}");
+            return ExitCode::from(EXIT_CONFIG);
         }
-    }) {
-        eprintln!("error: no se pudo instalar el manejador de Ctrl+C: {e}");
-        return ExitCode::from(EXIT_CONFIG);
     }
     let result = match cli.command {
         Command::Scan(args) => scan(&args),
+        Command::Init(args) => init(&args),
+        Command::Checks(args) => checks(&args),
         Command::Eval(args) => run_eval(&args),
+        #[cfg(feature = "mcp")]
+        Command::Mcp(args) => mcp::run(args.targets.as_deref()).map_err(config_err),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -302,7 +382,15 @@ fn main() -> ExitCode {
 }
 
 fn scan(args: &ScanArgs) -> Result<(), CliError> {
-    // La configuración se resuelve entera antes de tocar nada: un error aquí es exit 1 sin requests.
+    // The whole configuration is resolved before touching anything: an error here is exit 1 with no requests.
+    // clap guarantees exactly one of the positional URL and its `--target` alias.
+    let url = args
+        .url
+        .as_deref()
+        .or(args.target.as_deref())
+        .unwrap_or_default()
+        .trim();
+    config::validate_target_url(url).map_err(config_err)?;
     check_env_vars()?;
     let file = settings::load(args.llm.config.as_deref()).map_err(config_err)?;
     let backend = args.llm.backend(&file)?;
@@ -318,49 +406,55 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     };
     let targets_path = path_of(
         &args.targets,
-        "CENTINELA_TARGETS",
+        "SENTIHELX_TARGETS",
         from_file.and_then(|p| p.targets.as_ref()),
         "targets.toml",
     );
-    let catalog_path = catalog_path_of(&args.catalog, &file);
     let report_path = path_of(
         &args.report,
-        "CENTINELA_REPORT",
+        "SENTIHELX_REPORT",
         from_file.and_then(|p| p.report.as_ref()),
         args.format.default_report(),
     );
-    let targets_src = std::fs::read_to_string(&targets_path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            CliError::new(
+    let mut targets = match std::fs::read_to_string(&targets_path) {
+        Ok(src) => config::load_targets(&src)
+            .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?,
+        // A missing file is an empty allowlist: the same "not listed" path below applies.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => config::Targets { targets: vec![] },
+        Err(e) => {
+            return Err(CliError::new(
                 EXIT_CONFIG,
                 format!(
-                    "no existe {}: créalo (fuera de git) con un [[target]] que declare url y owner = true, o indica otra ruta con --targets",
+                    "could not read {}: {e}. Fix: check the file permissions or pass another path with --targets",
                     targets_path.display()
                 ),
-            )
-        } else {
-            CliError::new(EXIT_CONFIG, format!("no se pudo leer {}: {e}", targets_path.display()))
+            ))
         }
-    })?;
-    let targets = config::load_targets(&targets_src)
-        .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?;
-    let wanted = args.target.trim_end_matches('/');
-    let target: &Target = targets
-        .targets
-        .iter()
-        .find(|t| t.url.trim_end_matches('/') == wanted)
-        .ok_or_else(|| {
+    };
+    if scan::authorize(&targets, url).is_err() {
+        offer_to_add(&targets_path, url)?;
+        let src = std::fs::read_to_string(&targets_path).map_err(|e| {
             CliError::new(
                 EXIT_CONFIG,
-                format!(
-                    "target no autorizado en targets.toml: {}",
-                    redact::redact_urls(&args.target)
-                ),
+                format!("could not read {}: {e}", targets_path.display()),
             )
         })?;
+        targets = config::load_targets(&src)
+            .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?;
+    }
+    let target: &Target = scan::authorize(&targets, url).map_err(|_| {
+        CliError::new(
+            EXIT_CONFIG,
+            format!(
+                "{} is still not in {} after the add",
+                baseline::display_url(url),
+                targets_path.display()
+            ),
+        )
+    })?;
 
-    // El baseline se lee y valida entero antes de resolver DNS o mandar nada (y antes de escribir
-    // el reporte, que puede ser el mismo archivo).
+    // The baseline is read and validated in full before resolving DNS or sending anything (and before writing
+    // the report, which may be the same file).
     let fingerprint = config::target_fingerprint(target);
     let baseline = args
         .baseline
@@ -373,58 +467,76 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         .transpose()
         .map_err(|e: baseline::BaselineError| config_err(e))?;
 
-    let catalog = read_catalog(&catalog_path)?;
+    let catalog = read_catalog(&args.catalog, &file)?;
 
-    config::validate_path_overrides(target, &catalog)
-        .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?;
+    let filter =
+        scan::resolve_filter(&catalog, args.profile, args.only.clone()).map_err(config_err)?;
+    let scope = match &args.only {
+        Some(only) => format!("only {}", only.join(", ")),
+        None => match args.profile {
+            scan::Profile::Quick => format!("quick ({})", scan::QUICK_CATEGORIES.join(", ")),
+            scan::Profile::Full => "full (every enabled check)".to_owned(),
+        },
+    };
+    let prepared = scan::prepare(&catalog, target, &filter).map_err(|e| match e {
+        scan::ScanError::PathOverrides(e) => {
+            CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display()))
+        }
+        other => CliError::new(EXIT_CONFIG, other),
+    })?;
+    let catalog = &prepared.catalog;
 
-    let addr = runner::resolve_target(target).map_err(|e| CliError::new(EXIT_CONFIG, e))?;
-
-    print_plan(&targets_path, target, addr, &catalog, backend.as_ref());
+    print_plan(
+        &targets_path,
+        target,
+        prepared.addr,
+        catalog,
+        backend.as_ref(),
+        &scope,
+    );
     if let (Some(path), Some(b)) = (&args.baseline, &baseline) {
         print_baseline(path, b, &fingerprint);
     }
     if args.dry_run {
-        println!("--dry-run: no se mandó ningún request.");
+        eprintln!("--dry-run: no request was sent.");
         return Ok(());
     }
     confirm(args.yes)?;
 
-    let now = OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .map_err(|e| CliError::new(EXIT_CONFIG, format!("no se pudo formatear la hora: {e}")))?;
-    println!("Ejecutando {} prueba(s)...", catalog.tests.len());
+    eprintln!("Running {} check(s)...", catalog.tests.len());
     let total = catalog.tests.len();
-    let findings = runner::run(&catalog, target, addr, &now, &mut |f| {
-        print_progress(f, total);
-    });
+    let scan::Run {
+        findings,
+        generated_at: now,
+    } = scan::execute(&prepared, target, &mut |f| print_progress(f, total))
+        .map_err(|e| CliError::new(EXIT_CONFIG, e))?;
     if is_interrupted() {
         return Err(CliError::new(
             EXIT_INTERRUPTED as u8,
-            "Interrumpido por Ctrl+C",
+            "Interrupted by Ctrl+C",
         ));
     }
 
     if matches!(backend, Some(Backend::Preset(_))) {
-        println!(
-            "Aviso: preset LLM en modo solo texto (sin herramientas): la evidencia del target no puede disparar acciones."
+        eprintln!(
+            "Warning: LLM preset in text-only mode (no tools): the target's evidence cannot trigger actions."
         );
     }
     let comparison = baseline
         .as_ref()
         .map(|b| b.compare(&findings, &fingerprint));
-    #[allow(unused_mut)] // solo se muta en debug (hook de test)
+    #[allow(unused_mut)] // only mutated in debug (test hook)
     let (mut outcome, llm_failure) =
         triage_findings(&findings, backend.as_ref(), &catalog.criteria());
     if is_interrupted() {
         return Err(CliError::new(
             EXIT_INTERRUPTED as u8,
-            "Interrumpido por Ctrl+C",
+            "Interrupted by Ctrl+C",
         ));
     }
     #[cfg(debug_assertions)]
-    if std::env::var("CENTINELA_TEST_FORCE_ID_MISMATCH").as_deref() == Ok("1") {
-        outcome.verdicts.pop(); // simula un bug de merge: solo para el test de exit 3
+    if std::env::var("SENTIHELX_TEST_FORCE_ID_MISMATCH").as_deref() == Ok("1") {
+        outcome.verdicts.pop(); // simulates a merge bug: only for the exit 3 test
     }
     let degraded = llm_failure.is_some()
         || outcome
@@ -432,13 +544,15 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
             .iter()
             .any(|v| matches!(v.source, Source::Degraded(_)));
     for a in &outcome.anomalies {
-        println!("anomalía del triaje: {}", strip_ansi(a));
+        eprintln!("triage anomaly: {}", strip_ansi(a));
     }
 
     let cwes = catalog.cwes();
     let writer = AtomicFileWriter {
         path: report_path.clone(),
     };
+    // `--report -` (also via env or [paths]): the report goes to stdout and no file is created.
+    let to_stdout = report_path == Path::new("-");
     triage::publish(
         &findings,
         &outcome.verdicts,
@@ -467,22 +581,36 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
                 comparison.as_ref(),
             ),
         },
-        &|content| writer.write_report(content),
+        &|content| {
+            if to_stdout {
+                write_stdout(content)
+            } else {
+                writer.write_report(content)
+            }
+        },
     )
     .map_err(|e| CliError::new(e.exit_code() as u8, e))?;
 
-    if degraded {
-        let why = llm_failure.unwrap_or_else(|| "veredictos fuera de esquema o ausentes".into());
-        println!(
-            "ADVERTENCIA: triaje degradado ({}). Los hallazgos ejecutados quedan en needs_review hasta revisarlos a mano.",
+    if backend.is_none() {
+        eprintln!(
+            "No LLM configured: findings stay as needs_review. Add --llm claude or --llm ollama:<model> to label them."
+        );
+    } else if degraded {
+        let why = llm_failure.unwrap_or_else(|| "verdicts out of schema or missing".into());
+        eprintln!(
+            "Warning: triage degraded ({}). Executed findings stay in needs_review until reviewed by hand.",
             strip_ansi(&why)
         );
     }
-    println!("{}", summary(&findings, &outcome.verdicts));
+    eprintln!("{}", summary(&findings, &outcome.verdicts));
     if let Some(c) = &comparison {
-        println!("{}", c.summary());
+        eprintln!("{}", c.summary());
     }
-    println!("Reporte: {}", report_path.display());
+    if to_stdout {
+        eprintln!("Report: written to stdout");
+    } else {
+        eprintln!("Report: {}", report_path.display());
+    }
 
     if let Some(threshold) = args.fail_on {
         let min_sev: Severity = threshold.into();
@@ -501,7 +629,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
             return Err(CliError::new(
                 EXIT_FINDINGS,
                 format!(
-                    "se encontraron hallazgos con severidad >= {}",
+                    "findings found with severity >= {}",
                     severity_text(Severity::from(threshold))
                 ),
             ));
@@ -513,9 +641,16 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
             return Err(CliError::new(
                 EXIT_INCOMPLETE,
                 format!(
-                    "el escaneo quedó incompleto para pruebas con severidad >= {}",
+                    "scan incomplete for checks with severity >= {}",
                     severity_text(Severity::from(threshold))
                 ),
+            ));
+        }
+        // A CI gate must not pass when nothing was scanned (target down, every check NotRun).
+        if !findings.iter().any(|f| matches!(f.status, Status::Ran)) {
+            return Err(CliError::new(
+                EXIT_INCOMPLETE,
+                "scan incomplete: no check ran (see the NotRun reasons above)".to_string(),
             ));
         }
     }
@@ -529,10 +664,10 @@ fn run_eval(args: &EvalArgs) -> Result<(), CliError> {
     let src = baseline::read_capped(&args.expected).map_err(|e| {
         let msg = match e {
             baseline::BaselineError::Read { path, detail } => {
-                format!("no se pudo leer {path}: {detail}")
+                format!("could not read {path}: {detail}")
             }
             baseline::BaselineError::TooLarge { path } => format!(
-                "{path} excede el tope de {} MiB",
+                "{path} exceeds the {} MiB limit",
                 baseline::MAX_BASELINE_BYTES / (1024 * 1024)
             ),
             other => other.to_string(),
@@ -545,16 +680,16 @@ fn run_eval(args: &EvalArgs) -> Result<(), CliError> {
     let backend = args.llm.backend(&file)?.ok_or_else(|| {
         CliError::new(
             EXIT_CONFIG,
-            "eval requiere un LLM: usa --llm, --llm-cmd o --llm-url con --llm-model (o [llm] en centinela.toml)",
+            "eval requires an LLM: use --llm, --llm-cmd or --llm-url with --llm-model (or [llm] in sentihelx.toml)",
         )
     })?;
-    let criteria = read_catalog(&catalog_path_of(&args.catalog, &file))?.criteria();
-    println!("LLM: {}", backend.describe());
-    println!("Evaluando el holdout con 1 llamada al LLM...");
+    let criteria = read_catalog(&args.catalog, &file)?.criteria();
+    eprintln!("LLM: {}", backend.describe());
+    eprintln!("Evaluating the holdout with 1 LLM call...");
     let evaluation =
         eval::run(&fixture, Some(&backend), &criteria, llm_timeout()).map_err(|e| match e {
             eval::EvalError::Llm(llm::LlmError::Interrupted) => {
-                CliError::new(EXIT_INTERRUPTED as u8, "Interrumpido por Ctrl+C")
+                CliError::new(EXIT_INTERRUPTED as u8, "Interrupted by Ctrl+C")
             }
             eval::EvalError::Triage(te) => CliError::new(te.exit_code() as u8, te),
             other => CliError::new(EXIT_CONFIG, other),
@@ -566,12 +701,20 @@ fn run_eval(args: &EvalArgs) -> Result<(), CliError> {
             .map_err(|e| {
                 CliError::new(
                     EXIT_CONFIG,
-                    format!("no se pudo escribir {}: {e}", path.display()),
+                    format!("could not write {}: {e}", path.display()),
                 )
             })?;
     }
-    println!("{report}");
+    write_stdout(&report)
+        .map_err(|e| CliError::new(EXIT_CONFIG, format!("could not write to stdout: {e}")))?;
     Ok(())
+}
+
+/// The only place that writes to stdout: the report (`--report -`) and the `eval` result.
+fn write_stdout(content: &str) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
+    out.write_all(content.as_bytes())?;
+    out.flush()
 }
 
 fn print_plan(
@@ -580,22 +723,24 @@ fn print_plan(
     addr: std::net::SocketAddr,
     catalog: &Catalog,
     backend: Option<&Backend>,
+    scope: &str,
 ) {
-    println!("Target: {}", baseline::display_url(&target.url));
-    println!(
-        "Autorizado por {} (owner = true); IP fijada para toda la corrida: {}",
+    eprintln!("Target: {}", baseline::display_url(&target.url));
+    eprintln!("Scope: {}", strip_ansi(scope));
+    eprintln!(
+        "Authorized by {} (owner = true); IP pinned for the whole run: {}",
         strip_ansi(&targets_path.display().to_string()),
         addr.ip()
     );
-    println!(
-        "Huella de la lista blanca: {}",
+    eprintln!(
+        "Allowlist fingerprint: {}",
         config::target_fingerprint(target)
     );
-    println!(
+    eprintln!(
         "LLM: {}",
-        backend.map_or_else(|| "ninguno".to_string(), Backend::describe)
+        backend.map_or_else(|| "none".to_string(), Backend::describe)
     );
-    println!("Pruebas:");
+    eprintln!("Checks:");
     for (i, t) in catalog.tests.iter().enumerate() {
         let shown = |t: &config::TestDef| {
             t.path
@@ -605,13 +750,13 @@ fn print_plan(
                 .to_string()
         };
         let path = strip_ansi(&shown(&runner::with_path_override(target, t)));
-        let note = if t.enabled { "" } else { " [deshabilitada]" };
+        let note = if t.enabled { "" } else { " [disabled]" };
         let over = if target.paths.contains_key(&t.id) {
-            format!(" [override de ruta; catálogo: {}]", strip_ansi(&shown(t)))
+            format!(" [path override; catalog: {}]", strip_ansi(&shown(t)))
         } else {
             String::new()
         };
-        println!(
+        eprintln!(
             "  [{}/{}] {} ({} {}){over}{note}",
             i + 1,
             catalog.tests.len(),
@@ -622,26 +767,26 @@ fn print_plan(
     }
 }
 
-/// Fecha y huella del baseline ya están validadas (RFC 3339 y 12 hexadecimales).
+/// Baseline date and fingerprint are already validated (RFC 3339 and 12 hex digits).
 fn print_baseline(path: &Path, baseline: &Baseline, fingerprint: &str) {
     match &baseline.generated_at {
-        Some(date) => println!("Baseline: {} (generado {date})", path.display()),
-        None => println!("Baseline: {}", path.display()),
+        Some(date) => eprintln!("Baseline: {} (generated {date})", path.display()),
+        None => eprintln!("Baseline: {}", path.display()),
     }
     if baseline.fingerprint != fingerprint {
-        println!(
-            "Aviso: la lista blanca cambió desde el baseline (huella del baseline {}, actual {fingerprint}).",
+        eprintln!(
+            "Warning: the allowlist changed since the baseline (baseline fingerprint {}, current {fingerprint}).",
             baseline.fingerprint
         );
     }
 }
 
-/// Rechaza salvo que stdin y stderr sean ambos terminales.
+/// Rejects unless stdin and stderr are both terminals.
 fn must_refuse(stdin_tty: bool, stderr_tty: bool) -> bool {
     !(stdin_tty && stderr_tty)
 }
 
-/// Etiqueta de progreso de una prueba `Ran` según el prefijo de su evidencia.
+/// Progress label of a `Ran` check according to its evidence prefix.
 fn progress_label(evidence: &str) -> &'static str {
     if runner::is_vulnerable(evidence) {
         "VULNERABLE"
@@ -652,35 +797,185 @@ fn progress_label(evidence: &str) -> &'static str {
     }
 }
 
-/// Sin TTY y sin --yes no se asume consentimiento.
+fn interactive() -> bool {
+    !must_refuse(
+        std::io::stdin().is_terminal(),
+        std::io::stderr().is_terminal(),
+    )
+}
+
+/// Yes/no prompt on stderr, default no. Only call it when `interactive()`.
+fn ask(prompt: &str) -> Result<bool, CliError> {
+    dialoguer::Confirm::new()
+        .with_prompt(prompt)
+        .default(false)
+        .interact()
+        .map_err(|e| {
+            CliError::new(
+                EXIT_DECLINED,
+                format!("confirmation not completed: {e}. Fix: run it again in a terminal"),
+            )
+        })
+}
+
+/// Without a TTY and without --yes, consent is not assumed.
 fn confirm(yes: bool) -> Result<(), CliError> {
     if yes {
         return Ok(());
     }
-    if must_refuse(
-        std::io::stdin().is_terminal(),
-        std::io::stderr().is_terminal(),
-    ) {
+    if !interactive() {
         return Err(CliError::new(
             EXIT_DECLINED,
-            "sin terminal interactiva y sin --yes: no se manda ningún request",
+            "no interactive terminal and no --yes: no request is sent. Fix: run it in a terminal or add --yes",
         ));
     }
-    match dialoguer::Confirm::new()
-        .with_prompt("Mandar estas pruebas al target?")
-        .default(false)
-        .interact()
-    {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(CliError::new(EXIT_DECLINED, "confirmación rechazada")),
-        Err(e) => Err(CliError::new(
-            EXIT_DECLINED,
-            format!("confirmación no completada: {e}"),
-        )),
+    if ask("Send these checks to the target?")? {
+        Ok(())
+    } else {
+        Err(CliError::new(EXIT_DECLINED, "confirmation declined"))
     }
 }
 
-/// Una línea por prueba, impresa al terminar; el flush evita que el buffer de stdout la retrase.
+/// `sentihelx init` command for `url`, with `--targets` when the file is not the default one.
+fn init_command(url: &str, targets_path: &Path) -> String {
+    let mut cmd = format!("sentihelx init {}", baseline::display_url(url));
+    if targets_path != Path::new("targets.toml") {
+        cmd.push_str(&format!(" --targets {}", targets_path.display()));
+    }
+    cmd
+}
+
+/// `url` is not in the allowlist. In a terminal the owner is asked and the target is appended to the file;
+/// otherwise nothing is written (`--yes` never adds a target). Returns Ok once the file lists it.
+fn offer_to_add(targets_path: &Path, url: &str) -> Result<(), CliError> {
+    let shown = baseline::display_url(url);
+    if !interactive() {
+        return Err(CliError::new(
+            EXIT_CONFIG,
+            format!(
+                "{shown} is not in {}. Ask the owner to run `{}` in a terminal.",
+                targets_path.display(),
+                init_command(url, targets_path)
+            ),
+        ));
+    }
+    eprintln!("{shown} is not in {}.", targets_path.display());
+    add_target(targets_path, url, false)
+}
+
+/// Ownership question (skipped by `--i-own-this`) followed by `init_target`.
+fn add_target(targets_path: &Path, url: &str, i_own_this: bool) -> Result<(), CliError> {
+    let shown = baseline::display_url(url);
+    if !i_own_this && !ask(&format!("Do you own or have permission to test {shown}?"))? {
+        return Err(CliError::new(
+            EXIT_DECLINED,
+            "ownership not confirmed: nothing was written",
+        ));
+    }
+    match config::init_target(targets_path, url)
+        .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?
+    {
+        config::InitResult::Added => {
+            eprintln!("Added {shown} to {}.", targets_path.display());
+        }
+        config::InitResult::AlreadyPresent => {
+            eprintln!("{shown} is already in {}.", targets_path.display());
+        }
+    }
+    Ok(())
+}
+
+fn init(args: &InitArgs) -> Result<(), CliError> {
+    let url = args.url.trim();
+    config::validate_target_url(url).map_err(config_err)?;
+    check_env_vars()?;
+    let targets_path = settings::resolve_path(
+        args.targets.as_deref(),
+        "SENTIHELX_TARGETS",
+        &env_var,
+        None,
+        "targets.toml",
+    );
+    // Already listed: nothing to write, so there is nothing to ask and no flag to require.
+    if config::is_listed(&targets_path, url)
+        .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?
+    {
+        eprintln!(
+            "{} is already in {}.",
+            baseline::display_url(url),
+            targets_path.display()
+        );
+        return Ok(());
+    }
+    if !args.i_own_this && !interactive() {
+        return Err(CliError::new(
+            EXIT_DECLINED,
+            "no interactive terminal: nothing was written. Fix: ask the owner of the target to run `sentihelx init <url>` in a terminal",
+        ));
+    }
+    add_target(&targets_path, url, args.i_own_this)?;
+    eprintln!("Next: sentihelx scan {}", baseline::display_url(url));
+    Ok(())
+}
+
+/// The `checks` table is data the user asked for, so it goes to stdout through `write_stdout` (like the `eval`
+/// result); the hint goes to stderr.
+fn checks(args: &ChecksArgs) -> Result<(), CliError> {
+    check_env_vars()?;
+    // Same catalog as `scan` (flag > SENTIHELX_CATALOG > [paths] > embedded). Only `[paths]` is read: the
+    // backend is never resolved here, so a discovered `[llm] cmd` is neither run nor refused.
+    let file = settings::load(None).map_err(config_err)?;
+    let catalog = read_catalog(&args.catalog, &file)?;
+    let rows: Vec<[String; 4]> = catalog
+        .tests
+        .iter()
+        .filter(|t| t.enabled)
+        .map(|t| {
+            [
+                strip_ansi(&t.id),
+                strip_ansi(&t.category),
+                severity_text(t.severity).to_owned(),
+                if runner::NEEDS_AUTH.contains(&t.check.as_str()) {
+                    "yes"
+                } else {
+                    "no"
+                }
+                .to_owned(),
+            ]
+        })
+        .collect();
+    let head = ["ID", "CATEGORY", "SEVERITY", "NEEDS CREDENTIALS"].map(String::from);
+    let width = |col: usize| {
+        std::iter::once(&head)
+            .chain(&rows)
+            .map(|r| r[col].chars().count())
+            .max()
+            .unwrap_or(0)
+    };
+    let w = [width(0), width(1), width(2)];
+    let mut table = String::new();
+    for r in std::iter::once(&head).chain(&rows) {
+        table.push_str(&format!(
+            "{:<w0$}  {:<w1$}  {:<w2$}  {}\n",
+            r[0],
+            r[1],
+            r[2],
+            r[3],
+            w0 = w[0],
+            w1 = w[1],
+            w2 = w[2]
+        ));
+    }
+    write_stdout(&table)
+        .map_err(|e| CliError::new(EXIT_CONFIG, format!("could not write to stdout: {e}")))?;
+    eprintln!(
+        "Categories: {}. Run a subset with `sentihelx scan <url> --only <category>[,<category>]` or `--profile quick`. Checks that need credentials require [target.auth] in targets.toml.",
+        scan::categories(&catalog).join(", ")
+    );
+    Ok(())
+}
+
+/// One line per check, printed when it finishes.
 fn print_progress(f: &Finding, total: usize) {
     let outcome = match &f.status {
         Status::Ran => progress_label(&f.evidence).to_owned(),
@@ -688,18 +983,17 @@ fn print_progress(f: &Finding, total: usize) {
         Status::TimedOut(r) => format!("TimedOut ({r})"),
         Status::Degraded(r) => format!("Degraded ({r})"),
     };
-    println!(
+    eprintln!(
         "[{}/{}] {}... {}",
         f.order + 1,
         total,
         strip_ansi(&f.test_id),
         strip_ansi(&outcome)
     );
-    let _ = std::io::stdout().flush();
 }
 
-/// Triaje en una llamada. Devuelve el merge y, si el LLM no se pudo usar, la causa.
-/// `merge` decide la etiqueta (transporte vs respuesta inválida).
+/// Triage in one call. Returns the merge and, if the LLM could not be used, the cause.
+/// `merge` decides the label (transport vs invalid response).
 fn triage_findings(
     findings: &[Finding],
     backend: Option<&Backend>,
@@ -711,10 +1005,10 @@ fn triage_findings(
         return (triage::merge(findings, Ok(vec![])), None);
     }
     if backend.is_some() {
-        println!("Triaje LLM (1 llamada)...");
+        eprintln!("LLM triage (1 call)...");
         if matches!(backend, Some(llm::Backend::Cmd(_))) {
-            println!(
-                "Aviso: --llm-cmd recibe evidencia del target (dato no confiable). Si el CLI tiene herramientas, invócalo en modo solo texto (p. ej. `claude -p --tools \"\"`)."
+            eprintln!(
+                "Warning: --llm-cmd receives evidence from the target (untrusted data). If the CLI has tools, run it in text-only mode (e.g. `claude -p --tools \"\"`)."
             );
         }
     }
@@ -807,19 +1101,74 @@ mod tests {
         );
     }
 
+    /// `docs/cli.md` documents the exit codes. The table must match the constants, in this order.
     #[test]
-    fn must_refuse_only_when_both_streams_are_tty() {
+    fn exit_code_table_in_the_docs_matches_the_constants() {
+        // A Windows checkout may turn the line endings into CRLF.
+        let doc = include_str!("../docs/cli.md").replace("\r\n", "\n");
+        let section = doc
+            .split("\n## Exit codes\n")
+            .nth(1)
+            .expect("docs/cli.md has no `## Exit codes` section");
+        let section = section.split("\n## ").next().unwrap_or(section);
+        // Skip the header row and the separator row.
+        let documented: Vec<(String, String)> = section
+            .lines()
+            .filter(|l| l.starts_with('|'))
+            .skip(2)
+            .map(|l| {
+                let cells: Vec<&str> = l.trim_matches('|').split('|').map(str::trim).collect();
+                assert!(cells.len() >= 3, "malformed exit code row: {l}");
+                (cells[1].to_owned(), cells[0].to_owned())
+            })
+            .collect();
+        let id_mismatch = triage::TriageError::IdMismatch {
+            missing: vec![],
+            unexpected: vec![],
+        }
+        .exit_code();
+        let expected: Vec<(String, String)> = [
+            ("ok", 0),
+            ("config", EXIT_CONFIG as i32),
+            ("declined", EXIT_DECLINED as i32),
+            ("id-mismatch", id_mismatch),
+            ("findings", EXIT_FINDINGS as i32),
+            ("incomplete", EXIT_INCOMPLETE as i32),
+            ("interrupted", EXIT_INTERRUPTED),
+        ]
+        .iter()
+        .map(|(name, code)| (name.to_string(), code.to_string()))
+        .collect();
+        assert_eq!(documented, expected);
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn only_the_mcp_server_goes_without_the_ctrl_c_handler() {
+        assert!(!installs_ctrlc_handler(&Command::Mcp(McpArgs {
+            targets: None
+        })));
+        let init = Command::Init(InitArgs {
+            url: "http://127.0.0.1:1".into(),
+            targets: None,
+            i_own_this: false,
+        });
+        assert!(installs_ctrlc_handler(&init));
+    }
+
+    #[test]
+    fn must_not_refuse_when_both_streams_are_tty() {
         assert!(!must_refuse(true, true));
     }
 
     #[test]
     fn must_refuse_when_stdin_is_not_tty() {
-        assert!(must_refuse(true, false));
+        assert!(must_refuse(false, true));
     }
 
     #[test]
     fn must_refuse_when_stderr_is_not_tty() {
-        assert!(must_refuse(false, true));
+        assert!(must_refuse(true, false));
     }
 
     #[test]
@@ -839,7 +1188,7 @@ mod tests {
 
     #[test]
     fn progress_label_defaults_to_ran_without_prefix() {
-        assert_eq!(progress_label("otra cosa"), "Ran");
+        assert_eq!(progress_label("other text"), "Ran");
     }
 
     #[test]

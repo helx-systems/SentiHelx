@@ -1,0 +1,22 @@
+# Changelog
+
+All notable changes to SentiHelx are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
+
+## [0.1.0] - 2026-12-16
+
+First public release.
+
+### Added
+
+- `sentihelx scan <url>` runs 8 passive checks against a target you own: CSP, security headers, CORS, cookie flags, exposed files, an admin-route bypass and an IDOR check that needs two identities.
+- `--profile quick|full`, `--only <categories>` and `sentihelx checks` to choose what runs.
+- `sentihelx init <url>` registers a target in `targets.toml`. SentiHelx sends requests only to targets listed there with `owner = true`.
+- Reports in Markdown, JSON and SARIF, `--report -` for stdout, `--baseline` to compare with an earlier run, and `--fail-on` for CI. The JSON schema is `sentihelx.report/1`; see `docs/report-schema.md`.
+- `tools/report-viewer.html`, a single offline page that shows a JSON report.
+- `sentihelx mcp`, an MCP server over stdio with the tools `list_targets`, `list_checks`, `plan` and `scan`. It is behind the `mcp` Cargo feature, on by default.
+- Optional LLM triage with `--llm claude` or `--llm ollama:<model>`. The LLM labels findings and never sets severity. The SHA-256 of the triage prompt is `9d10ef0c47bf0853ec59ab87274e3b59ff8d0da1795d12456e06e260f427873b`; evaluation results are comparable only between runs that print the same hash.
+- Secret masking in every report format.
+- `scripts/demo_target.py`, a local server with deliberate flaws for trying the tool.
+- Binaries for Linux x86_64, macOS (arm64 and x86_64) and Windows x86_64 on the GitHub Releases page.
+
+[0.1.0]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.1.0

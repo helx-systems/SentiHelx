@@ -1,6 +1,6 @@
-//! `centinela.toml` opcional y resolución de la configuración del operador (issue #13).
-//! Precedencia por nivel completo: flag > entorno > archivo > default. La key HTTP NO vive aquí:
-//! solo por `CENTINELA_LLM_KEY` (el archivo que la lleve se rechaza).
+//! Optional `sentihelx.toml` and operator configuration resolution.
+//! Precedence by whole level: flag > environment > file > default. The HTTP key does NOT live here:
+//! only via `SENTIHELX_LLM_KEY` (a file that carries it is rejected).
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -9,14 +9,14 @@ use serde::Deserialize;
 
 use crate::llm::{preset_command, PresetError};
 
-pub const DEFAULT_CONFIG: &str = "centinela.toml";
+pub const DEFAULT_CONFIG: &str = "sentihelx.toml";
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
     pub llm: Option<LlmSection>,
     pub paths: Option<PathsSection>,
-    /// `true` si salió del `centinela.toml` del cwd sin `--config` (no viene del archivo).
+    /// `true` if it came from the cwd's `sentihelx.toml` without `--config` (not an explicit file).
     #[serde(skip)]
     pub implicit: bool,
 }
@@ -28,7 +28,7 @@ pub struct LlmSection {
     cmd: Option<String>,
     url: Option<String>,
     model: Option<String>,
-    /// Solo existe para rechazarlo con un mensaje claro; nunca se lee su valor.
+    /// Exists only to reject it with a clear message; its value is never read.
     key: Option<toml::Value>,
 }
 
@@ -40,7 +40,7 @@ pub struct PathsSection {
     pub report: Option<PathBuf>,
 }
 
-/// Backend elegido, ya validado. `Preset` trae el comando expandido.
+/// Chosen backend, already validated. `Preset` carries the expanded command.
 #[derive(Debug, PartialEq, Eq)]
 pub enum LlmChoice {
     Preset(String),
@@ -65,29 +65,29 @@ pub enum SettingsError {
 impl fmt::Display for SettingsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Read { path, msg } => write!(f, "no se pudo leer {path}: {msg}"),
+            Self::Read { path, msg } => write!(f, "could not read {path}: {msg}"),
             Self::Toml { path, msg } => write!(f, "{path}: {msg}"),
             Self::KeyInFile => write!(
                 f,
-                "[llm] no admite `key`: la clave API va solo en la variable de entorno CENTINELA_LLM_KEY"
+                "[llm] does not accept `key`: the API key goes only in the SENTIHELX_LLM_KEY environment variable"
             ),
-            Self::Blank(what) => write!(f, "{what} está vacío"),
-            Self::UrlModelPair => write!(f, "url y model van juntos (url requiere model y al revés)"),
+            Self::Blank(what) => write!(f, "{what} is empty"),
+            Self::UrlModelPair => write!(f, "url and model go together (url requires model and vice versa)"),
             Self::Conflict => write!(
                 f,
-                "elige exactamente un backend LLM: preset, cmd, o url + model (son excluyentes)"
+                "choose exactly one LLM backend: preset, cmd, or url + model (they are mutually exclusive)"
             ),
             Self::EmptyLlmSection => write!(
                 f,
-                "[llm] sin backend: define exactamente uno de preset, cmd, o url + model"
+                "[llm] has no backend: define exactly one of preset, cmd, or url + model"
             ),
             Self::ImplicitCmd => write!(
                 f,
-                "el [llm] cmd de {DEFAULT_CONFIG} (descubierto en el directorio actual) no se ejecuta sin confirmación explícita: revisa el comando y pasa --config {DEFAULT_CONFIG}, o usa --llm-cmd"
+                "the [llm] cmd from {DEFAULT_CONFIG} (discovered in the current directory) does not run without explicit confirmation: review the command and pass --config {DEFAULT_CONFIG}, or use --llm-cmd"
             ),
             Self::ImplicitHttp => write!(
                 f,
-                "el [llm] url/model de {DEFAULT_CONFIG} (descubierto en el directorio actual) no se usa sin confirmación explícita: revisa el endpoint y pasa --config {DEFAULT_CONFIG}, o usa --llm-url/--llm-model"
+                "the [llm] url/model from {DEFAULT_CONFIG} (discovered in the current directory) is not used without explicit confirmation: review the endpoint and pass --config {DEFAULT_CONFIG}, or use --llm-url/--llm-model"
             ),
             Self::Preset(e) => write!(f, "{e}"),
         }
@@ -113,7 +113,7 @@ fn parse(src: &str, path: &str) -> Result<FileConfig, SettingsError> {
     Ok(cfg)
 }
 
-/// `explicit` (`--config`) debe existir; sin él, `centinela.toml` del cwd es opcional.
+/// `explicit` (`--config`) must exist; without it, the cwd's `sentihelx.toml` is optional.
 pub fn load(explicit: Option<&Path>) -> Result<FileConfig, SettingsError> {
     let path = explicit.unwrap_or(Path::new(DEFAULT_CONFIG));
     match std::fs::read_to_string(path) {
@@ -132,8 +132,8 @@ pub fn load(explicit: Option<&Path>) -> Result<FileConfig, SettingsError> {
     }
 }
 
-/// Valida un nivel (flags, entorno o archivo): como mucho un backend, sin valores en blanco.
-/// `None` = ese nivel no eligió nada.
+/// Validates one level (flags, environment or file): at most one backend, no blank values.
+/// `None` = that level chose nothing.
 fn choose(
     preset: Option<&str>,
     cmd: Option<&str>,
@@ -168,7 +168,7 @@ fn choose(
     })
 }
 
-/// Valores de los flags `--llm`, `--llm-cmd`, `--llm-url`, `--llm-model`.
+/// Values of the `--llm`, `--llm-cmd`, `--llm-url`, `--llm-model` flags.
 pub struct LlmFlags<'a> {
     pub preset: Option<&'a str>,
     pub cmd: Option<&'a str>,
@@ -176,7 +176,7 @@ pub struct LlmFlags<'a> {
     pub model: Option<&'a str>,
 }
 
-/// Flag > entorno (`CENTINELA_LLM`, `CENTINELA_LLM_CMD`) > archivo. Variables vacías cuentan como ausentes.
+/// Flag > environment (`SENTIHELX_LLM`, `SENTIHELX_LLM_CMD`) > file. Empty variables count as absent.
 pub fn resolve_llm(
     flags: &LlmFlags,
     env: &dyn Fn(&str) -> Option<String>,
@@ -187,8 +187,8 @@ pub fn resolve_llm(
     }
     let var = |k: &str| env(k).filter(|v| !v.is_empty());
     if let Some(c) = choose(
-        var("CENTINELA_LLM").as_deref(),
-        var("CENTINELA_LLM_CMD").as_deref(),
+        var("SENTIHELX_LLM").as_deref(),
+        var("SENTIHELX_LLM_CMD").as_deref(),
         None,
         None,
     )? {
@@ -209,7 +209,7 @@ pub fn resolve_llm(
     }
 }
 
-/// Flag > entorno > archivo > default.
+/// Flag > environment > file > default.
 pub fn resolve_path(
     flag: Option<&Path>,
     env_key: &str,
@@ -250,7 +250,7 @@ mod tests {
     #[test]
     fn llm_precedence_flag_over_env_over_file_over_default() {
         let f = file("[llm]\ncmd = \"from-file\"");
-        let e = env_of(&[("CENTINELA_LLM_CMD", "from-env")]);
+        let e = env_of(&[("SENTIHELX_LLM_CMD", "from-env")]);
         let flags = LlmFlags {
             cmd: Some("from-flag"),
             ..NO_FLAGS
@@ -279,12 +279,12 @@ mod tests {
             preset: Some("claude"),
             ..NO_FLAGS
         };
-        let e = env_of(&[("CENTINELA_LLM_CMD", "x")]);
+        let e = env_of(&[("SENTIHELX_LLM_CMD", "x")]);
         assert_eq!(
             resolve_llm(&flags, &e, &FileConfig::default()).unwrap(),
             Some(LlmChoice::Preset("claude -p --tools \"\"".into()))
         );
-        let e = env_of(&[("CENTINELA_LLM", "ollama:m1")]);
+        let e = env_of(&[("SENTIHELX_LLM", "ollama:m1")]);
         let f = file("[llm]\ncmd = \"from-file\"");
         assert_eq!(
             resolve_llm(&NO_FLAGS, &e, &f).unwrap(),
@@ -308,7 +308,7 @@ cmd = \"from-file\"",
             ..NO_FLAGS
         };
         assert!(resolve_llm(&flags, &env_of(&[]), &f).is_ok());
-        let e = env_of(&[("CENTINELA_LLM_CMD", "from-env")]);
+        let e = env_of(&[("SENTIHELX_LLM_CMD", "from-env")]);
         assert!(resolve_llm(&NO_FLAGS, &e, &f).is_ok());
         f.implicit = false;
         assert!(resolve_llm(&NO_FLAGS, &env_of(&[]), &f).is_ok());
@@ -322,7 +322,7 @@ preset = \"claude\"",
 
     #[test]
     fn empty_env_var_counts_as_absent() {
-        let e = env_of(&[("CENTINELA_LLM_CMD", "")]);
+        let e = env_of(&[("SENTIHELX_LLM_CMD", "")]);
         let f = file("[llm]\ncmd = \"from-file\"");
         assert_eq!(
             resolve_llm(&NO_FLAGS, &e, &f).unwrap(),
@@ -332,17 +332,17 @@ preset = \"claude\"",
 
     #[test]
     fn paths_precedence_in_four_levels() {
-        let e = env_of(&[("CENTINELA_REPORT", "env.md")]);
+        let e = env_of(&[("SENTIHELX_REPORT", "env.md")]);
         let none = env_of(&[]);
         let flag = Path::new("flag.md");
         let from_file = Path::new("file.md");
         let r = |fl, e: &dyn Fn(&str) -> Option<String>, fi| {
-            resolve_path(fl, "CENTINELA_REPORT", e, fi, "reporte.md")
+            resolve_path(fl, "SENTIHELX_REPORT", e, fi, "sentihelx-report.md")
         };
         assert_eq!(r(Some(flag), &e, Some(from_file)), PathBuf::from("flag.md"));
         assert_eq!(r(None, &e, Some(from_file)), PathBuf::from("env.md"));
         assert_eq!(r(None, &none, Some(from_file)), PathBuf::from("file.md"));
-        assert_eq!(r(None, &none, None), PathBuf::from("reporte.md"));
+        assert_eq!(r(None, &none, None), PathBuf::from("sentihelx-report.md"));
     }
 
     #[test]
@@ -362,13 +362,13 @@ preset = \"claude\"",
     #[test]
     fn file_with_key_is_rejected_with_clear_message() {
         let e = parse(
-            "[llm]\nurl = \"u\"\nmodel = \"m\"\nkey = \"secreto-123\"",
+            "[llm]\nurl = \"u\"\nmodel = \"m\"\nkey = \"secret-123\"",
             "t.toml",
         )
         .unwrap_err();
         assert_eq!(e, SettingsError::KeyInFile);
         let msg = e.to_string();
-        assert!(msg.contains("CENTINELA_LLM_KEY") && !msg.contains("secreto-123"));
+        assert!(msg.contains("SENTIHELX_LLM_KEY") && !msg.contains("secret-123"));
     }
 
     #[test]
@@ -385,7 +385,7 @@ preset = \"claude\"",
             bad("[llm]\npreset = \"ollama:a b\""),
             SettingsError::Preset(PresetError::BadModel(_))
         ));
-        let e = env_of(&[("CENTINELA_LLM", "claude"), ("CENTINELA_LLM_CMD", "x")]);
+        let e = env_of(&[("SENTIHELX_LLM", "claude"), ("SENTIHELX_LLM_CMD", "x")]);
         assert_eq!(
             resolve_llm(&NO_FLAGS, &e, &FileConfig::default()).unwrap_err(),
             SettingsError::Conflict
@@ -415,7 +415,7 @@ preset = \"claude\"",
     }
 
     #[test]
-    fn resolve_llm_rechaza_centinela_toml_implicito_con_http() {
+    fn resolve_llm_rejects_implicit_sentihelx_toml_with_http() {
         let file = FileConfig {
             implicit: true,
             llm: Some(LlmSection {
@@ -434,21 +434,21 @@ preset = \"claude\"",
             model: None,
         };
         let err_no_key = resolve_llm(&empty, &|_| None, &file)
-            .expect_err("debía rechazar HTTP implícito sin key");
+            .expect_err("should have rejected implicit HTTP without a key");
         assert!(
-            err_no_key.to_string().contains("implícit")
+            err_no_key.to_string().contains("implicit")
                 || err_no_key.to_string().contains("--config"),
             "{err_no_key}"
         );
 
         let err_with_key = resolve_llm(
             &empty,
-            &|k| (k == "CENTINELA_LLM_KEY").then(|| "sk-secret".into()),
+            &|k| (k == "SENTIHELX_LLM_KEY").then(|| "sk-secret".into()),
             &file,
         )
-        .expect_err("debía rechazar HTTP implícito con key");
+        .expect_err("should have rejected implicit HTTP with a key");
         assert!(
-            err_with_key.to_string().contains("implícit")
+            err_with_key.to_string().contains("implicit")
                 || err_with_key.to_string().contains("--config"),
             "{err_with_key}"
         );
