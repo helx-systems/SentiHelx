@@ -53,6 +53,13 @@ pub fn resolve_filter(
         });
     };
     let valid = categories(catalog);
+    // An empty list would run zero checks and report success; refuse it like `--only ""`.
+    if only.is_empty() {
+        return Err(ConfigError::UnknownCategory {
+            given: String::new(),
+            valid,
+        });
+    }
     if let Some(bad) = only.iter().find(|c| !valid.contains(c)) {
         return Err(ConfigError::UnknownCategory {
             given: bad.clone(),
@@ -78,14 +85,18 @@ impl fmt::Display for AuthError {
 
 impl std::error::Error for AuthError {}
 
-/// The allowlist entry for `url` (trailing slashes ignored); nothing runs against a URL that is not listed.
+/// The allowlist entry for `url`, compared as `init` does (`config::canonical_url`: host case, default port,
+/// trailing slash); nothing runs against a URL that is not listed. The caller scans the listed entry, never `url`.
 pub fn authorize<'a>(targets: &'a Targets, url: &str) -> Result<&'a Target, AuthError> {
-    let wanted = url.trim_end_matches('/');
+    let denied = || AuthError(url.to_owned());
+    let wanted = config::canonical_url(&config::validate_target_url(url).map_err(|_| denied())?);
     targets
         .targets
         .iter()
-        .find(|t| t.url.trim_end_matches('/') == wanted)
-        .ok_or_else(|| AuthError(url.to_owned()))
+        .find(|t| {
+            config::validate_target_url(&t.url).is_ok_and(|u| config::canonical_url(&u) == wanted)
+        })
+        .ok_or_else(denied)
 }
 
 #[derive(Debug)]
@@ -233,9 +244,32 @@ mod tests {
     }
 
     #[test]
+    fn authorize_accepts_a_listed_url_spelled_differently() {
+        let t = targets(&["http://localhost:3000", "https://b.example.com/app?x=1"]);
+        for (url, listed) in [
+            ("HTTP://LOCALHOST:3000/", "http://localhost:3000"),
+            ("http://localhost:3000//", "http://localhost:3000"),
+            (
+                "https://B.example.com:443/app/?x=1",
+                "https://b.example.com/app?x=1",
+            ),
+        ] {
+            let got = authorize(&t, url).unwrap_or_else(|e| panic!("{url}: {e}"));
+            assert_eq!(got.url, listed, "{url}");
+        }
+    }
+
+    #[test]
     fn authorize_rejects_an_unlisted_url_and_redacts_credentials() {
         let t = targets(&["https://a.example.com"]);
-        for url in ["https://evil.example.com", "https://a.example.com.evil.io"] {
+        for url in [
+            "https://evil.example.com",
+            "https://a.example.com.evil.io",
+            "https://a.example.com:8443",
+            "http://a.example.com",
+            "https://a.example.com/admin",
+            "https://a.example.com/?x=1",
+        ] {
             assert!(authorize(&t, url).is_err(), "{url}");
         }
         let msg = authorize(&t, "https://u:hunter2secret@x.example.com")
@@ -349,6 +383,16 @@ mod tests {
         assert!(e
             .to_string()
             .contains("Valid categories: auth, cookies, cors, exposure, headers, idor"));
+    }
+
+    #[test]
+    fn resolve_filter_rejects_an_empty_only_list_instead_of_running_nothing() {
+        let c = embedded();
+        for profile in [Profile::Quick, Profile::Full] {
+            let e = resolve_filter(&c, profile, Some(vec![])).unwrap_err();
+            assert!(matches!(&e, ConfigError::UnknownCategory { given, .. } if given.is_empty()));
+            assert!(e.to_string().contains("Valid categories: auth,"), "{e}");
+        }
     }
 
     #[test]

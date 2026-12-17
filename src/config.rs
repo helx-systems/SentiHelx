@@ -556,7 +556,7 @@ pub(crate) fn validate_target_url(url: &str) -> Result<Url, ConfigError> {
 }
 
 /// Same target, however it is spelled: origin, path without trailing slash, query.
-fn canonical_url(parsed: &Url) -> (String, String, String) {
+pub(crate) fn canonical_url(parsed: &Url) -> (String, String, String) {
     (
         parsed.origin().ascii_serialization(),
         parsed.path().trim_end_matches('/').to_string(),

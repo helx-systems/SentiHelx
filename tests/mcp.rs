@@ -8,6 +8,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -27,6 +28,8 @@ struct Mcp {
     lines: Receiver<String>,
     raw_stdout: Arc<Mutex<Vec<String>>>,
     stderr: Arc<Mutex<String>>,
+    /// Reader threads of stdout and stderr: joined after the child exits so the buffers are complete.
+    readers: Vec<JoinHandle<()>>,
     pending: VecDeque<Value>,
 }
 
@@ -63,7 +66,7 @@ impl Mcp {
         let raw_stdout = Arc::new(Mutex::new(Vec::new()));
         let raw = raw_stdout.clone();
         let out = child.stdout.take().unwrap();
-        std::thread::spawn(move || {
+        let out_reader = std::thread::spawn(move || {
             for line in BufReader::new(out).lines().map_while(Result::ok) {
                 raw.lock().unwrap().push(line.clone());
                 let _ = tx.send(line);
@@ -71,7 +74,7 @@ impl Mcp {
         });
         let stderr = Arc::new(Mutex::new(String::new()));
         let (err, sink) = (child.stderr.take().unwrap(), stderr.clone());
-        std::thread::spawn(move || {
+        let err_reader = std::thread::spawn(move || {
             for line in BufReader::new(err).lines().map_while(Result::ok) {
                 let mut s = sink.lock().unwrap();
                 s.push_str(&line);
@@ -85,6 +88,7 @@ impl Mcp {
             lines,
             raw_stdout,
             stderr,
+            readers: vec![out_reader, err_reader],
             pending: VecDeque::new(),
         }
     }
@@ -156,7 +160,10 @@ impl Mcp {
             assert!(Instant::now() < deadline, "server did not exit on EOF");
             std::thread::sleep(Duration::from_millis(20));
         }
-        std::thread::sleep(Duration::from_millis(100)); // let the reader threads drain
+        // Both pipes reach EOF with the child; joining guarantees every line is in the buffers.
+        for reader in std::mem::take(&mut self.readers) {
+            reader.join().expect("a reader thread panicked");
+        }
         (self.raw_stdout.lock().unwrap().clone(), self.err())
     }
 }
@@ -282,7 +289,7 @@ fn an_unlisted_target_is_an_error_and_no_request_reaches_any_server() {
         assert!(is_error(&r), "{tool}: {r}");
         assert!(text(&r, 0).contains("not listed"), "{}", text(&r, 0));
     }
-    // Another spelling of the listed host is a different target: authorization compares the URL text.
+    // `localhost` is another host than the listed `127.0.0.1`, not another spelling of it.
     let r = m.call(
         11,
         "scan",
@@ -292,6 +299,50 @@ fn an_unlisted_target_is_an_error_and_no_request_reaches_any_server() {
     m.finish();
     assert_eq!(other.hits.load(Ordering::SeqCst), 0);
     assert_eq!(listed.hits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_listed_target_spelled_differently_is_authorized_and_scans_the_listed_entry() {
+    let t = target_server();
+    let (dir, path) = env_for(t.port, false);
+    let mut m = Mcp::start(dir.path(), &path);
+    m.handshake();
+    // Same listed target: scheme in capitals and a trailing slash.
+    let respelled = format!("HTTP://127.0.0.1:{}/", t.port);
+    let plan = m.call(2, "plan", json!({"target": respelled}));
+    assert!(!is_error(&plan), "{plan}");
+    let r = m.call(3, "scan", json!({"target": respelled, "only": ["cors"]}));
+    assert!(!is_error(&r), "{r}");
+    let report: Value = serde_json::from_str(&text(&r, 1)).unwrap();
+    assert_eq!(
+        report["target"]["url"],
+        url(&t),
+        "the listed entry is scanned"
+    );
+    m.finish();
+    assert!(t.hits.load(Ordering::SeqCst) > 0);
+}
+
+/// Unix only (a real SIGINT through `kill`, no crates). The server has no cooperative Ctrl+C handler, so the
+/// first SIGINT ends it; with the one-shot handler it would stay alive with every later scan interrupted.
+#[cfg(unix)]
+#[test]
+fn the_first_sigint_ends_the_mcp_server() {
+    let t = target_server();
+    let (dir, path) = env_for(t.port, false);
+    let mut m = Mcp::start(dir.path(), &path);
+    m.handshake();
+    let pid = m.child.id().to_string();
+    let k = Command::new("kill")
+        .args(["-s", "INT", &pid])
+        .status()
+        .unwrap();
+    assert!(k.success(), "kill -s INT {pid} failed");
+    let deadline = Instant::now() + WAIT;
+    while m.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the server survived SIGINT");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
@@ -326,6 +377,9 @@ fn a_scan_with_credentials_returns_the_report_and_never_prints_them() {
         .map(|f| f["test_id"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(ran, ids);
+    for f in findings {
+        assert_eq!(f["status"], "ran", "{f}");
+    }
     for f in findings.iter().filter(|f| f["status"] == "ran") {
         assert_eq!(f["label"], "needs_review", "{f}");
         assert_eq!(f["source"], "llm_unavailable", "{f}");
@@ -428,6 +482,8 @@ fn bad_options_are_tool_errors_not_requests() {
             json!({"target": target, "profile": "full", "only": ["cors"]}),
             "not both",
         ),
+        // Empty list: must not mean "run nothing and report success".
+        (json!({"target": target, "only": []}), "Valid categories"),
     ];
     for (i, (args, expect)) in cases.into_iter().enumerate() {
         let r = m.call(10 + i as u64, "scan", args);

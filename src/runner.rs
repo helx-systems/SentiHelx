@@ -1311,7 +1311,7 @@ mod tests {
 
     #[test]
     fn runner_csp_unsafe_style_flags_only_style() {
-        // helx.page: strict script, style with unsafe-inline.
+        // example.com: strict script, style with unsafe-inline.
         assert_eq!(
             csp_pair(Some("script-src 'self'; style-src 'self' 'unsafe-inline'")),
             (false, true)

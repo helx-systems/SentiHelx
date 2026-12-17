@@ -71,6 +71,7 @@ const EXIT_INTERRUPTED: i32 = 130;
 #[derive(Parser)]
 #[command(
     name = "sentihelx",
+    bin_name = "sentihelx",
     version,
     about = "Local security scanner for targets you own",
     arg_required_else_help = true,
@@ -335,15 +336,29 @@ impl CliError {
     }
 }
 
+/// The cooperative Ctrl+C handler serves the one-shot commands. The MCP server runs many scans in one process:
+/// the first SIGINT would leave `INTERRUPTED` set for good and every later scan would end `NotRun`. Without the
+/// handler the first SIGINT ends the server, which is what a client that stops it expects.
+fn installs_ctrlc_handler(command: &Command) -> bool {
+    #[cfg(feature = "mcp")]
+    if matches!(command, Command::Mcp(_)) {
+        return false;
+    }
+    let _ = command;
+    true
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    if let Err(e) = ctrlc::set_handler(|| {
-        if swap_interrupted() {
-            std::process::exit(EXIT_INTERRUPTED);
+    if installs_ctrlc_handler(&cli.command) {
+        if let Err(e) = ctrlc::set_handler(|| {
+            if swap_interrupted() {
+                std::process::exit(EXIT_INTERRUPTED);
+            }
+        }) {
+            eprintln!("error: could not install the Ctrl+C handler: {e}");
+            return ExitCode::from(EXIT_CONFIG);
         }
-    }) {
-        eprintln!("error: could not install the Ctrl+C handler: {e}");
-        return ExitCode::from(EXIT_CONFIG);
     }
     let result = match cli.command {
         Command::Scan(args) => scan(&args),
@@ -431,7 +446,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         CliError::new(
             EXIT_CONFIG,
             format!(
-                "{} matches an entry of {} that is written differently. Fix: use the URL exactly as it appears in that file",
+                "{} is still not in {} after the add",
                 baseline::display_url(url),
                 targets_path.display()
             ),
@@ -635,7 +650,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         if !findings.iter().any(|f| matches!(f.status, Status::Ran)) {
             return Err(CliError::new(
                 EXIT_INCOMPLETE,
-                "scan incomplete: no check ran. Fix: make sure the target is reachable".to_string(),
+                "scan incomplete: no check ran (see the NotRun reasons above)".to_string(),
             ));
         }
     }
@@ -907,7 +922,10 @@ fn init(args: &InitArgs) -> Result<(), CliError> {
 /// result); the hint goes to stderr.
 fn checks(args: &ChecksArgs) -> Result<(), CliError> {
     check_env_vars()?;
-    let catalog = read_catalog(&args.catalog, &settings::FileConfig::default())?;
+    // Same catalog as `scan` (flag > SENTIHELX_CATALOG > [paths] > embedded). Only `[paths]` is read: the
+    // backend is never resolved here, so a discovered `[llm] cmd` is neither run nor refused.
+    let file = settings::load(None).map_err(config_err)?;
+    let catalog = read_catalog(&args.catalog, &file)?;
     let rows: Vec<[String; 4]> = catalog
         .tests
         .iter()
@@ -1124,19 +1142,33 @@ mod tests {
         assert_eq!(documented, expected);
     }
 
+    #[cfg(feature = "mcp")]
     #[test]
-    fn must_refuse_only_when_both_streams_are_tty() {
+    fn only_the_mcp_server_goes_without_the_ctrl_c_handler() {
+        assert!(!installs_ctrlc_handler(&Command::Mcp(McpArgs {
+            targets: None
+        })));
+        let init = Command::Init(InitArgs {
+            url: "http://127.0.0.1:1".into(),
+            targets: None,
+            i_own_this: false,
+        });
+        assert!(installs_ctrlc_handler(&init));
+    }
+
+    #[test]
+    fn must_not_refuse_when_both_streams_are_tty() {
         assert!(!must_refuse(true, true));
     }
 
     #[test]
     fn must_refuse_when_stdin_is_not_tty() {
-        assert!(must_refuse(true, false));
+        assert!(must_refuse(false, true));
     }
 
     #[test]
     fn must_refuse_when_stderr_is_not_tty() {
-        assert!(must_refuse(false, true));
+        assert!(must_refuse(true, false));
     }
 
     #[test]

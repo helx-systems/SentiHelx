@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::Mutex;
 
 use tempfile::TempDir;
 
@@ -178,6 +180,26 @@ fn unauthorized_target_exits_1_without_requests() {
     );
     assert_eq!(u.hits.load(Ordering::SeqCst), 0);
     assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_listed_url_spelled_differently_is_authorized_and_never_offered_again() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let before = std::fs::read_to_string(env.dir.path().join("targets.toml")).unwrap();
+    // Scheme in capitals and a trailing slash: same target as the listed `http://127.0.0.1:PORT`.
+    let o = env.scan(
+        &format!("HTTP://127.0.0.1:{}/", t.port),
+        &["--yes", "--only", "cors"],
+        &[],
+    );
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    assert!(!err(&o).contains("is not in"), "{}", err(&o));
+    assert!(t.hits.load(Ordering::SeqCst) > 0, "the scan never ran");
+    assert_eq!(
+        std::fs::read_to_string(env.dir.path().join("targets.toml")).unwrap(),
+        before
+    );
 }
 
 #[test]
@@ -1355,7 +1377,11 @@ fn fail_on_with_an_unreachable_target_exits_5_not_0() {
     let env = Env::new(port, false);
     let o = env.scan(&env.url(), &["--yes", "--fail-on", "critical"], &[]);
     assert_eq!(code(&o), 5, "{}{}", out(&o), err(&o));
-    assert!(err(&o).contains("no check ran"), "{}", err(&o));
+    assert!(
+        err(&o).contains("no check ran (see the NotRun reasons above)"),
+        "{}",
+        err(&o)
+    );
     let plain = env.scan(&env.url(), &["--yes"], &[]);
     assert_eq!(code(&plain), 0, "without --fail-on the exit code stays 0");
 }
@@ -2915,6 +2941,42 @@ fn checks_lists_the_enabled_checks_on_stdout_with_their_categories() {
         ]
     );
     assert!(!table.contains("legacy-probe-disabled"), "{table}");
+}
+
+#[test]
+fn checks_reads_the_catalog_from_paths_like_scan_without_resolving_the_llm() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("mine.toml"),
+        "[[test]]\nid = \"only-mine\"\ncategory = \"headers\"\nseverity = \"low\"\nmethod = \"GET\"\npath = \"/\"\ncheck = \"cookie_flags\"\ncriterion = \"c\"\n",
+    )
+    .unwrap();
+    // A discovered [llm] cmd is refused by `scan` when the backend is resolved; `checks` never resolves it.
+    std::fs::write(
+        dir.path().join("sentihelx.toml"),
+        "[paths]\ncatalog = \"mine.toml\"\n[llm]\ncmd = \"echo hi\"\n",
+    )
+    .unwrap();
+    let o = bin(dir.path()).arg("checks").output().unwrap();
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(out(&o).contains("only-mine"), "{}", out(&o));
+    assert!(
+        !out(&o).contains("cors-reflected-credentials"),
+        "{}",
+        out(&o)
+    );
+    // The flag still wins over the file.
+    let o = bin(dir.path())
+        .args(["checks", "--catalog"])
+        .arg(dir.path().join("mine.toml"))
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    // A broken sentihelx.toml is reported, not ignored: the listed catalog would otherwise be the wrong one.
+    std::fs::write(dir.path().join("sentihelx.toml"), "this is = not [valid").unwrap();
+    let o = bin(dir.path()).arg("checks").output().unwrap();
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(err(&o).contains("sentihelx.toml"), "{}", err(&o));
 }
 
 #[test]
