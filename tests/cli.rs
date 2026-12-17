@@ -236,11 +236,7 @@ fn userinfo_in_targets_toml_exits_1_without_requests_and_never_echoes_the_passwo
     .unwrap();
     let o = env.scan(&env.url(), &["--yes"], &[]);
     assert_eq!(code(&o), 1, "{}", err(&o));
-    assert!(
-        err(&o).contains("move credentials to [target.auth]"),
-        "{}",
-        err(&o)
-    );
+    assert!(err(&o).contains("remove them from the url"), "{}", err(&o));
     assert!(!err(&o).contains("topsecretkey"), "{}", err(&o));
     assert_eq!(t.hits.load(Ordering::SeqCst), 0);
 }
@@ -1745,21 +1741,23 @@ fn json_report_carries_redacted_target_url_and_fingerprint() {
 }
 
 #[test]
-fn json_report_target_url_is_redacted() {
+fn scan_refuses_a_url_with_path_or_query_before_any_request_and_without_echoing_it() {
     let t = target_server();
     let env = Env::new(t.port, false);
-    let url = format!("http://127.0.0.1:{}/?token=SQSECRET", t.port);
-    std::fs::write(
-        env.dir.path().join("targets.toml"),
-        format!("[[target]]\nurl = \"{url}\"\nowner = true\nallow_private = true\nallowed_methods = [\"GET\", \"OPTIONS\"]\n"),
-    )
-    .unwrap();
-    let o = env.scan(&url, &["--yes", "--format", "json"], &[]);
-    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
-    let raw = std::fs::read_to_string(env.dir.path().join("sentihelx-report.json")).unwrap();
-    assert!(!raw.contains("SQSECRET"), "query secret in {raw}");
-    let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    assert!(v["target"]["url"].as_str().unwrap().contains("[REDACTED]"));
+    for (suffix, part) in [
+        ("/s/PSECRET?id=QSECRET", "path"),
+        ("/?id=QSECRET", "query"),
+        ("/#FSECRET", "fragment"),
+    ] {
+        let o = env.scan(&format!("{}{suffix}", env.url()), &["--yes"], &[]);
+        assert_eq!(code(&o), 1, "{suffix}: {}{}", out(&o), err(&o));
+        let e = err(&o);
+        assert!(e.contains(&format!("the url has a {part}")), "{e}");
+        for secret in ["PSECRET", "QSECRET", "FSECRET"] {
+            assert!(!e.contains(secret), "{e}");
+        }
+    }
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
 }
 
 /// Flags of `bl_server`: with CSP the two CSP checks are fixed; with headers, `headers-security-basic`.

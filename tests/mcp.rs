@@ -323,150 +323,80 @@ fn a_listed_target_spelled_differently_is_authorized_and_scans_the_listed_entry(
     assert!(t.hits.load(Ordering::SeqCst) > 0);
 }
 
-const QUERY_SECRET_1: &str = "q-DISTINCT-one-5d1c08";
-const QUERY_SECRET_2: &str = "q-DISTINCT-two-9b7e63";
-
-/// A tempdir with a `targets.toml` listing one `http://127.0.0.1:<port>/?token=<secret>` entry per server.
-fn secret_env_for(entries: &[(u16, &str)]) -> (TempDir, std::path::PathBuf) {
+/// The regression of #4: `scan` and `plan` take the url exactly as `list_targets` returns it, even when
+/// `targets.toml` spells it differently.
+#[test]
+fn scan_and_plan_accept_the_url_exactly_as_list_targets_returns_it() {
+    let t = serve(|_| http("200 OK", "", "ok"));
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("targets.toml");
-    let body: String = entries
-        .iter()
-        .map(|(port, secret)| {
-            format!(
-                "[[target]]\nurl = \"http://127.0.0.1:{port}/?token={secret}\"\nowner = true\n\
-                 allow_private = true\nallowed_methods = [\"GET\", \"OPTIONS\"]\n"
-            )
-        })
-        .collect();
-    std::fs::write(&path, body).unwrap();
-    (dir, path)
-}
-
-/// The `url` of the only row `list_targets` returns.
-fn listed_url(m: &mut Mcp, id: u64) -> String {
-    let rows: Vec<Value> =
-        serde_json::from_str(&text(&m.call(id, "list_targets", json!({})), 0)).unwrap();
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    rows[0]["url"].as_str().unwrap().to_owned()
-}
-
-#[test]
-fn scan_accepts_a_redacted_url_as_list_targets_shows_it_and_scans_the_real_one() {
-    let t = serve(|_| http("200 OK", "", "ok"));
-    let (dir, path) = secret_env_for(&[(t.port, QUERY_SECRET_1)]);
-    let mut m = Mcp::start(dir.path(), &path);
-    m.handshake();
-    let shown = listed_url(&mut m, 2);
-    assert!(
-        shown.contains("[REDACTED]") && !shown.contains(QUERY_SECRET_1),
-        "{shown}"
-    );
-    let r = m.call(3, "scan", json!({"target": &shown, "only": ["cors"]}));
-    assert!(!is_error(&r), "{r}");
-    let report: Value = serde_json::from_str(&text(&r, 1)).unwrap();
-    assert_eq!(
-        report["target"]["url"], shown,
-        "the report shows the redacted form"
-    );
-    let (stdout, stderr) = m.finish();
-    // The checks send the target's origin and their own paths, never its query: the observable proof that the
-    // listed entry ran is that requests reached its server (the real URL itself is asserted in src/mcp.rs).
-    assert!(t.hits.load(Ordering::SeqCst) > 0);
-    assert!(
-        !stdout.join("\n").contains(QUERY_SECRET_1),
-        "secret in stdout"
-    );
-    assert!(!stderr.contains(QUERY_SECRET_1), "secret in stderr");
-}
-
-#[test]
-fn plan_accepts_a_redacted_url_as_list_targets_shows_it_without_a_request() {
-    let t = serve(|_| http("200 OK", "", "ok"));
-    let (dir, path) = secret_env_for(&[(t.port, QUERY_SECRET_1)]);
-    let mut m = Mcp::start(dir.path(), &path);
-    m.handshake();
-    let shown = listed_url(&mut m, 2);
-    let r = m.call(3, "plan", json!({"target": shown, "only": ["cors"]}));
-    assert!(!is_error(&r), "{r}");
-    let (stdout, stderr) = m.finish();
-    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
-    assert!(
-        !stdout.join("\n").contains(QUERY_SECRET_1),
-        "secret in stdout"
-    );
-    assert!(!stderr.contains(QUERY_SECRET_1), "secret in stderr");
-}
-
-#[test]
-fn a_redacted_url_shared_by_two_listed_targets_is_refused_as_ambiguous() {
-    let (a, b) = (
-        serve(|_| http("200 OK", "", "ok")),
-        serve(|_| http("200 OK", "", "ok")),
-    );
-    // Same host and port, secrets differ: both show as `?token=[REDACTED]`.
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("targets.toml");
-    let entry = |secret: &str| {
+    std::fs::write(
+        &path,
         format!(
-            "[[target]]\nurl = \"http://127.0.0.1:{}/?token={secret}\"\nowner = true\n\
-             allow_private = true\nallowed_methods = [\"GET\", \"OPTIONS\"]\n",
-            a.port
-        )
-    };
-    std::fs::write(&path, entry(QUERY_SECRET_1) + &entry(QUERY_SECRET_2)).unwrap();
+            "[[target]]\nurl = \"HTTP://127.0.0.1:{}//\"\nowner = true\nallow_private = true\n\
+             allowed_methods = [\"GET\", \"OPTIONS\"]\n",
+            t.port
+        ),
+    )
+    .unwrap();
     let mut m = Mcp::start(dir.path(), &path);
     m.handshake();
     let rows: Vec<Value> =
         serde_json::from_str(&text(&m.call(2, "list_targets", json!({})), 0)).unwrap();
-    assert_eq!(rows[0]["url"], rows[1]["url"], "{rows:?}");
     let shown = rows[0]["url"].as_str().unwrap().to_owned();
-    for tool in ["scan", "plan"] {
-        let r = m.call(3, tool, json!({"target": shown}));
-        assert!(is_error(&r), "{tool}: {r}");
-        let msg = text(&r, 0);
-        assert!(msg.contains("more than one"), "{msg}");
-        assert!(
-            !msg.contains(QUERY_SECRET_1) && !msg.contains(QUERY_SECRET_2),
-            "{msg}"
-        );
-    }
-    let (stdout, stderr) = m.finish();
-    assert_eq!(
-        a.hits.load(Ordering::SeqCst) + b.hits.load(Ordering::SeqCst),
-        0
-    );
-    for secret in [QUERY_SECRET_1, QUERY_SECRET_2] {
-        assert!(!stdout.join("\n").contains(secret), "{secret} in stdout");
-        assert!(!stderr.contains(secret), "{secret} in stderr");
-    }
+    // `list_targets` only trims the slashes: the text is not the canonical spelling.
+    assert_eq!(shown, format!("HTTP://127.0.0.1:{}", t.port));
+    let plan = m.call(3, "plan", json!({"target": &shown, "only": ["cors"]}));
+    assert!(!is_error(&plan), "{plan}");
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+    let r = m.call(4, "scan", json!({"target": &shown, "only": ["cors"]}));
+    assert!(!is_error(&r), "{r}");
+    m.finish();
+    assert!(t.hits.load(Ordering::SeqCst) > 0);
 }
 
 #[test]
-fn a_redacted_url_that_matches_no_listed_target_is_still_refused() {
-    let t = serve(|_| http("200 OK", "", "ok"));
-    let other = serve(|_| http("200 OK", "", "ok"));
-    let (dir, path) = secret_env_for(&[(t.port, QUERY_SECRET_1)]);
+fn a_target_with_a_path_query_or_fragment_is_refused_without_echoing_it_and_without_a_request() {
+    let t = target_server();
+    let (dir, path) = env_for(t.port, false);
     let mut m = Mcp::start(dir.path(), &path);
     m.handshake();
-    let shown = listed_url(&mut m, 2);
-    // Another port, another query name and another path: none matches the listed entry's redacted form.
-    for wrong in [
-        shown.replace(&t.port.to_string(), &other.port.to_string()),
-        shown.replace("token=", "key=[REDACTED]&token="),
-        shown.replace("/?", "/other?"),
+    for (given, part) in [
+        ("/s/PSECRET", "path"),
+        ("/?id=QSECRET", "query"),
+        ("/#FSECRET", "fragment"),
     ] {
         for tool in ["scan", "plan"] {
-            let r = m.call(3, tool, json!({"target": wrong}));
-            assert!(is_error(&r), "{tool} {wrong}: {r}");
-            assert!(text(&r, 0).contains("not listed"), "{}", text(&r, 0));
+            let r = m.call(10, tool, json!({"target": format!("{}{given}", url(&t))}));
+            assert!(is_error(&r), "{tool} {given}: {r}");
+            let msg = text(&r, 0);
+            assert!(msg.contains(&format!("the url has a {part}")), "{msg}");
+            for secret in ["PSECRET", "QSECRET", "FSECRET"] {
+                assert!(!msg.contains(secret), "{msg}");
+            }
         }
     }
     m.finish();
-    assert_eq!(
-        t.hits.load(Ordering::SeqCst) + other.hits.load(Ordering::SeqCst),
-        0
-    );
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn startup_with_a_query_in_a_target_url_exits_1_naming_the_query_and_not_its_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad = dir.path().join("query-allowlist.toml");
+    std::fs::write(
+        &bad,
+        "[[target]]\nurl = \"http://127.0.0.1:1/?id=QSECRET\"\nowner = true\n",
+    )
+    .unwrap();
+    let mut c = Mcp::command(dir.path());
+    c.arg("--targets").arg(&bad);
+    let o = c.stdin(Stdio::null()).output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{err}");
+    assert!(err.contains("the url has a query"), "{err}");
+    assert!(!err.contains("QSECRET"), "{err}");
+    assert!(o.stdout.is_empty());
 }
 
 /// Unix only (a real SIGINT through `kill`, no crates). The server has no cooperative Ctrl+C handler, so the

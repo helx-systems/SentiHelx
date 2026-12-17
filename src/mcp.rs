@@ -61,31 +61,14 @@ fn ok_json(v: &Value) -> CallToolResult {
 }
 
 impl Sentihelx {
-    /// The listed entry for `given`: the real URL, or the redacted one `list_targets` shows, when exactly one
-    /// entry shows it (two entries that differ only in a secret cannot be told apart).
+    /// The listed entry for `given`. A URL that is not an origin gets the validation error, which shows only the
+    /// origin; any other miss is "not listed" (`authorize` would show the path).
     fn listed(&self, given: &str) -> Result<&Target, String> {
-        let targets = &self.state.targets;
-        if let Ok(t) = scan::authorize(targets, given) {
-            return Ok(t);
-        }
-        let canonical = |u: &str| {
-            config::validate_target_url(u)
-                .ok()
-                .map(|u| config::canonical_url(&u))
-        };
-        let wanted = canonical(given);
-        let mut shown = targets
-            .targets
-            .iter()
-            .filter(|t| wanted.is_some() && canonical(&display_url(&t.url)) == wanted);
-        match (shown.next(), shown.next()) {
-            (Some(t), None) => Ok(t),
-            (Some(_), Some(_)) => Err("the redacted URL matches more than one listed target; the operator must make them distinguishable in targets.toml".into()),
-            _ => {
-                let shown: String = display_url(given).chars().take(200).collect();
-                Err(format!("target not listed by the operator: {shown}. Call list_targets for the allowed ones"))
-            }
-        }
+        config::validate_target_url(given).map_err(|e| e.to_string())?;
+        scan::authorize(&self.state.targets, given).map_err(|_| {
+            let shown: String = display_url(given).chars().take(200).collect();
+            format!("target not listed by the operator: {shown}. Call list_targets for the allowed ones")
+        })
     }
 
     /// Authorization and option validation: everything that can be rejected before touching the network.
@@ -301,24 +284,29 @@ mod tests {
     }
 
     #[test]
-    fn a_redacted_url_resolves_to_the_listed_entry_with_its_real_url() {
-        let s = server(&(entry("https://a.test/?token=real-secret") + &entry("https://b.test/")));
-        let real = s.listed("https://a.test/?token=real-secret").unwrap();
-        assert_eq!(real.url, "https://a.test/?token=real-secret");
-        let shown = s.listed("https://a.test/?token=[REDACTED]").unwrap();
-        assert_eq!(shown.url, "https://a.test/?token=real-secret");
-        assert!(s.listed("https://a.test/?token=other").is_err());
-        assert!(s.listed("not a url").is_err());
+    fn a_listed_origin_resolves_however_it_is_spelled() {
+        let s = server(&(entry("https://a.test") + &entry("https://b.test/")));
+        for given in ["https://a.test", "HTTPS://A.test:443//"] {
+            assert_eq!(s.listed(given).unwrap().url, "https://a.test", "{given}");
+        }
+        let err = s.listed("https://c.test").unwrap_err();
+        assert!(err.contains("not listed by the operator"), "{err}");
     }
 
     #[test]
-    fn two_entries_with_the_same_redacted_form_are_ambiguous_and_leak_nothing() {
-        let s = server(&(entry("https://a.test/?token=one") + &entry("https://a.test/?token=two")));
-        let err = s.listed("https://a.test/?token=[REDACTED]").unwrap_err();
-        assert!(err.contains("more than one"), "{err}");
-        assert!(
-            !err.contains("token=one") && !err.contains("token=two"),
-            "{err}"
-        );
+    fn a_url_with_path_or_query_gets_the_origin_only_error_and_leaks_nothing() {
+        let s = server(&entry("https://a.test"));
+        for given in [
+            "https://a.test/s/PSECRET",
+            "https://a.test/?id=QSECRET",
+            "https://a.test/#FSECRET",
+        ] {
+            let err = s.listed(given).unwrap_err();
+            assert!(err.contains("the url has a"), "{err}");
+            assert!(
+                !err.contains("PSECRET") && !err.contains("QSECRET") && !err.contains("FSECRET"),
+                "{err}"
+            );
+        }
     }
 }
