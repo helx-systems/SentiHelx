@@ -323,6 +323,152 @@ fn a_listed_target_spelled_differently_is_authorized_and_scans_the_listed_entry(
     assert!(t.hits.load(Ordering::SeqCst) > 0);
 }
 
+const QUERY_SECRET_1: &str = "q-DISTINCT-one-5d1c08";
+const QUERY_SECRET_2: &str = "q-DISTINCT-two-9b7e63";
+
+/// A tempdir with a `targets.toml` listing one `http://127.0.0.1:<port>/?token=<secret>` entry per server.
+fn secret_env_for(entries: &[(u16, &str)]) -> (TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("targets.toml");
+    let body: String = entries
+        .iter()
+        .map(|(port, secret)| {
+            format!(
+                "[[target]]\nurl = \"http://127.0.0.1:{port}/?token={secret}\"\nowner = true\n\
+                 allow_private = true\nallowed_methods = [\"GET\", \"OPTIONS\"]\n"
+            )
+        })
+        .collect();
+    std::fs::write(&path, body).unwrap();
+    (dir, path)
+}
+
+/// The `url` of the only row `list_targets` returns.
+fn listed_url(m: &mut Mcp, id: u64) -> String {
+    let rows: Vec<Value> =
+        serde_json::from_str(&text(&m.call(id, "list_targets", json!({})), 0)).unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    rows[0]["url"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn scan_accepts_a_redacted_url_as_list_targets_shows_it_and_scans_the_real_one() {
+    let t = serve(|_| http("200 OK", "", "ok"));
+    let (dir, path) = secret_env_for(&[(t.port, QUERY_SECRET_1)]);
+    let mut m = Mcp::start(dir.path(), &path);
+    m.handshake();
+    let shown = listed_url(&mut m, 2);
+    assert!(
+        shown.contains("[REDACTED]") && !shown.contains(QUERY_SECRET_1),
+        "{shown}"
+    );
+    let r = m.call(3, "scan", json!({"target": &shown, "only": ["cors"]}));
+    assert!(!is_error(&r), "{r}");
+    let report: Value = serde_json::from_str(&text(&r, 1)).unwrap();
+    assert_eq!(
+        report["target"]["url"], shown,
+        "the report shows the redacted form"
+    );
+    let (stdout, stderr) = m.finish();
+    // The checks send the target's origin and their own paths, never its query: the observable proof that the
+    // listed entry ran is that requests reached its server (the real URL itself is asserted in src/mcp.rs).
+    assert!(t.hits.load(Ordering::SeqCst) > 0);
+    assert!(
+        !stdout.join("\n").contains(QUERY_SECRET_1),
+        "secret in stdout"
+    );
+    assert!(!stderr.contains(QUERY_SECRET_1), "secret in stderr");
+}
+
+#[test]
+fn plan_accepts_a_redacted_url_as_list_targets_shows_it_without_a_request() {
+    let t = serve(|_| http("200 OK", "", "ok"));
+    let (dir, path) = secret_env_for(&[(t.port, QUERY_SECRET_1)]);
+    let mut m = Mcp::start(dir.path(), &path);
+    m.handshake();
+    let shown = listed_url(&mut m, 2);
+    let r = m.call(3, "plan", json!({"target": shown, "only": ["cors"]}));
+    assert!(!is_error(&r), "{r}");
+    let (stdout, stderr) = m.finish();
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+    assert!(
+        !stdout.join("\n").contains(QUERY_SECRET_1),
+        "secret in stdout"
+    );
+    assert!(!stderr.contains(QUERY_SECRET_1), "secret in stderr");
+}
+
+#[test]
+fn a_redacted_url_shared_by_two_listed_targets_is_refused_as_ambiguous() {
+    let (a, b) = (
+        serve(|_| http("200 OK", "", "ok")),
+        serve(|_| http("200 OK", "", "ok")),
+    );
+    // Same host and port, secrets differ: both show as `?token=[REDACTED]`.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("targets.toml");
+    let entry = |secret: &str| {
+        format!(
+            "[[target]]\nurl = \"http://127.0.0.1:{}/?token={secret}\"\nowner = true\n\
+             allow_private = true\nallowed_methods = [\"GET\", \"OPTIONS\"]\n",
+            a.port
+        )
+    };
+    std::fs::write(&path, entry(QUERY_SECRET_1) + &entry(QUERY_SECRET_2)).unwrap();
+    let mut m = Mcp::start(dir.path(), &path);
+    m.handshake();
+    let rows: Vec<Value> =
+        serde_json::from_str(&text(&m.call(2, "list_targets", json!({})), 0)).unwrap();
+    assert_eq!(rows[0]["url"], rows[1]["url"], "{rows:?}");
+    let shown = rows[0]["url"].as_str().unwrap().to_owned();
+    for tool in ["scan", "plan"] {
+        let r = m.call(3, tool, json!({"target": shown}));
+        assert!(is_error(&r), "{tool}: {r}");
+        let msg = text(&r, 0);
+        assert!(msg.contains("more than one"), "{msg}");
+        assert!(
+            !msg.contains(QUERY_SECRET_1) && !msg.contains(QUERY_SECRET_2),
+            "{msg}"
+        );
+    }
+    let (stdout, stderr) = m.finish();
+    assert_eq!(
+        a.hits.load(Ordering::SeqCst) + b.hits.load(Ordering::SeqCst),
+        0
+    );
+    for secret in [QUERY_SECRET_1, QUERY_SECRET_2] {
+        assert!(!stdout.join("\n").contains(secret), "{secret} in stdout");
+        assert!(!stderr.contains(secret), "{secret} in stderr");
+    }
+}
+
+#[test]
+fn a_redacted_url_that_matches_no_listed_target_is_still_refused() {
+    let t = serve(|_| http("200 OK", "", "ok"));
+    let other = serve(|_| http("200 OK", "", "ok"));
+    let (dir, path) = secret_env_for(&[(t.port, QUERY_SECRET_1)]);
+    let mut m = Mcp::start(dir.path(), &path);
+    m.handshake();
+    let shown = listed_url(&mut m, 2);
+    // Another port, another query name and another path: none matches the listed entry's redacted form.
+    for wrong in [
+        shown.replace(&t.port.to_string(), &other.port.to_string()),
+        shown.replace("token=", "key=[REDACTED]&token="),
+        shown.replace("/?", "/other?"),
+    ] {
+        for tool in ["scan", "plan"] {
+            let r = m.call(3, tool, json!({"target": wrong}));
+            assert!(is_error(&r), "{tool} {wrong}: {r}");
+            assert!(text(&r, 0).contains("not listed"), "{}", text(&r, 0));
+        }
+    }
+    m.finish();
+    assert_eq!(
+        t.hits.load(Ordering::SeqCst) + other.hits.load(Ordering::SeqCst),
+        0
+    );
+}
+
 /// Unix only (a real SIGINT through `kill`, no crates). The server has no cooperative Ctrl+C handler, so the
 /// first SIGINT ends it; with the one-shot handler it would stay alive with every later scan interrupted.
 #[cfg(unix)]

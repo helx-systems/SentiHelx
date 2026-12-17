@@ -70,6 +70,8 @@ No parameters. Returns the allowlist, without credentials:
 [{"url": "http://127.0.0.1:3000", "allow_private": true, "has_auth": false}]
 ```
 
+Secrets in the URL (such as `?token=`) come back as `[REDACTED]`. Pass that same text to `plan` and `scan`: it resolves to the listed entry. If two entries differ only in the secret, the call is refused as ambiguous.
+
 `has_auth` says whether the target has `[target.auth]` identities, so the agent knows if the `idor` check can run.
 
 ### list_checks
