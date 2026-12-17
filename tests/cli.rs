@@ -1760,6 +1760,22 @@ fn scan_refuses_a_url_with_path_or_query_before_any_request_and_without_echoing_
     assert_eq!(t.hits.load(Ordering::SeqCst), 0);
 }
 
+#[test]
+fn scan_refuses_a_url_with_a_stray_at_without_echoing_any_of_it() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let o = env.scan(
+        &format!("http://admin:p#ss@127.0.0.1:{}", t.port),
+        &["--yes"],
+        &[],
+    );
+    assert_eq!(code(&o), 1, "{}{}", out(&o), err(&o));
+    let e = err(&o);
+    assert!(e.contains("not part of a plain user:pass@"), "{e}");
+    assert!(!e.contains("admin"), "{e}");
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+}
+
 /// Flags of `bl_server`: with CSP the two CSP checks are fixed; with headers, `headers-security-basic`.
 const CSP: usize = 1;
 const HDRS: usize = 2;
