@@ -895,7 +895,7 @@ fn init(args: &InitArgs) -> Result<(), CliError> {
     if !args.i_own_this && !interactive() {
         return Err(CliError::new(
             EXIT_DECLINED,
-            "no interactive terminal: nothing was written. Fix: run `sentihelx init` in a terminal, or add --i-own-this if you own the target",
+            "no interactive terminal: nothing was written. Fix: ask the owner of the target to run `sentihelx init <url>` in a terminal",
         ));
     }
     add_target(&targets_path, url, args.i_own_this)?;

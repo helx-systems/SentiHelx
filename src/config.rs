@@ -318,7 +318,86 @@ impl std::error::Error for ConfigError {}
 /// Uses only the message and the span: toml's `Display` quotes fragments of the file,
 /// and in `targets.toml` that fragment can be a secret.
 pub(crate) fn toml_err(e: toml::de::Error) -> ConfigError {
-    ConfigError::Toml(format!("{} (bytes {:?})", e.message(), e.span()))
+    ConfigError::Toml(format!(
+        "{} (bytes {:?})",
+        mask_quoted_values(e.message()),
+        e.span()
+    ))
+}
+
+/// serde quotes the offending value (`invalid type: string "..."`, ``unknown variant `...` ``), and in
+/// targets.toml that value can be a token. Mask what is quoted before ", expected"; the expected list
+/// is schema, and an unknown field name is kept so typos stay easy to spot.
+fn mask_quoted_values(msg: &str) -> String {
+    if msg.starts_with("unknown field") {
+        return msg.to_string();
+    }
+    let (head, tail) = msg.split_at(msg.find(", expected").unwrap_or(msg.len()));
+    let mut out = String::with_capacity(msg.len());
+    let mut open: Option<char> = None;
+    for c in head.chars() {
+        match open {
+            Some(q) if c == q => {
+                out.push_str("***");
+                out.push(c);
+                open = None;
+            }
+            Some(_) => {}
+            None => {
+                out.push(c);
+                if c == '"' || c == '`' {
+                    open = Some(c);
+                }
+            }
+        }
+    }
+    if open.is_some() {
+        out.push_str("***");
+    }
+    out + tail
+}
+
+#[cfg(test)]
+mod toml_err_tests {
+    use super::*;
+
+    fn targets_with_auth(auth_type: &str, value: &str) -> String {
+        format!(
+            "[[target]]\nurl = \"https://example.com\"\nowner = true\nallowed_methods = [\"GET\"]\n\
+             [target.auth.identity_a]\ntype = {auth_type}\nvalue = {value}\nresource_id = \"1\"\n"
+        )
+    }
+
+    #[test]
+    fn a_parse_error_never_repeats_the_secret_value() {
+        for src in [
+            targets_with_auth("\"Bearer sk-live-SECRET123\"", "\"x\""),
+            targets_with_auth("\"bearer\"", "7"),
+            targets_with_auth("\"bearer\"", "[\"sk-live-SECRET123\"]"),
+        ] {
+            let Err(e) = load_targets(&src) else {
+                panic!("must not load: {src}")
+            };
+            let msg = e.to_string();
+            assert!(!msg.contains("SECRET123"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn masking_keeps_the_expected_list_and_unknown_field_names() {
+        assert_eq!(
+            mask_quoted_values("unknown variant `Bearer tok`, expected `cookie` or `bearer`"),
+            "unknown variant `***`, expected `cookie` or `bearer`"
+        );
+        assert_eq!(
+            mask_quoted_values("unknown field `alow_private`, expected one of `url`"),
+            "unknown field `alow_private`, expected one of `url`"
+        );
+        assert_eq!(
+            mask_quoted_values("invalid type: string \"tok"),
+            "invalid type: string \"***"
+        );
+    }
 }
 
 /// Beyond this a `test_id` is not a catalog id (shared with `baseline::parse`).
@@ -1162,7 +1241,7 @@ identity_b = { type = "cookie", value = "session=b", resource_id = "2" }
         let msg = load_targets(src).unwrap_err().to_string();
         assert_eq!(
             msg,
-            "invalid TOML: unknown variant `basic`, expected `cookie` or `bearer` (bytes Some(85..92))"
+            "invalid TOML: unknown variant `***`, expected `cookie` or `bearer` (bytes Some(85..92))"
         );
         assert!(!msg.contains("SECRET"));
     }
@@ -1412,7 +1491,7 @@ identity_b = { type = "basic", value = "u:p", resource_id = "2" }
         assert!(matches!(err, ConfigError::Toml(_)));
         assert_eq!(
             err.to_string(),
-            "invalid TOML: unknown variant `basic`, expected `cookie` or `bearer` (bytes Some(158..165))"
+            "invalid TOML: unknown variant `***`, expected `cookie` or `bearer` (bytes Some(158..165))"
         );
         assert!(!err.to_string().contains("u:p"));
     }

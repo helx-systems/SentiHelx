@@ -2734,7 +2734,9 @@ fn init_without_a_terminal_and_without_the_flag_writes_nothing_and_exits_2() {
         .output()
         .unwrap();
     assert_eq!(code(&o), 2, "{}", err(&o));
-    assert!(err(&o).contains("--i-own-this"), "{}", err(&o));
+    // The error must not hand an agent the flag that skips the human: the owner runs init in a terminal.
+    assert!(!err(&o).contains("--i-own-this"), "{}", err(&o));
+    assert!(err(&o).contains("in a terminal"), "{}", err(&o));
     assert!(!dir.path().join("targets.toml").exists());
     // `--yes` is not an ownership attestation: init does not even take it.
     let o = bin(dir.path())
