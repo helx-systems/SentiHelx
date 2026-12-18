@@ -2792,6 +2792,9 @@ resource_id = \"{b}\"
             ("/api/resource/{id}", "/app/api/resource/{id}"),
             ("/api/resource/42", "/app/api/resource/42"),
             ("/x?a=1", "/app/x?a=1"),
+            // The query and fragment are not below the prefix: escapes and ';' there are not checked.
+            ("/x?a=%2e;b", "/app/x?a=%2e;b"),
+            ("/x#%2e;", "/app/x#%2e;"),
             ("/a/b/./c", "/app/a/b/./c"),
             ("/%C3%B1", "/app/%C3%B1"),
         ] {
