@@ -301,7 +301,7 @@ impl fmt::Display for ConfigError {
                 f,
                 "target {}: invalid override of '{test_id}' with path '{}': {}. Fix: use a path that starts with / and stays on the same host",
                 redact_urls(url),
-                redact_urls(path),
+                crate::redact::mask_secrets(path),
                 redact_urls(detail)
             ),
             Self::InvalidTargetUrl { url, detail } => write!(
@@ -1026,6 +1026,11 @@ pub fn validate_path_overrides(target: &Target, catalog: &Catalog) -> Result<(),
                 "the path is not in canonical form; it would be sent as '{}'; write it that way",
                 canonical.replace(ID_PROBE, "{id}")
             )));
+        }
+        // After the canonical-form check, which reports control characters better: the redactor strips them.
+        // The request line prints the path: one the redactor alters would show masked, not as sent.
+        if crate::redact::redact_body(path) != *path {
+            return Err(invalid("contains text the redactor would mask".into()));
         }
     }
     Ok(())
@@ -1930,6 +1935,22 @@ idor-second-identity = \"/v1/orders/{id}\""
         let only_tpl = "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"low\"\nmethod = \"GET\"\npath_template = \"/r/{id}\"\ncheck = \"security_headers\"\ncriterion = \"x\"\n";
         let e = override_in(only_tpl, "/new").unwrap_err();
         assert!(e.to_string().contains("does not define path"), "{e}");
+    }
+
+    #[test]
+    fn config_paths_rejects_text_the_redactor_would_mask_without_echoing_it() {
+        // Built at runtime: a complete token literal would trip the push protection of the host.
+        let token = format!("ghp_{}", "A".repeat(36));
+        let e = overrides(&format!("auth-bypass-admin = \"/hook/{token}\"")).unwrap_err();
+        assert!(
+            matches!(e, ConfigError::InvalidPathOverride { .. }),
+            "{e:?}"
+        );
+        let msg = e.to_string();
+        assert!(msg.contains("the redactor would mask"), "{msg}");
+        assert!(!msg.contains("ghp_") && !msg.contains(&token), "{msg}");
+        // A plain path still loads.
+        assert_eq!(overrides("auth-bypass-admin = \"/hook/plain\""), Ok(()));
     }
 
     #[test]

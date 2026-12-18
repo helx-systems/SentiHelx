@@ -501,7 +501,7 @@ impl<'a> Ctx<'a> {
         log.request.push_str(&format!(
             "{} {}\n{}\n\n",
             method.to_ascii_uppercase(),
-            redact::redact_urls(&url),
+            redact::mask_secrets(&url),
             header_lines(&headers)
         ));
         let resp = fetch(&self.client, method, &url, &headers)?;
@@ -522,7 +522,7 @@ impl<'a> Ctx<'a> {
             log.notes.push(format!(
                 "redirect {} not followed, Location: {}",
                 resp.status,
-                redact::redact_urls(&redact::strip_ansi(loc))
+                redact::mask_secrets(&redact::strip_ansi(loc))
             ));
         }
         if resp.status == 429 {
@@ -2835,6 +2835,42 @@ http_requests_total{user=\"u-secret\"} 7
             f.evidence
         );
         assert!(!is_vulnerable(&f.evidence), "{}", f.evidence);
+    }
+
+    #[test]
+    fn runner_masks_tokens_in_the_redirect_note() {
+        // Built at runtime: a complete token literal would trip the push protection of the host.
+        let loc = format!("/x/ghp_{}", "A".repeat(36));
+        let fx = spawn(move |_| reply(302, &[("Location", &loc)], ""));
+        let f = run_one(
+            "auth_bypass_baseline",
+            "GET",
+            "path = \"/admin\"",
+            &fx,
+            None,
+        );
+        assert!(
+            f.evidence
+                .contains("redirect 302 not followed, Location: /x/[REDACTED]"),
+            "{}",
+            f.evidence
+        );
+        assert!(!f.evidence.contains("ghp_"), "{}", f.evidence);
+    }
+
+    #[test]
+    fn runner_masks_tokens_in_the_request_line() {
+        let path = format!("/hook/ghp_{}", "A".repeat(36));
+        let fx = spawn(|_| reply(200, &[], "ok"));
+        let f = run_one(
+            "security_headers",
+            "GET",
+            &format!("path = \"{path}\""),
+            &fx,
+            None,
+        );
+        assert!(f.request.contains("/hook/[REDACTED]"), "{}", f.request);
+        assert!(!f.request.contains("ghp_"), "{}", f.request);
     }
 
     #[test]
