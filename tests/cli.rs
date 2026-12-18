@@ -3075,3 +3075,193 @@ fn unlisted_target_message_carries_the_custom_targets_path_into_the_init_command
     );
     assert!(!env.dir.path().join("other.toml").exists());
 }
+
+/// Puts `base_path` in the `[[target]]` (a top-level key: it has to come before the auth tables).
+fn set_base_path(env: &Env, base: &str) {
+    let p = env.dir.path().join("targets.toml");
+    let s = std::fs::read_to_string(&p).unwrap();
+    let s = s.replacen(
+        "owner = true\n",
+        &format!("owner = true\nbase_path = \"{base}\"\n"),
+        1,
+    );
+    std::fs::write(p, s).unwrap();
+}
+
+/// The plan from the `Checks:` line on.
+fn plan_checks(stderr: &str) -> &str {
+    &stderr[stderr.find("Checks:").unwrap()..]
+}
+
+#[test]
+fn dry_run_without_base_path_prints_the_plan_exactly_as_before() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let o = env.scan(&env.url(), &["--dry-run"], &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(!err(&o).contains("Base path"), "{}", err(&o));
+    assert_eq!(
+        plan_checks(&err(&o)).replace("\r\n", "\n"),
+        "Checks:\n\
+         \x20 [1/9] headers-csp-script-unsafe (GET /)\n\
+         \x20 [2/9] headers-csp-style-unsafe (GET /)\n\
+         \x20 [3/9] cors-reflected-credentials (OPTIONS /api/*)\n\
+         \x20 [4/9] auth-bypass-admin (GET /admin)\n\
+         \x20 [5/9] idor-second-identity (GET /api/resource/{id})\n\
+         \x20 [6/9] legacy-probe-disabled (GET /) [disabled]\n\
+         \x20 [7/9] cookies-flags (GET /)\n\
+         \x20 [8/9] headers-security-basic (GET /)\n\
+         \x20 [9/9] exposed-files (GET /)\n\
+         --dry-run: no request was sent.\n"
+    );
+}
+
+#[test]
+fn dry_run_with_base_path_prints_the_composed_paths_and_the_prefix() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    set_base_path(&env, "/app");
+    add_paths(&env, "cookies-flags = \"/c\"");
+    let o = env.scan(&env.url(), &["--dry-run"], &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    let e = err(&o);
+    assert!(e.contains("\nBase path: /app\n"), "{e}");
+    for line in [
+        "[1/9] headers-csp-script-unsafe (GET /app/)",
+        "[3/9] cors-reflected-credentials (OPTIONS /app/api/*)",
+        "[4/9] auth-bypass-admin (GET /app/admin)",
+        "[5/9] idor-second-identity (GET /app/api/resource/{id})",
+        // The override is shown below the prefix; the note keeps the catalog's own path.
+        "[7/9] cookies-flags (GET /app/c) [path override; catalog: /]",
+        "[9/9] exposed-files (GET /app/)",
+    ] {
+        assert!(e.contains(line), "{line}\n{e}");
+    }
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn dry_run_marks_the_checks_that_would_leave_the_prefix_and_never_shows_their_composed_path() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    set_base_path(&env, "/app");
+    let check = |id: &str, path: &str| {
+        format!(
+            "[[test]]\nid = \"{id}\"\ncategory = \"headers\"\nseverity = \"low\"\nmethod = \"GET\"\npath = \"{path}\"\ncheck = \"security_headers\"\ncriterion = \"x\"\n"
+        )
+    };
+    std::fs::write(
+        env.dir.path().join("catalog.toml"),
+        [
+            check("control", "/ok"),
+            check("no-slash", "admin"),
+            check("dotdot", "/../x"),
+            check("encoded", "/%2e%2e/x"),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let o = env.scan(&env.url(), &["--dry-run"], &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    let e = err(&o);
+    assert!(e.contains("[1/4] control (GET /app/ok)\n"), "{e}");
+    for line in [
+        "[2/4] no-slash (GET admin) [not run: path leaves base_path]",
+        "[3/4] dotdot (GET /../x) [not run: path leaves base_path]",
+        "[4/4] encoded (GET /%2e%2e/x) [not run: path leaves base_path]",
+    ] {
+        assert!(e.contains(line), "{line}\n{e}");
+    }
+    for composed in ["/appadmin", "/app/../x", "/app/%2e%2e/x"] {
+        assert!(!e.contains(composed), "{composed}\n{e}");
+    }
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn scan_with_base_path_sends_every_request_below_the_prefix() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    set_base_path(&env, "/app");
+    let o = env.scan(&env.url(), &["--yes"], &[]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    let lines = request_lines(&t);
+    assert_eq!(lines.len(), 21, "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .all(|l| l.split(' ').nth(1).is_some_and(|p| p.starts_with("/app/"))),
+        "{lines:?}"
+    );
+    assert!(lines.iter().all(|l| !l.contains("//")), "{lines:?}");
+}
+
+#[test]
+fn a_base_path_not_in_canonical_form_exits_1_before_any_request_without_echoing_it() {
+    for base in ["/app/", "app", "/a;b", "/%2e%2e", "/x?token=SECRETVALUE"] {
+        let t = target_server();
+        let env = Env::new(t.port, false);
+        set_base_path(&env, base);
+        for extra in [&["--yes"][..], &["--dry-run"][..]] {
+            let o = env.scan(&env.url(), extra, &[]);
+            assert_eq!(code(&o), 1, "{base} {extra:?}: {}{}", out(&o), err(&o));
+            assert!(err(&o).contains("invalid base_path"), "{base}: {}", err(&o));
+            assert!(!err(&o).contains("SECRETVALUE"), "{}", err(&o));
+            assert_eq!(t.hits.load(Ordering::SeqCst), 0, "{base}");
+        }
+    }
+}
+
+#[test]
+fn a_url_with_a_path_points_to_base_path() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let o = env.scan(&format!("{}/app", env.url()), &["--dry-run"], &[]);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(
+        err(&o).contains("set base_path in that [[target]]"),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn dry_run_marks_an_idor_whose_resource_id_would_leave_the_prefix() {
+    let t = target_server();
+    let env = Env::new(t.port, true);
+    set_base_path(&env, "/app");
+    let p = env.dir.path().join("targets.toml");
+    let s = std::fs::read_to_string(&p).unwrap();
+    std::fs::write(
+        &p,
+        s.replacen("resource_id = \"r1\"", "resource_id = \"..;\"", 1),
+    )
+    .unwrap();
+    let o = env.scan(&env.url(), &["--dry-run"], &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    let e = err(&o);
+    assert!(
+        e.contains(
+            "idor-second-identity (GET /api/resource/{id}) [not run: path leaves base_path]"
+        ),
+        "{e}"
+    );
+    assert!(!e.contains("/app/api/resource"), "{e}");
+    assert!(e.contains("auth-bypass-admin (GET /app/admin)"), "{e}");
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn dry_run_shows_the_composed_idor_path_when_the_resource_id_is_safe() {
+    let t = target_server();
+    let env = Env::new(t.port, true);
+    set_base_path(&env, "/app");
+    let o = env.scan(&env.url(), &["--dry-run"], &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(
+        err(&o).contains("idor-second-identity (GET /app/api/resource/{id})\n"),
+        "{}",
+        err(&o)
+    );
+}

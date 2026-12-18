@@ -64,7 +64,7 @@ impl Sentihelx {
     /// The listed entry for `given`. A URL that is not an origin gets the validation error, which shows only the
     /// origin; any other miss is "not listed" (`authorize` would show the path).
     fn listed(&self, given: &str) -> Result<&Target, String> {
-        config::validate_target_url(given).map_err(|e| e.to_string())?;
+        config::validate_target_url(given).map_err(|e| e.for_agent())?;
         scan::authorize(&self.state.targets, given).map_err(|_| {
             let shown: String = display_url(given).chars().take(200).collect();
             format!("target not listed by the operator: {shown}. Call list_targets for the allowed ones")
@@ -150,13 +150,20 @@ impl Sentihelx {
                 .iter()
                 .map(|t| {
                     let eff = runner::with_path_override(&target, t);
-                    json!({
+                    // Same composition and guard as the runner, so the plan never lists a path it will not send.
+                    let raw = eff.path.as_deref().or(eff.path_template.as_deref());
+                    let path = raw.map(|p| target.planned_path(p));
+                    let mut row = json!({
                         "id": t.id,
                         "category": t.category,
                         "method": t.method,
-                        "path": eff.path.as_deref().or(eff.path_template.as_deref()),
+                        "path": path.as_ref().and_then(|p| p.as_ref().ok()),
                         "enabled": t.enabled,
-                    })
+                    });
+                    if let Some(Err(msg)) = path {
+                        row["note"] = json!(format!("not run: {msg}"));
+                    }
+                    row
                 })
                 .collect();
             Ok::<_, scan::ScanError>(json!({

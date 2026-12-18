@@ -726,6 +726,9 @@ fn print_plan(
     scope: &str,
 ) {
     eprintln!("Target: {}", baseline::display_url(&target.url));
+    if let Some(base) = &target.base_path {
+        eprintln!("Base path: {}", strip_ansi(base));
+    }
     eprintln!("Scope: {}", strip_ansi(scope));
     eprintln!(
         "Authorized by {} (owner = true); IP pinned for the whole run: {}",
@@ -742,22 +745,30 @@ fn print_plan(
     );
     eprintln!("Checks:");
     for (i, t) in catalog.tests.iter().enumerate() {
-        let shown = |t: &config::TestDef| {
-            t.path
-                .as_deref()
-                .or(t.path_template.as_deref())
-                .unwrap_or("-")
-                .to_string()
+        fn shown(t: &config::TestDef) -> Option<&str> {
+            t.path.as_deref().or(t.path_template.as_deref())
+        }
+        let effective = runner::with_path_override(target, t);
+        // What the runner would request; a path it refuses is shown as written, never composed.
+        let (path, refused) = match shown(&effective) {
+            None => ("-".to_string(), String::new()),
+            Some(p) => match target.planned_path(p) {
+                Ok(composed) => (composed, String::new()),
+                Err(msg) => (p.to_string(), format!(" [not run: {msg}]")),
+            },
         };
-        let path = strip_ansi(&shown(&runner::with_path_override(target, t)));
-        let note = if t.enabled { "" } else { " [disabled]" };
+        let path = strip_ansi(&path);
         let over = if target.paths.contains_key(&t.id) {
-            format!(" [path override; catalog: {}]", strip_ansi(&shown(t)))
+            format!(
+                " [path override; catalog: {}]",
+                strip_ansi(shown(t).unwrap_or("-"))
+            )
         } else {
             String::new()
         };
+        let note = if t.enabled { "" } else { " [disabled]" };
         eprintln!(
-            "  [{}/{}] {} ({} {}){over}{note}",
+            "  [{}/{}] {} ({} {}){over}{refused}{note}",
             i + 1,
             catalog.tests.len(),
             strip_ansi(&t.id),

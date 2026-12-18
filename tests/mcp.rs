@@ -682,3 +682,107 @@ fn the_allowlist_can_come_from_the_environment() {
     assert!(text(&r, 0).contains(&url(&t)), "{r}");
     m.finish();
 }
+
+/// A target mounted under `/app`, with an override that a server could read as leaving the prefix.
+fn env_with_base_path(port: u16) -> (TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("targets.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "[[target]]\nurl = \"http://127.0.0.1:{port}\"\nowner = true\nallow_private = true\n\
+             allowed_methods = [\"GET\", \"OPTIONS\"]\nbase_path = \"/app\"\n\
+             [target.paths]\nauth-bypass-admin = \"/..;/admin\"\n"
+        ),
+    )
+    .unwrap();
+    (dir, path)
+}
+
+#[test]
+fn plan_lists_the_paths_below_the_prefix_and_marks_a_check_that_would_leave_it() {
+    let t = target_server();
+    let (dir, path) = env_with_base_path(t.port);
+    let mut m = Mcp::start(dir.path(), &path);
+    m.handshake();
+    let r = m.call(2, "plan", json!({"target": url(&t), "profile": "full"}));
+    assert!(!is_error(&r), "{r}");
+    let plan: Value = serde_json::from_str(&text(&r, 0)).unwrap();
+    let checks = plan["checks"].as_array().unwrap();
+    let row = |id: &str| checks.iter().find(|c| c["id"] == id).unwrap();
+    assert_eq!(row("headers-csp-script-unsafe")["path"], "/app/");
+    assert_eq!(row("cors-reflected-credentials")["path"], "/app/api/*");
+    assert_eq!(
+        row("idor-second-identity")["path"],
+        "/app/api/resource/{id}"
+    );
+    assert_eq!(row("exposed-files")["path"], "/app/");
+    // Refused by the same guard the runner uses: no path, and the reason, only on that row.
+    let refused = row("auth-bypass-admin");
+    assert!(refused["path"].is_null(), "{refused}");
+    assert_eq!(refused["note"], "not run: path leaves base_path");
+    for c in checks.iter().filter(|c| c["id"] != "auth-bypass-admin") {
+        assert!(c.get("note").is_none(), "{c}");
+    }
+    let listed = m.call(3, "list_targets", json!({}));
+    let rows: Vec<Value> = serde_json::from_str(&text(&listed, 0)).unwrap();
+    assert_eq!(
+        rows[0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["allow_private", "has_auth", "url"].map(String::from))
+    );
+    m.finish();
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_url_with_a_path_gets_the_agent_hint_not_the_one_for_the_operator() {
+    let t = target_server();
+    let (dir, path) = env_with_base_path(t.port);
+    let mut m = Mcp::start(dir.path(), &path);
+    m.handshake();
+    for tool in ["scan", "plan"] {
+        let r = m.call(10, tool, json!({"target": format!("{}/app", url(&t))}));
+        assert!(is_error(&r), "{tool}: {r}");
+        let msg = text(&r, 0);
+        assert!(
+            msg.contains("the operator sets base_path in targets.toml"),
+            "{msg}"
+        );
+        assert!(!msg.contains("set base_path in that [[target]]"), "{msg}");
+        assert!(!msg.contains("/app"), "{msg}");
+    }
+    m.finish();
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn plan_marks_an_idor_whose_resource_id_would_leave_the_prefix() {
+    let t = target_server();
+    let (dir, path) = env_with_base_path(t.port);
+    let mut s = std::fs::read_to_string(&path).unwrap();
+    s.push_str(
+        "[target.auth.identity_a]\ntype = \"bearer\"\nvalue = \"tok-a\"\nresource_id = \"..;\"\n\
+         [target.auth.identity_b]\ntype = \"bearer\"\nvalue = \"tok-b\"\nresource_id = \"r2\"\n",
+    );
+    std::fs::write(&path, s).unwrap();
+    let mut m = Mcp::start(dir.path(), &path);
+    m.handshake();
+    let r = m.call(2, "plan", json!({"target": url(&t), "profile": "full"}));
+    assert!(!is_error(&r), "{r}");
+    let plan: Value = serde_json::from_str(&text(&r, 0)).unwrap();
+    let idor = plan["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "idor-second-identity")
+        .unwrap();
+    assert!(idor["path"].is_null(), "{idor}");
+    assert_eq!(idor["note"], "not run: path leaves base_path");
+    m.finish();
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+}

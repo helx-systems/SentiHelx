@@ -72,6 +72,10 @@ pub struct Target {
     /// Paths by `test_id` that replace the catalog's for this target. Ordered: the plan and the fingerprint are deterministic.
     #[serde(default)]
     pub paths: BTreeMap<String, String>,
+    /// Path prefix the app is mounted under (`/app`); every request, override included, goes below it.
+    /// Absent = the root. Only the canonical form loads (`validate_base_path`).
+    #[serde(default)]
+    pub base_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -191,6 +195,11 @@ pub enum ConfigError {
     DuplicateTarget {
         url: String,
     },
+    /// `base_path` that is not in canonical form. The value is never repeated: it may be a pasted token.
+    InvalidBasePath {
+        url: String,
+        detail: &'static str,
+    },
     /// `user:pass@` in a target URL. Holds only the origin, so the error never repeats the credentials.
     UrlHasUserinfo {
         origin: String,
@@ -308,10 +317,10 @@ impl fmt::Display for ConfigError {
                 f,
                 "a target url has an '@' that is not part of a plain user:pass@ host, so it is not shown. A '#', '/', '?', '\\' or '@' in a password, or an email as the user name, splits the url. Fix: use only the origin (scheme, host and port); SentiHelx never sends credentials, paths or queries."
             ),
-            Self::UrlHasPathQueryOrFragment { origin, part } => write!(
-                f,
-                "target {origin}: the url has a {part}. SentiHelx sends requests only to the origin (scheme, host and port) plus each check's own path, so the {part} would never be sent. Fix: use {origin} as the url. Credentials cannot go in the url."
-            ),
+            Self::UrlHasPathQueryOrFragment { origin, part } => {
+                let hint = if *part == "path" { CLI_BASE_PATH_HINT } else { "" };
+                f.write_str(&origin_only_message(origin, part, hint))
+            }
             Self::UnknownCategory { given, valid } => write!(
                 f,
                 "unknown category '{}'. Valid categories: {}. Fix: pass one of them to --only (run `sentihelx checks` to see which check is in each)",
@@ -321,7 +330,12 @@ impl fmt::Display for ConfigError {
             Self::Io { path, detail } => write!(f, "{path}: {detail}"),
             Self::DuplicateTarget { url } => write!(
                 f,
-                "duplicate target in targets.toml: {}. Fix: delete one of the two [[target]] entries",
+                "duplicate target in targets.toml: {}. Fix: delete one of the two [[target]] entries; one entry per origin, base_path does not split it",
+                redact_urls(url)
+            ),
+            Self::InvalidBasePath { url, detail } => write!(
+                f,
+                "target {}: invalid base_path: {detail}. Fix: write it as /app (omit base_path to scan the root)",
                 redact_urls(url)
             ),
         }
@@ -329,6 +343,31 @@ impl fmt::Display for ConfigError {
 }
 
 impl std::error::Error for ConfigError {}
+
+impl ConfigError {
+    /// The message for the MCP server: an agent cannot edit `targets.toml`, so the `base_path` hint of a url with a
+    /// path tells it to pass the origin instead of to edit the file.
+    #[cfg_attr(not(feature = "mcp"), allow(dead_code))] // only the MCP server consumes it
+    pub(crate) fn for_agent(&self) -> String {
+        match self {
+            Self::UrlHasPathQueryOrFragment {
+                origin,
+                part: "path",
+            } => origin_only_message(origin, "path", MCP_BASE_PATH_HINT),
+            other => other.to_string(),
+        }
+    }
+}
+
+const CLI_BASE_PATH_HINT: &str = " If the app is mounted under a path prefix, set base_path in that [[target]]; never put a token in it.";
+#[cfg_attr(not(feature = "mcp"), allow(dead_code))]
+const MCP_BASE_PATH_HINT: &str = " Pass the origin; the operator sets base_path in targets.toml.";
+
+fn origin_only_message(origin: &str, part: &str, hint: &str) -> String {
+    format!(
+        "target {origin}: the url has a {part}. SentiHelx builds each request from the origin (scheme, host and port), the target's base_path if it has one, and the check's own path, so the {part} would never be sent. Fix: use {origin} as the url.{hint} Credentials cannot go in the url."
+    )
+}
 
 /// Uses only the message and the span: toml's `Display` quotes fragments of the file,
 /// and in `targets.toml` that fragment can be a secret.
@@ -626,6 +665,9 @@ pub fn load_targets(src: &str) -> Result<Targets, ConfigError> {
         if !seen_urls.insert(canonical_url(&parsed)) {
             return Err(ConfigError::DuplicateTarget { url: t.url.clone() });
         }
+        if let Some(base) = &t.base_path {
+            validate_base_path(&t.url, base)?;
+        }
         if !t.owner {
             return Err(ConfigError::MissingOwner { url: t.url.clone() });
         }
@@ -657,6 +699,135 @@ pub fn load_targets(src: &str) -> Result<Targets, ConfigError> {
         }
     }
     Ok(targets)
+}
+
+/// `base_path` must already be in the one canonical form, so what the plan shows is what is sent and equal
+/// prefixes have equal fingerprints. Rejects instead of normalizing, and no message repeats the value: it may
+/// be a token pasted by mistake.
+fn validate_base_path(url: &str, base: &str) -> Result<(), ConfigError> {
+    let invalid = |detail: &'static str| ConfigError::InvalidBasePath {
+        url: url.to_owned(),
+        detail,
+    };
+    if base.is_empty() || base == "/" {
+        return Err(invalid("omit base_path to scan the root"));
+    }
+    if !base.starts_with('/') {
+        return Err(invalid("must start with '/'"));
+    }
+    if base.ends_with('/') {
+        return Err(invalid("must not end with '/'"));
+    }
+    if base.contains("//") {
+        return Err(invalid("must not contain '//'"));
+    }
+    if base
+        .bytes()
+        .any(|b| !(b.is_ascii_alphanumeric() || b"._~-/%".contains(&b)))
+    {
+        return Err(invalid(BASE_PATH_CHARS));
+    }
+    match check_escapes(base) {
+        Err(EscapeError::Ascii) => return Err(invalid(BASE_PATH_CHARS)),
+        Err(EscapeError::Utf8) => return Err(invalid("percent-escapes must form valid UTF-8")),
+        Ok(()) => {}
+    }
+    // `check_escapes` guarantees two hex digits after every `%`.
+    if base
+        .split('%')
+        .skip(1)
+        .any(|r| r.bytes().take(2).any(|b| b.is_ascii_lowercase()))
+    {
+        return Err(invalid("percent-escapes must use uppercase hex digits"));
+    }
+    if base.split('/').any(|s| s == "." || s == "..") {
+        return Err(invalid("must not contain '.' or '..' segments"));
+    }
+    // Like check ids: a token in the prefix would come out unmasked in every request line and report.
+    if crate::redact::redact_body(base) != base {
+        return Err(invalid("contains text the redactor would mask"));
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum EscapeError {
+    /// A `%` without two hex digits, or an escape of an ASCII byte (`%2e`, `%2f`, `%3b`, `%25`, `%20`).
+    Ascii,
+    /// The decoded bytes are not UTF-8: overlong forms (`%C0%AE` is `.` for some servers), surrogates, truncated sequences.
+    Utf8,
+}
+
+/// Every `%XX` of `s` must be a byte of 0x80 or more, and the bytes with them decoded must be valid UTF-8, so
+/// an escape can only spell a non-ASCII character. Shared by `base_path` and the path below it.
+fn check_escapes(s: &str) -> Result<(), EscapeError> {
+    let bytes = s.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let byte = bytes
+                .get(i + 1..i + 3)
+                .and_then(|h| std::str::from_utf8(h).ok())
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+                .filter(|&v| v >= 0x80)
+                .ok_or(EscapeError::Ascii)?;
+            decoded.push(byte);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    std::str::from_utf8(&decoded)
+        .map(drop)
+        .map_err(|_| EscapeError::Utf8)
+}
+
+const BASE_PATH_CHARS: &str =
+    "only letters, digits, '.', '_', '~', '-', '/' and %XX for non-ASCII bytes are allowed";
+
+impl Target {
+    /// The path to request for the check path `path`: `base_path` + `path`. The only place that composes it
+    /// (runner, `--dry-run` and the MCP plan share it), so the plan never shows a path the runner does not send.
+    /// With a `base_path` the result must stay below it: `Err` for a path that does not start with `/`, that
+    /// the URL parser resolves out of the prefix (`/../x`, `/%2e%2e/x`), that has a `;` or whose `%XX` escapes
+    /// are not non-ASCII UTF-8 (`%2e`, `%2f`, `%5c`, `%3b`, `%25`, `%20`, an overlong `%C0%AE`): a server may read
+    /// those as separators or dots. The `{id}` of a template is checked as literal text; `planned_path` checks the
+    /// real `resource_id`, and the runner does when it sends. Without `base_path`, `path` is returned as is.
+    pub fn request_path(&self, path: &str) -> Result<String, &'static str> {
+        const LEAVES: &str = "path leaves base_path";
+        let Some(base) = &self.base_path else {
+            return Ok(path.to_string());
+        };
+        if !path.starts_with('/') {
+            return Err(LEAVES);
+        }
+        let composed = format!("{base}{path}");
+        let origin = Url::parse(&self.url)
+            .map_err(|_| LEAVES)?
+            .origin()
+            .ascii_serialization();
+        let sent = Url::parse(&format!("{origin}{composed}")).map_err(|_| LEAVES)?;
+        if !sent.path().starts_with(&format!("{base}/")) {
+            return Err(LEAVES);
+        }
+        // The query and the fragment are not part of the path a server routes on.
+        let routed = path.split(['?', '#']).next().unwrap_or_default();
+        if routed.contains(';') || check_escapes(routed).is_err() {
+            return Err(LEAVES);
+        }
+        Ok(composed)
+    }
+
+    /// `request_path` for the plan: a template's `{id}` is checked with the `resource_id` the runner will
+    /// substitute (identity A's), so the plan refuses what the runner would. The path shown keeps the `{id}`.
+    pub fn planned_path(&self, path: &str) -> Result<String, &'static str> {
+        if let Some(auth) = &self.auth {
+            self.request_path(&path.replace("{id}", &auth.identity_a.resource_id))?;
+        }
+        self.request_path(path)
+    }
 }
 
 /// Methods the default catalog sends; `init` allows exactly these (a test keeps both lists in step).
@@ -939,7 +1110,8 @@ pub fn identity_expired(id: &Identity, now_rfc3339: &str) -> Result<bool, Config
 /// no tokens, identities or `expires_at`. The `[target.paths]` paths are part of what is authorized:
 /// if the map is not empty it is appended to the end of the array as `[test_id, path]` pairs sorted by
 /// `test_id`; with an empty map the serialization is byte for byte the one from before path overrides existed, so targets
-/// without overrides keep their fingerprint (baseline reports have already been issued).
+/// without overrides keep their fingerprint (baseline reports have already been issued). A `base_path` is appended after
+/// that, as the object `{"base_path": "<value>"}`; without one nothing is appended, for the same reason.
 pub fn target_fingerprint(target: &Target) -> String {
     let mut methods: Vec<String> = target
         .allowed_methods
@@ -961,6 +1133,9 @@ pub fn target_fingerprint(target: &Target) -> String {
         if let Some(a) = canonical.as_array_mut() {
             a.push(serde_json::json!(paths));
         }
+    }
+    if let (Some(base), Some(a)) = (&target.base_path, canonical.as_array_mut()) {
+        a.push(serde_json::json!({ "base_path": base }));
     }
     let digest = Sha256::digest(canonical.to_string().as_bytes());
     digest.iter().take(6).map(|b| format!("{b:02x}")).collect()
@@ -1002,6 +1177,7 @@ allowed_methods = ["GET", "HEAD", "OPTIONS"]
             allow_private: false,
             auth: None,
             paths: Default::default(),
+            base_path: None,
         }
     }
 
@@ -1581,6 +1757,15 @@ follow_redirects = false
     #[test]
     fn config_fingerprint_without_paths_matches_develop() {
         assert_eq!(fp_of(FP_BASE), "4cded4b70af5");
+    }
+
+    /// Golden value for a target with `[target.paths]`: baselines emitted with overrides must keep matching.
+    #[test]
+    fn config_fingerprint_with_paths_matches_main() {
+        let src = format!(
+            "{FP_BASE}[target.paths]\nauth-bypass-admin = \"/panel\"\ncookies-flags = \"/c\"\n"
+        );
+        assert_eq!(fp_of(&src), "dd116812c4e9");
     }
 
     fn paths_target(extra: &str) -> Target {
@@ -2388,7 +2573,7 @@ resource_id = \"{b}\"
             .to_string();
         assert_eq!(
             msg,
-            "target https://h.test: the url has a path. SentiHelx sends requests only to the origin (scheme, host and port) plus each check's own path, so the path would never be sent. Fix: use https://h.test as the url. Credentials cannot go in the url."
+            "target https://h.test: the url has a path. SentiHelx builds each request from the origin (scheme, host and port), the target's base_path if it has one, and the check's own path, so the path would never be sent. Fix: use https://h.test as the url. If the app is mounted under a path prefix, set base_path in that [[target]]; never put a token in it. Credentials cannot go in the url."
         );
     }
 
@@ -2442,5 +2627,257 @@ resource_id = \"{b}\"
     fn load_targets_accepts_an_empty_or_comment_only_file() {
         assert!(load_targets("").unwrap().targets.is_empty());
         assert!(load_targets("# none\n").unwrap().targets.is_empty());
+    }
+
+    fn targets_with_base(base: &str) -> String {
+        format!("[[target]]\nurl = \"https://h.test\"\nowner = true\nbase_path = '{base}'\n")
+    }
+
+    fn base_error(base: &str) -> Option<ConfigError> {
+        load_targets(&targets_with_base(base)).err()
+    }
+
+    #[test]
+    fn base_path_accepts_only_the_canonical_form() {
+        for ok in ["/app", "/App", "/app/v1", "/a-b_c.d~e", "/%C3%B1"] {
+            let t = load_targets(&targets_with_base(ok)).unwrap_or_else(|e| panic!("{ok}: {e}"));
+            assert_eq!(t.targets[0].base_path.as_deref(), Some(ok));
+        }
+        // The redactor does not know `ghp_` tokens; these two it masks.
+        const AKIA: &str = "/AKIAIOSFODNN7EXAMPLE";
+        const JWT: &str = "/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl";
+        for bad in [
+            "",
+            "/",
+            "app",
+            "/app/",
+            "//x",
+            "/a//b",
+            "/app/..",
+            "/./app",
+            "/%2e%2e",
+            "/%2E/x",
+            "/a%2fb",
+            "/a%3bb",
+            "/a%zz",
+            "/%c3%b1",
+            "/%C0%AE",
+            "/app/%C0%AE%C0%AE",
+            "/%E0%80%AE",
+            "/%C3",
+            "/%FF",
+            "/a;b",
+            "/a b",
+            "/\u{f1}",
+            "/a{b}",
+            "/app?x=1",
+            "/app#f",
+            "/a\\b",
+            "https://h/app",
+            AKIA,
+            JWT,
+        ] {
+            assert!(
+                matches!(base_error(bad), Some(ConfigError::InvalidBasePath { .. })),
+                "{bad:?} must be rejected as InvalidBasePath, got {:?}",
+                base_error(bad)
+            );
+        }
+    }
+
+    #[test]
+    fn base_path_errors_never_echo_the_value() {
+        for (bad, secrets) in [
+            ("https://u:p@h/x", vec!["u:p", "https://u"]),
+            ("/x?token=SECRET", vec!["SECRET", "token="]),
+            ("/AKIAIOSFODNN7EXAMPLE", vec!["AKIA"]),
+            (
+                "/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl",
+                vec!["eyJ"],
+            ),
+        ] {
+            let msg = base_error(bad).expect(bad).to_string();
+            assert!(msg.contains("invalid base_path"), "{msg}");
+            for secret in secrets {
+                assert!(!msg.contains(secret), "{bad}: {msg}");
+            }
+            assert!(!msg.contains(bad), "{bad}: {msg}");
+        }
+    }
+
+    #[test]
+    fn base_path_error_details_are_fixed_text_per_class() {
+        for (bad, detail) in [
+            ("", "omit base_path to scan the root"),
+            ("/", "omit base_path to scan the root"),
+            ("app", "must start with '/'"),
+            ("/app/", "must not end with '/'"),
+        ] {
+            match base_error(bad) {
+                Some(ConfigError::InvalidBasePath { detail: got, .. }) => {
+                    assert!(got.contains(detail), "{bad:?}: {got}")
+                }
+                other => panic!("{bad:?}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn base_path_is_part_of_the_fingerprint_and_keeps_old_ones() {
+        let with = |extra: &str| format!("{FP_BASE}{extra}");
+        const PATHS: &str =
+            "[target.paths]\nauth-bypass-admin = \"/panel\"\ncookies-flags = \"/c\"\n";
+        // base_path is a top-level key of the [[target]]: it must come before the [target.paths] table.
+        let base_only = fp_of(&with("base_path = \"/app\"\n"));
+        let paths_only = fp_of(&with(PATHS));
+        let both = fp_of(&format!("{FP_BASE}base_path = \"/app\"\n{PATHS}"));
+        assert_eq!(fp_of(FP_BASE), "4cded4b70af5");
+        assert_eq!(paths_only, "dd116812c4e9");
+        // Independent golden: sha256 of ["sentihelx.target/1",url,owner,methods,false,false,{"base_path":"/app"}].
+        assert_eq!(base_only, "a7c75505cd44");
+        assert_eq!(both, "455d2e4bc840");
+        assert_ne!(base_only, fp_of(&with("base_path = \"/App\"\n")));
+        assert_ne!(base_only, paths_only);
+        assert_ne!(both, paths_only);
+        assert_ne!(both, base_only);
+    }
+
+    #[test]
+    fn the_url_with_a_path_points_to_base_path_and_query_does_not() {
+        let path = validate_target_url("https://h.test/app")
+            .unwrap_err()
+            .to_string();
+        assert!(path.contains("base_path"), "{path}");
+        assert!(!path.contains("/app"), "{path}");
+        let query = validate_target_url("https://h.test/?a=1")
+            .unwrap_err()
+            .to_string();
+        assert!(!query.contains("set base_path"), "{query}");
+        let frag = validate_target_url("https://h.test/#x")
+            .unwrap_err()
+            .to_string();
+        assert!(!frag.contains("set base_path"), "{frag}");
+    }
+
+    #[test]
+    fn two_entries_for_one_origin_with_different_prefixes_are_duplicates() {
+        let src = "[[target]]\nurl = \"https://h.test\"\nowner = true\nbase_path = \"/app1\"\n\
+                   [[target]]\nurl = \"https://h.test\"\nowner = true\nbase_path = \"/app2\"\n";
+        let e = load_targets(src).unwrap_err();
+        assert!(matches!(e, ConfigError::DuplicateTarget { .. }), "{e:?}");
+        assert!(e.to_string().contains("one entry per origin"), "{e}");
+    }
+
+    fn based(base: Option<&str>) -> Target {
+        let mut t = target_with_methods(&["GET"]);
+        t.base_path = base.map(str::to_string);
+        t
+    }
+
+    #[test]
+    fn request_path_without_base_path_returns_the_path_untouched() {
+        let t = based(None);
+        for p in ["/admin", "admin", "/../x", "/%2e%2e/x", "/a;b", ""] {
+            assert_eq!(t.request_path(p), Ok(p.to_string()), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn request_path_composes_below_the_base_path() {
+        let t = based(Some("/app"));
+        for (path, want) in [
+            ("/admin", "/app/admin"),
+            ("/", "/app/"),
+            ("/.env", "/app/.env"),
+            ("/api/resource/{id}", "/app/api/resource/{id}"),
+            ("/api/resource/42", "/app/api/resource/42"),
+            ("/x?a=1", "/app/x?a=1"),
+            // The query and fragment are not below the prefix: escapes and ';' there are not checked.
+            ("/x?a=%2e;b", "/app/x?a=%2e;b"),
+            ("/x#%2e;", "/app/x#%2e;"),
+            ("/a/b/./c", "/app/a/b/./c"),
+            ("/%C3%B1", "/app/%C3%B1"),
+        ] {
+            assert_eq!(t.request_path(path), Ok(want.to_string()), "{path}");
+        }
+        assert_eq!(
+            based(Some("/%C3%B1/v1")).request_path("/x"),
+            Ok("/%C3%B1/v1/x".to_string())
+        );
+    }
+
+    #[test]
+    fn request_path_rejects_whatever_leaves_the_base_path() {
+        let t = based(Some("/app"));
+        for path in [
+            // no leading '/': the parser would fold these back below the prefix or into a query
+            "\\x",
+            "admin",
+            "",
+            "?x=1",
+            // resolved out of the prefix by the URL parser
+            "/../x",
+            "/%2e%2e/x",
+            "/%2E%2E/x",
+            "/a/../../x",
+            // separators a server may reinterpret
+            "/..;/admin",
+            "/x;y",
+            "/api/..%2f..%2fx",
+            "/api/..%2F..%2Fx",
+            "/%5c../x",
+            "/%5C../x",
+            "/a%2eb/x",
+            // percent-escapes that are not non-ASCII UTF-8: overlong dots, double encoding, other ASCII bytes
+            "/%C0%AE%C0%AE/admin",
+            "/%252e%252e/x",
+            "/a%3bb",
+            "/a%20b",
+            "/a%zz",
+            "/%C3",
+        ] {
+            assert_eq!(
+                t.request_path(path),
+                Err("path leaves base_path"),
+                "{path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn planned_path_checks_the_template_with_the_real_resource_id() {
+        let mut t = based(Some("/app"));
+        let tpl = "/api/resource/{id}";
+        assert_eq!(
+            t.planned_path(tpl),
+            Ok("/app/api/resource/{id}".to_string())
+        );
+        let id = |rid: &str| Identity {
+            resource_id: rid.into(),
+            ..identity(None)
+        };
+        t.auth = Some(Auth {
+            identity_a: id("42"),
+            identity_b: id("77"),
+        });
+        assert_eq!(
+            t.planned_path(tpl),
+            Ok("/app/api/resource/{id}".to_string())
+        );
+        t.auth = Some(Auth {
+            identity_a: id("..;"),
+            identity_b: id("77"),
+        });
+        assert_eq!(
+            t.request_path(tpl),
+            Ok("/app/api/resource/{id}".to_string())
+        );
+        assert_eq!(t.planned_path(tpl), Err("path leaves base_path"));
+        // Only identity A's id is substituted by the runner.
+        t.auth = Some(Auth {
+            identity_a: id("42"),
+            identity_b: id("..;"),
+        });
+        assert!(t.planned_path(tpl).is_ok());
     }
 }

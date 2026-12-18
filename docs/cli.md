@@ -104,7 +104,7 @@ The baseline must be a `--format json` report of the same target (`sentihelx.rep
 
 Checks that passed in both runs, or had no verdict in both, are only counted. The comparison appears as a section in the Markdown report, as a `baseline` object in the JSON report and as `baselineState` on each SARIF result.
 
-The command exits 1 before sending any request if the baseline file is unreadable, larger than 4 MiB, not valid JSON, not `sentihelx.report/1`, missing `target` (regenerate it) or from another URL. If the URL matches but the allowlist fingerprint differs, the run continues and warns that the allowlist changed.
+The command exits 1 before sending any request if the baseline file is unreadable, larger than 4 MiB, not valid JSON, not `sentihelx.report/1`, missing `target` (regenerate it) or from another URL. If the URL matches but the allowlist fingerprint differs, the run continues and warns that the allowlist changed. Changing `base_path` changes the fingerprint but not the URL, so a baseline from before the change is compared anyway, with only that warning: regenerate the baseline after you change `base_path`.
 
 ### Interrupting
 
@@ -222,6 +222,7 @@ url = "https://staging.example.com"
 owner = true
 allowed_methods = ["GET", "OPTIONS"]
 allow_private = false
+base_path = "/app"                   # optional: the app is mounted at https://staging.example.com/app/
 
 [target.paths]                       # optional
 auth-bypass-admin = "/panel"
@@ -242,32 +243,44 @@ expires_at = "2026-12-31T00:00:00Z"
 
 | Key | Meaning |
 |---|---|
-| `url` | Required. `http` or `https` with a host. No `user:password@`. SentiHelx uses only the scheme, host and port. Each check requests its own path on that origin, so a path (other than `/`), a query or a fragment is rejected when the file loads. Two entries that point to the same place are rejected. |
+| `url` | Required. `http` or `https` with a host. No `user:password@`. It is an origin: scheme, host and port. A path (other than `/`), a query or a fragment is rejected when the file loads; to scan an app mounted under a path prefix, use `base_path`. Two entries for the same origin are rejected, whatever their `base_path`. |
 | `owner` | Required, must be `true`. A missing or false value aborts the load, before any request. |
 | `allowed_methods` | HTTP methods SentiHelx may send to this target. A check whose method is missing is `not_run` with the reason `method not allowed`. The bundled checks use `GET` and `OPTIONS`. |
 | `allow_private` | Default `false`. Set `true` for a target that resolves to a loopback, private, link-local or other reserved address. `sentihelx init` sets it for you when the host is `localhost` or a private or loopback IP. |
 | `follow_redirects` | Accepted only as `false`. Redirects are never followed; the check evaluates the 3xx answer. |
 | `[target.auth.identity_a]`, `[target.auth.identity_b]` | Both or neither. Only `idor-second-identity` sends these credentials. `type` is `bearer` (sent as `Authorization: Bearer <value>`) or `cookie` (`value` is sent as the `Cookie` header). `resource_id` is a single path segment. `label` and `expires_at` are optional; `expires_at` is RFC 3339. |
+| `base_path` | Optional. The path prefix the app is mounted under, such as `/app`. Every request goes below it. See below. |
 | `[target.paths]` | Replace the path a check requests, by check id. See below. |
 
 Unknown keys, a malformed `expires_at` or a misspelled table abort the load with exit 1.
 
 `idor-second-identity` asks for `GET /api/resource/{id}` using `identity_b`'s credential and `identity_a`'s `resource_id`. A 2xx answer with a body means identity B can read A's resource. If `identity_b` has expired, or there is no `[target.auth]`, the check is `not_run`.
 
+### base_path
+
+An app mounted at `https://host/app/` cannot be scanned from its origin, because each check would request `/.env`, not `/app/.env`. Set `base_path = "/app"` on that `[[target]]` and every check requests below it: `/app/`, `/app/admin`, `/app/.env`, `/app/api/*`, the random baselines of `auth-bypass-admin` and `exposed-files` and the 11 probes of `exposed-files`. `url` stays the origin, and SentiHelx never derives the prefix from it.
+
+- Only the canonical form loads, and anything else is an error that does not repeat the value: it starts with `/`, is not `/` and does not end with `/` (to scan the root, omit the key), has no `//`, and is written with letters, digits, `.`, `_`, `~`, `-` and `/`. Case is kept (`/App` is not `/app`). A non-ASCII character is written as uppercase `%XX` bytes of valid UTF-8, such as `/%C3%B1`. A `.` or `..` segment, `;`, `?`, `#`, `\`, spaces, an encoded ASCII byte (`%2e`, `%2f`, `%3b`) and text the redactor would mask are rejected. The redactor does not recognize every token format, so never put a token in `base_path`.
+- A prefix cannot be left. A request whose path the URL parser would resolve outside the prefix (`/../x`, `/%2e%2e/x`), that has no leading `/`, or whose path (before any `?`) has a `;` or a `%XX` escape that is not a non-ASCII byte of valid UTF-8 (`%2e`, `%2f`, `%5c`, `%3b`, `%25`, `%20`, an overlong `%C0%AE`; a server may read them as a dot or a separator) is `not_run` with the reason `path leaves base_path`, and sends nothing. This applies to catalog checks, `[target.paths]` overrides and `resource_id`. The plan applies the same test, with the `resource_id` of identity A in the IDOR template.
+- Probes at the root of the host are not sent while a prefix is set: `/server-status`, `/metrics` and `/actuator/env` are requested as `/app/server-status` and so on. To check the root, use another entry without a prefix in another `targets.toml`.
+- One origin has one entry, so two prefixes on the same origin need two files.
+- `base_path` is part of the allowlist fingerprint. A target without it keeps the fingerprint it had before the key existed.
+- The plan prints the composed path of each check and a `Base path:` line. A check the guard refuses shows its path as written and `[not run: path leaves base_path]`.
+
 ### Path overrides
 
 `[target.paths]` maps a check id to the path that check should request on this target. Every check except `exposed-files` accepts one. A path override is checked at load time, also with `--dry-run`:
 
-- It starts with `/`, contains no `//` and cannot change the origin.
+- It starts with `/`, contains no `//` and cannot change the origin. With a `base_path` it is relative to it: `/panel` is requested as `/app/panel`.
 - It is written the way it will be sent: non-ASCII characters and spaces percent-encoded, no `.` or `..` segments, no `\`, `#` or control characters. The error shows the form to copy.
 - The IDOR template must contain `{id}`. Other checks must not.
 - An id that does not exist in the catalog is an error, so typos show up. An override for a disabled check is accepted and ignored.
 
-The plan marks each overridden check with the path in use and the catalog path. Overrides are part of the allowlist fingerprint.
+The plan marks each overridden check with the path in use and the catalog path (without the `base_path`). Overrides are part of the allowlist fingerprint.
 
 ### Fingerprint
 
-The report shows a 12-character fingerprint: a SHA-256 prefix over what the allowlist authorizes for the target (URL, owner, methods, flags, path overrides). Credentials are not in it. A baseline run warns when the fingerprint changed, because the two runs then authorized different things.
+The report shows a 12-character fingerprint: a SHA-256 prefix over what the allowlist authorizes for the target (URL, owner, methods, flags, path overrides, `base_path`). Credentials are not in it. A baseline run warns when the fingerprint changed, because the two runs then authorized different things.
 
 ## Exit codes
 
