@@ -386,6 +386,26 @@ fn pem_material_len(b: &[u8]) -> usize {
     end
 }
 
+/// Vendor tokens that start with a fixed prefix: `(prefix, extra body bytes, minimum body length)`.
+/// The body alphabet is ASCII alphanumerics plus the extra bytes. The minimums are conservative floors, not
+/// the vendors' formats. There is no maximum: a longer run is masked whole, so no tail stays visible.
+/// Prefixes match case-sensitively, as the vendors issue them.
+const PREFIXED: &[(&[u8], &[u8], usize)] = &[
+    (b"ghp_", b"", 36),
+    (b"gho_", b"", 36),
+    (b"ghu_", b"", 36),
+    (b"ghr_", b"", 36),
+];
+
+/// Length of a `PREFIXED` token at the start of `b`, prefix included. Under the minimum there is no match.
+fn prefixed_len(b: &[u8]) -> Option<usize> {
+    PREFIXED.iter().find_map(|&(prefix, extra, min)| {
+        let body = b.strip_prefix(prefix)?;
+        let n = run(body, |c| c.is_ascii_alphanumeric() || extra.contains(&c));
+        (n >= min).then_some(prefix.len() + n)
+    })
+}
+
 /// Length of the secret starting at `b[0]`, if there is a high-confidence pattern.
 fn secret_len(b: &[u8]) -> Option<usize> {
     if let Some(n) = basic_len(b) {
@@ -413,6 +433,9 @@ fn secret_len(b: &[u8]) -> Option<usize> {
     if b.starts_with(b"AKIA") || b.starts_with(b"ASIA") {
         let n = run(&b[4..], |c| c.is_ascii_uppercase() || c.is_ascii_digit());
         return (n == 16).then_some(20);
+    }
+    if let Some(n) = prefixed_len(b) {
+        return Some(n);
     }
     if b.starts_with(b"-----BEGIN ") {
         const TAIL: &[u8] = b"PRIVATE KEY-----";
@@ -561,8 +584,8 @@ fn labeled(b: &[u8], before: &[u8]) -> Option<(usize, usize)> {
     (end > start).then_some((keep, end))
 }
 
-/// Replaces with `[REDACTED]` `Bearer <token>`, `Basic <b64>`, JWT (`eyJ..`), `AKIA` + 16 and
-/// `-----BEGIN ... PRIVATE KEY-----` blocks; and the value of `cookie:` and of `key=value`
+/// Replaces with `[REDACTED]` `Bearer <token>`, `Basic <b64>`, JWT (`eyJ..`), `AKIA` + 16, GitHub
+/// classic tokens (`ghp_`, `gho_`, `ghu_`, `ghr_`) and `-----BEGIN ... PRIVATE KEY-----` blocks; and the value of `cookie:` and of `key=value`
 /// (`KV_KEYS` list). Manual matchers, without the `regex` crate.
 pub(crate) fn mask_secrets(text: &str) -> String {
     scan_secrets(&redact_urls(text))
@@ -1274,6 +1297,79 @@ after the key",
         });
         rx.recv_timeout(std::time::Duration::from_secs(10))
             .expect("redaction did not finish in 10 s")
+    }
+
+    /// `prefix` followed by `n` alphanumerics. Built at runtime: a complete literal token would trip the
+    /// push protection of the hosting service.
+    fn token(prefix: &str, n: usize) -> String {
+        format!("{prefix}{}", "A".repeat(n))
+    }
+
+    /// Checks one `PREFIXED` row. Contexts are neutral on purpose: behind a `KV_KEYS` key, `Bearer ` or a
+    /// sensitive JSON key another rule already masks the value and the test would pass without the row.
+    fn assert_prefixed_family(prefix: &str, extra: &str, min: usize) {
+        let full = token(prefix, min);
+        assert_eq!(mask_secrets(&full), MASK, "{prefix}: minimum body");
+        for lead in ["\"", "/", "x=", " ", "see ", "/repo/", "("] {
+            assert_eq!(
+                mask_secrets(&format!("{lead}{full}")),
+                format!("{lead}{MASK}"),
+                "{prefix}: after {lead:?}"
+            );
+        }
+        assert_eq!(
+            redact_body(&format!("{{\"note\":\"{full}\"}}")),
+            format!("{{\"note\":\"{MASK}\"}}"),
+            "{prefix}: JSON string under a neutral key"
+        );
+        let longer = format!("{full}{}", "b9".repeat(30));
+        assert_eq!(
+            mask_secrets(&format!("a {longer} z")),
+            format!("a {MASK} z"),
+            "{prefix}: longer body"
+        );
+        for c in extra.chars() {
+            let tail = format!("{full}{c}Zz9");
+            assert_eq!(
+                mask_secrets(&tail),
+                MASK,
+                "{prefix}: extra byte {c:?} is part of the body"
+            );
+        }
+        // Near misses that only one rule protects.
+        let short = token(prefix, min - 1);
+        assert_eq!(
+            mask_secrets(&format!("a {short} z")),
+            format!("a {short} z"),
+            "{prefix}: one under the minimum"
+        );
+        let glued = format!("x{full}");
+        assert_eq!(
+            mask_secrets(&glued),
+            glued,
+            "{prefix}: preceded by an alphanumeric"
+        );
+        for c in ['_', '-', '.'].into_iter().filter(|c| !extra.contains(*c)) {
+            let split = format!("{}{c}{}", token(prefix, min - 1), "A".repeat(5));
+            assert_eq!(
+                mask_secrets(&split),
+                split,
+                "{prefix}: {c:?} is not in the alphabet"
+            );
+            let tail = format!("{full}{c}Zz9");
+            assert_eq!(
+                mask_secrets(&tail),
+                format!("{MASK}{c}Zz9"),
+                "{prefix}: {c:?} ends the run"
+            );
+        }
+    }
+
+    #[test]
+    fn mask_secrets_github_classic_tokens() {
+        for prefix in ["ghp_", "gho_", "ghu_", "ghr_"] {
+            assert_prefixed_family(prefix, "", 36);
+        }
     }
 
     #[test]

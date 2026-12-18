@@ -1288,6 +1288,7 @@ criterion = \"x\"
     #[test]
     fn config_catalog_id_with_excess_length_control_chars_or_secret_fails() {
         let long_id = "a".repeat(MAX_ID_BYTES + 1);
+        let ghp_id = format!("deploy-ghp_{}", "A".repeat(36));
         for (name, src) in [
             ("201 bytes", catalog_with_id(&long_id)),
             ("newline", catalog_with_id("a\\nb")),
@@ -1295,6 +1296,7 @@ criterion = \"x\"
                 "what the redactor alters",
                 catalog_with_id("token=abcdefghijklmnop"),
             ),
+            ("a GitHub token", catalog_with_id(&ghp_id)),
         ] {
             let err = load_catalog(&src).expect_err(name);
             assert!(
@@ -1303,7 +1305,8 @@ criterion = \"x\"
             );
             assert!(
                 !err.to_string().contains("abcdefghijklmnop")
-                    && !err.to_string().contains(&long_id),
+                    && !err.to_string().contains(&long_id)
+                    && !err.to_string().contains("ghp_"),
                 "{name}: the message repeats the id: {err}"
             );
         }
@@ -2643,7 +2646,8 @@ resource_id = \"{b}\"
             let t = load_targets(&targets_with_base(ok)).unwrap_or_else(|e| panic!("{ok}: {e}"));
             assert_eq!(t.targets[0].base_path.as_deref(), Some(ok));
         }
-        // The redactor does not know `ghp_` tokens; these two it masks.
+        // Paths holding text the redactor masks. The token is built at runtime so no full literal is committed.
+        let ghp = format!("/ghp_{}", "A".repeat(36));
         const AKIA: &str = "/AKIAIOSFODNN7EXAMPLE";
         const JWT: &str = "/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl";
         for bad in [
@@ -2676,6 +2680,7 @@ resource_id = \"{b}\"
             "https://h/app",
             AKIA,
             JWT,
+            ghp.as_str(),
         ] {
             assert!(
                 matches!(base_error(bad), Some(ConfigError::InvalidBasePath { .. })),
@@ -2687,6 +2692,7 @@ resource_id = \"{b}\"
 
     #[test]
     fn base_path_errors_never_echo_the_value() {
+        let ghp = format!("/ghp_{}", "A".repeat(36));
         for (bad, secrets) in [
             ("https://u:p@h/x", vec!["u:p", "https://u"]),
             ("/x?token=SECRET", vec!["SECRET", "token="]),
@@ -2695,6 +2701,7 @@ resource_id = \"{b}\"
                 "/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl",
                 vec!["eyJ"],
             ),
+            (ghp.as_str(), vec!["ghp_"]),
         ] {
             let msg = base_error(bad).expect(bad).to_string();
             assert!(msg.contains("invalid base_path"), "{msg}");
