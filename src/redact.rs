@@ -397,6 +397,10 @@ const PREFIXED: &[(&[u8], &[u8], usize)] = &[
     (b"ghr_", b"", 36),
     (b"ghs_", b"_.-", 36),
     (b"github_pat_", b"_", 36),
+    (b"glpat-", b"_-.", 20),
+    (b"xoxb-", b"-", 20),
+    (b"xoxp-", b"-", 20),
+    (b"xapp-", b"-", 20),
 ];
 
 /// Length of a `PREFIXED` token at the start of `b`, prefix included. Under the minimum there is no match.
@@ -586,9 +590,11 @@ fn labeled(b: &[u8], before: &[u8]) -> Option<(usize, usize)> {
     (end > start).then_some((keep, end))
 }
 
-/// Replaces with `[REDACTED]` `Bearer <token>`, `Basic <b64>`, JWT (`eyJ..`), `AKIA` + 16, GitHub
-/// tokens (`ghp_`, `gho_`, `ghu_`, `ghr_`, `ghs_`, `github_pat_`) and `-----BEGIN ... PRIVATE KEY-----` blocks; and the value of `cookie:` and of `key=value`
-/// (`KV_KEYS` list). Manual matchers, without the `regex` crate.
+/// Replaces with `[REDACTED]`: `Bearer <token>`, `Basic <b64>`, JWT (`eyJ..`), `AKIA` + 16 and
+/// `-----BEGIN ... PRIVATE KEY-----` blocks; vendor tokens by prefix (`PREFIXED`): GitHub (`ghp_`,
+/// `gho_`, `ghu_`, `ghr_`, `ghs_`, `github_pat_`), GitLab (`glpat-`) and Slack (`xoxb-`, `xoxp-`,
+/// `xapp-`); and the value of `cookie:` and of `key=value` (`KV_KEYS` list). Manual matchers, without
+/// the `regex` crate.
 pub(crate) fn mask_secrets(text: &str) -> String {
     scan_secrets(&redact_urls(text))
 }
@@ -1381,6 +1387,25 @@ after the key",
     }
 
     #[test]
+    fn mask_secrets_gitlab_and_slack_tokens() {
+        assert_prefixed_family("glpat-", "_-.", 20);
+        for prefix in ["xoxb-", "xoxp-", "xapp-"] {
+            assert_prefixed_family(prefix, "-", 20);
+        }
+        // Slack tokens are dash-separated groups: the whole token goes, not the first group.
+        let grouped = format!(
+            "xoxb-{}-{}-{}",
+            "1".repeat(12),
+            "2".repeat(12),
+            "A".repeat(24)
+        );
+        assert_eq!(
+            mask_secrets(&format!("t {grouped} e")),
+            format!("t {MASK} e")
+        );
+    }
+
+    #[test]
     fn mask_secrets_ghs_app_id_and_jwt_body_leaves_no_tail() {
         // `ghs_<app id>_<JWT>`: the `_` before `eyJ` blocks the JWT rule, so only the `ghs_` row can mask it.
         let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2ln-bmF0dXJl";
@@ -1400,7 +1425,7 @@ after the key",
     #[test]
     fn mask_secrets_prefixed_run_with_separators_is_linear() {
         // A maximum length that rejects would reopen an O(N) run at every separator.
-        for unit in ["ghs_", "github_pat_"] {
+        for unit in ["ghs_", "github_pat_", "glpat-"] {
             let text = unit.repeat(65536);
             assert_eq!(within(move || mask_secrets(&text)), MASK);
         }
