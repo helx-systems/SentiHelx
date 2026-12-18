@@ -401,6 +401,13 @@ const PREFIXED: &[(&[u8], &[u8], usize)] = &[
     (b"xoxb-", b"-", 20),
     (b"xoxp-", b"-", 20),
     (b"xapp-", b"-", 20),
+    (b"sk_live_", b"", 24),
+    (b"rk_live_", b"", 24),
+    (b"sk_test_", b"", 24),
+    (b"rk_test_", b"", 24),
+    (b"sk_org_live_", b"", 24),
+    (b"sk_org_test_", b"", 24),
+    (b"sk-ant-", b"_-", 40),
 ];
 
 /// Length of a `PREFIXED` token at the start of `b`, prefix included. Under the minimum there is no match.
@@ -593,7 +600,8 @@ fn labeled(b: &[u8], before: &[u8]) -> Option<(usize, usize)> {
 /// Replaces with `[REDACTED]`: `Bearer <token>`, `Basic <b64>`, JWT (`eyJ..`), `AKIA` + 16 and
 /// `-----BEGIN ... PRIVATE KEY-----` blocks; vendor tokens by prefix (`PREFIXED`): GitHub (`ghp_`,
 /// `gho_`, `ghu_`, `ghr_`, `ghs_`, `github_pat_`), GitLab (`glpat-`) and Slack (`xoxb-`, `xoxp-`,
-/// `xapp-`); and the value of `cookie:` and of `key=value` (`KV_KEYS` list). Manual matchers, without
+/// `xapp-`), Stripe (`sk_live_`, `rk_live_`, `sk_test_`, `rk_test_`, `sk_org_live_`, `sk_org_test_`)
+/// and Anthropic (`sk-ant-`); and the value of `cookie:` and of `key=value` (`KV_KEYS` list). Manual matchers, without
 /// the `regex` crate.
 pub(crate) fn mask_secrets(text: &str) -> String {
     scan_secrets(&redact_urls(text))
@@ -1403,6 +1411,62 @@ after the key",
             mask_secrets(&format!("t {grouped} e")),
             format!("t {MASK} e")
         );
+    }
+
+    #[test]
+    fn mask_secrets_stripe_and_anthropic_keys() {
+        for prefix in [
+            "sk_live_",
+            "rk_live_",
+            "sk_test_",
+            "rk_test_",
+            "sk_org_live_",
+            "sk_org_test_",
+        ] {
+            assert_prefixed_family(prefix, "", 24);
+        }
+        assert_prefixed_family("sk-ant-", "_-", 40);
+        // Real Anthropic keys have dash-separated groups after the prefix.
+        let key = format!(
+            "sk-ant-api03-{}_{}-{}",
+            "A".repeat(20),
+            "b".repeat(30),
+            "C".repeat(8)
+        );
+        assert_eq!(mask_secrets(&format!("k {key} e")), format!("k {MASK} e"));
+    }
+
+    #[test]
+    fn mask_secrets_every_prefixed_row_has_the_full_contract() {
+        for &(prefix, extra, min) in PREFIXED {
+            let (prefix, extra) = (
+                std::str::from_utf8(prefix).expect("ascii prefix"),
+                std::str::from_utf8(extra).expect("ascii alphabet"),
+            );
+            assert_prefixed_family(prefix, extra, min);
+        }
+    }
+
+    #[test]
+    fn mask_secrets_prefixed_near_misses_and_prose_stay_intact() {
+        // One byte short, glued to a word, or split by a byte outside the alphabet.
+        let ghp_split = format!("ghp_{}-{}", "A".repeat(35), "A".repeat(5));
+        for text in [
+            token("ghp_", 35),
+            format!("x{}", token("ghp_", 36)),
+            ghp_split,
+            token("sk_live_", 23),
+            token("sk-ant-", 39),
+            token("xoxb-", 19),
+            token("glpat-", 19),
+            token("github_pat_", 35),
+        ] {
+            let note = format!("{{\"note\":\"{text}\"}}");
+            assert_eq!(mask_secrets(&format!("a {text} z")), format!("a {text} z"));
+            assert_eq!(redact_body(&note), note);
+        }
+        let prose = "this outweighs_the_rest; see risk_live_value and task-ant-notes";
+        assert_eq!(mask_secrets(prose), prose);
     }
 
     #[test]
