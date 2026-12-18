@@ -395,6 +395,8 @@ const PREFIXED: &[(&[u8], &[u8], usize)] = &[
     (b"gho_", b"", 36),
     (b"ghu_", b"", 36),
     (b"ghr_", b"", 36),
+    (b"ghs_", b"_.-", 36),
+    (b"github_pat_", b"_", 36),
 ];
 
 /// Length of a `PREFIXED` token at the start of `b`, prefix included. Under the minimum there is no match.
@@ -585,7 +587,7 @@ fn labeled(b: &[u8], before: &[u8]) -> Option<(usize, usize)> {
 }
 
 /// Replaces with `[REDACTED]` `Bearer <token>`, `Basic <b64>`, JWT (`eyJ..`), `AKIA` + 16, GitHub
-/// classic tokens (`ghp_`, `gho_`, `ghu_`, `ghr_`) and `-----BEGIN ... PRIVATE KEY-----` blocks; and the value of `cookie:` and of `key=value`
+/// tokens (`ghp_`, `gho_`, `ghu_`, `ghr_`, `ghs_`, `github_pat_`) and `-----BEGIN ... PRIVATE KEY-----` blocks; and the value of `cookie:` and of `key=value`
 /// (`KV_KEYS` list). Manual matchers, without the `regex` crate.
 pub(crate) fn mask_secrets(text: &str) -> String {
     scan_secrets(&redact_urls(text))
@@ -1369,6 +1371,38 @@ after the key",
     fn mask_secrets_github_classic_tokens() {
         for prefix in ["ghp_", "gho_", "ghu_", "ghr_"] {
             assert_prefixed_family(prefix, "", 36);
+        }
+    }
+
+    #[test]
+    fn mask_secrets_github_installation_and_fine_grained_tokens() {
+        assert_prefixed_family("ghs_", "_.-", 36);
+        assert_prefixed_family("github_pat_", "_", 36);
+    }
+
+    #[test]
+    fn mask_secrets_ghs_app_id_and_jwt_body_leaves_no_tail() {
+        // `ghs_<app id>_<JWT>`: the `_` before `eyJ` blocks the JWT rule, so only the `ghs_` row can mask it.
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2ln-bmF0dXJl";
+        let jwt_token = format!("ghs_123456_{jwt}");
+        assert_eq!(
+            mask_secrets(&format!("x {jwt_token} y")),
+            format!("x {MASK} y")
+        );
+        // The `.` belongs to the alphabet, so a sentence-final dot goes with the token.
+        let plain = token("ghs_", 36);
+        assert_eq!(
+            mask_secrets(&format!("use {plain}.")),
+            format!("use {MASK}")
+        );
+    }
+
+    #[test]
+    fn mask_secrets_prefixed_run_with_separators_is_linear() {
+        // A maximum length that rejects would reopen an O(N) run at every separator.
+        for unit in ["ghs_", "github_pat_"] {
+            let text = unit.repeat(65536);
+            assert_eq!(within(move || mask_secrets(&text)), MASK);
         }
     }
 
