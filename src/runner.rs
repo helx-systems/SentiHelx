@@ -1232,6 +1232,7 @@ mod tests {
             auth,
             paths: Default::default(),
             base_path: None,
+            credential: None,
         }
     }
 

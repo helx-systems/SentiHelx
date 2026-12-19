@@ -3265,3 +3265,54 @@ fn dry_run_shows_the_composed_idor_path_when_the_resource_id_is_safe() {
         err(&o)
     );
 }
+
+const CRED_CANARY: &str = "CRED-CANARY-5c1e9a7b";
+
+/// Appends a `[target.credential]` table to the target's entry (after the auth tables, which end the file).
+fn set_credential(env: &Env, table: &str) {
+    let p = env.dir.path().join("targets.toml");
+    let mut s = std::fs::read_to_string(&p).unwrap();
+    s.push_str(&format!("[target.credential]\n{table}\n"));
+    std::fs::write(p, s).unwrap();
+}
+
+#[test]
+fn an_expired_credential_exits_1_before_any_request_with_the_date_and_without_the_value() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    set_credential(
+        &env,
+        &format!(
+            "type = \"bearer\"\nvalue = \"{CRED_CANARY}\"\nexpires_at = \"2020-01-01T00:00:00Z\""
+        ),
+    );
+    for extra in [&["--yes"][..], &["--dry-run"][..]] {
+        let o = env.scan(&env.url(), extra, &[]);
+        assert_eq!(code(&o), 1, "{extra:?}: {}{}", out(&o), err(&o));
+        assert!(err(&o).contains("2020-01-01T00:00:00Z"), "{}", err(&o));
+        assert!(err(&o).contains("expired"), "{}", err(&o));
+        assert!(!err(&o).contains(CRED_CANARY), "{}", err(&o));
+        assert!(!out(&o).contains(CRED_CANARY), "{}", out(&o));
+        assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+    }
+    assert!(!env.report().exists());
+}
+
+#[test]
+fn an_invalid_credential_exits_1_before_any_request_without_echoing_it() {
+    for table in [
+        format!("type = \"header\"\nvalue = \"{CRED_CANARY}\""),
+        format!("type = \"bearer\"\nname = \"{CRED_CANARY}\"\nvalue = \"{CRED_CANARY}\""),
+        format!("type = \"header\"\nname = \"Host\"\nvalue = \"{CRED_CANARY}\""),
+        "type = \"bearer\"\nvalue = \"short\"".to_string(),
+        format!("type = \"{CRED_CANARY}\"\nvalue = \"{CRED_CANARY}\""),
+    ] {
+        let t = target_server();
+        let env = Env::new(t.port, false);
+        set_credential(&env, &table);
+        let o = env.scan(&env.url(), &["--dry-run"], &[]);
+        assert_eq!(code(&o), 1, "{table}: {}{}", out(&o), err(&o));
+        assert!(!err(&o).contains(CRED_CANARY), "{table}: {}", err(&o));
+        assert_eq!(t.hits.load(Ordering::SeqCst), 0, "{table}");
+    }
+}
