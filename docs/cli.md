@@ -273,6 +273,7 @@ An app mounted at `https://host/app/` cannot be scanned from its origin, because
 
 - It starts with `/`, contains no `//` and cannot change the origin. With a `base_path` it is relative to it: `/panel` is requested as `/app/panel`.
 - It is written the way it will be sent: non-ASCII characters and spaces percent-encoded, no `.` or `..` segments, no `\`, `#` or control characters. The error shows the form to copy.
+- It contains no text the redactor would mask, such as a token with a known prefix: the request line in the report would not show the path as sent. The error does not repeat the value.
 - The IDOR template must contain `{id}`. Other checks must not.
 - An id that does not exist in the catalog is an error, so typos show up. An override for a disabled check is accepted and ignored.
 

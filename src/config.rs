@@ -235,11 +235,13 @@ impl fmt::Display for ConfigError {
             }
             Self::PlaceholderUnclosed { test_id, path_template } => write!(
                 f,
-                "check '{test_id}': path_template '{path_template}' has an unclosed '{{' placeholder, missing '}}'"
+                "check '{test_id}': path_template '{}' has an unclosed '{{' placeholder, missing '}}'",
+                crate::redact::mask_secrets(path_template)
             ),
             Self::MissingIdPlaceholder { test_id, path_template } => write!(
                 f,
-                "check '{test_id}': path_template '{path_template}' must contain '{{id}}'"
+                "check '{test_id}': path_template '{}' must contain '{{id}}'",
+                crate::redact::mask_secrets(path_template)
             ),
             Self::DisabledWithoutReason { test_id } => {
                 write!(f, "check '{test_id}' is disabled (enabled = false) without a 'reason'")
@@ -301,8 +303,8 @@ impl fmt::Display for ConfigError {
                 f,
                 "target {}: invalid override of '{test_id}' with path '{}': {}. Fix: use a path that starts with / and stays on the same host",
                 redact_urls(url),
-                redact_urls(path),
-                redact_urls(detail)
+                crate::redact::mask_secrets(path),
+                crate::redact::mask_secrets(detail)
             ),
             Self::InvalidTargetUrl { url, detail } => write!(
                 f,
@@ -1027,6 +1029,11 @@ pub fn validate_path_overrides(target: &Target, catalog: &Catalog) -> Result<(),
                 canonical.replace(ID_PROBE, "{id}")
             )));
         }
+        // After the canonical-form check, which reports control characters better: the redactor strips them.
+        // The request line prints the path: one the redactor alters would show masked, not as sent.
+        if crate::redact::redact_body(path) != *path {
+            return Err(invalid("contains text the redactor would mask".into()));
+        }
     }
     Ok(())
 }
@@ -1288,6 +1295,7 @@ criterion = \"x\"
     #[test]
     fn config_catalog_id_with_excess_length_control_chars_or_secret_fails() {
         let long_id = "a".repeat(MAX_ID_BYTES + 1);
+        let ghp_id = format!("deploy-ghp_{}", "A".repeat(36));
         for (name, src) in [
             ("201 bytes", catalog_with_id(&long_id)),
             ("newline", catalog_with_id("a\\nb")),
@@ -1295,6 +1303,7 @@ criterion = \"x\"
                 "what the redactor alters",
                 catalog_with_id("token=abcdefghijklmnop"),
             ),
+            ("a GitHub token", catalog_with_id(&ghp_id)),
         ] {
             let err = load_catalog(&src).expect_err(name);
             assert!(
@@ -1303,7 +1312,8 @@ criterion = \"x\"
             );
             assert!(
                 !err.to_string().contains("abcdefghijklmnop")
-                    && !err.to_string().contains(&long_id),
+                    && !err.to_string().contains(&long_id)
+                    && !err.to_string().contains("ghp_"),
                 "{name}: the message repeats the id: {err}"
             );
         }
@@ -1927,6 +1937,32 @@ idor-second-identity = \"/v1/orders/{id}\""
         let only_tpl = "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"low\"\nmethod = \"GET\"\npath_template = \"/r/{id}\"\ncheck = \"security_headers\"\ncriterion = \"x\"\n";
         let e = override_in(only_tpl, "/new").unwrap_err();
         assert!(e.to_string().contains("does not define path"), "{e}");
+    }
+
+    #[test]
+    fn config_paths_rejects_text_the_redactor_would_mask_without_echoing_it() {
+        // Built at runtime: a complete token literal would trip the push protection of the host.
+        let token = format!("ghp_{}", "A".repeat(36));
+        let e = overrides(&format!("auth-bypass-admin = \"/hook/{token}\"")).unwrap_err();
+        assert!(
+            matches!(e, ConfigError::InvalidPathOverride { .. }),
+            "{e:?}"
+        );
+        let msg = e.to_string();
+        assert!(msg.contains("the redactor would mask"), "{msg}");
+        assert!(!msg.contains("ghp_") && !msg.contains(&token), "{msg}");
+        // The other errors a bad override can hit before the redactor check must not repeat it either:
+        // the non-canonical detail (it names the path as it would be sent) and the IDOR template errors.
+        for line in [
+            format!("auth-bypass-admin = \"/hook/{token}/a b\""),
+            format!("idor-second-identity = \"/hook/{token}\""),
+            format!("idor-second-identity = \"/hook/{token}/{{id\""),
+        ] {
+            let e = overrides(&line).unwrap_err().to_string();
+            assert!(!e.contains("ghp_") && !e.contains(&token), "{line}: {e}");
+        }
+        // A plain path still loads.
+        assert_eq!(overrides("auth-bypass-admin = \"/hook/plain\""), Ok(()));
     }
 
     #[test]
@@ -2643,7 +2679,8 @@ resource_id = \"{b}\"
             let t = load_targets(&targets_with_base(ok)).unwrap_or_else(|e| panic!("{ok}: {e}"));
             assert_eq!(t.targets[0].base_path.as_deref(), Some(ok));
         }
-        // The redactor does not know `ghp_` tokens; these two it masks.
+        // Paths holding text the redactor masks. The token is built at runtime so no full literal is committed.
+        let ghp = format!("/ghp_{}", "A".repeat(36));
         const AKIA: &str = "/AKIAIOSFODNN7EXAMPLE";
         const JWT: &str = "/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl";
         for bad in [
@@ -2676,6 +2713,7 @@ resource_id = \"{b}\"
             "https://h/app",
             AKIA,
             JWT,
+            ghp.as_str(),
         ] {
             assert!(
                 matches!(base_error(bad), Some(ConfigError::InvalidBasePath { .. })),
@@ -2687,6 +2725,7 @@ resource_id = \"{b}\"
 
     #[test]
     fn base_path_errors_never_echo_the_value() {
+        let ghp = format!("/ghp_{}", "A".repeat(36));
         for (bad, secrets) in [
             ("https://u:p@h/x", vec!["u:p", "https://u"]),
             ("/x?token=SECRET", vec!["SECRET", "token="]),
@@ -2695,6 +2734,7 @@ resource_id = \"{b}\"
                 "/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl",
                 vec!["eyJ"],
             ),
+            (ghp.as_str(), vec!["ghp_"]),
         ] {
             let msg = base_error(bad).expect(bad).to_string();
             assert!(msg.contains("invalid base_path"), "{msg}");

@@ -102,6 +102,7 @@ A URL scanner has no source file, so each result's location is the target URL, w
 Every format masks these before writing:
 
 - JSON, form and URL values under sensitive keys (`token`, `password`, `session`, `code` and similar), `Bearer` and `Basic` credentials, JWTs, `AKIA` and `ASIA` access keys, and `PRIVATE KEY` blocks.
+- Tokens with a known prefix, masked whole: GitHub (`ghp_`, `gho_`, `ghu_`, `ghr_`, `ghs_`, `github_pat_`), GitLab (`glpat-`), Slack (`xoxb-`, `xoxp-`, `xapp-`), Stripe (`sk_live_`, `rk_live_`, `sk_test_`, `rk_test_`, `sk_org_live_`, `sk_org_test_`) and Anthropic (`sk-ant-`). A token is the prefix followed by a minimum number of letters, digits and the separators that vendor uses (`_`, `-` or `.`); a shorter run is left alone. The minimums are conservative floors, not the vendors' formats. Prefixes are case-sensitive, and a prefix glued to a preceding letter or digit does not match. Other prefixes, such as `npm_` or `sk-proj-`, are not recognized.
 - Every credential declared in `targets.toml`, in plain form, percent-encoded and with JSON escapes (`\"`, `\/`). Base64-encoded copies are not searched.
 - In `Set-Cookie`, only the cookie name and the flags (`Secure`, `HttpOnly`, `SameSite`, `Max-Age`, `Priority`, `Partitioned`) stay readable. The value, `Path`, `Domain` and `Expires` become `[REDACTED]`.
 - Terminal control characters from the target.

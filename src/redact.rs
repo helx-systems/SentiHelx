@@ -386,6 +386,39 @@ fn pem_material_len(b: &[u8]) -> usize {
     end
 }
 
+/// Vendor tokens that start with a fixed prefix: `(prefix, extra body bytes, minimum body length)`.
+/// The body alphabet is ASCII alphanumerics plus the extra bytes. The minimums are conservative floors, not
+/// the vendors' formats. There is no maximum: a longer run is masked whole, so no tail stays visible.
+/// Prefixes match case-sensitively, as the vendors issue them.
+const PREFIXED: &[(&[u8], &[u8], usize)] = &[
+    (b"ghp_", b"", 36),
+    (b"gho_", b"", 36),
+    (b"ghu_", b"", 36),
+    (b"ghr_", b"", 36),
+    (b"ghs_", b"_.-", 36),
+    (b"github_pat_", b"_", 36),
+    (b"glpat-", b"_-.", 20),
+    (b"xoxb-", b"-", 20),
+    (b"xoxp-", b"-", 20),
+    (b"xapp-", b"-", 20),
+    (b"sk_live_", b"", 24),
+    (b"rk_live_", b"", 24),
+    (b"sk_test_", b"", 24),
+    (b"rk_test_", b"", 24),
+    (b"sk_org_live_", b"", 24),
+    (b"sk_org_test_", b"", 24),
+    (b"sk-ant-", b"_-", 40),
+];
+
+/// Length of a `PREFIXED` token at the start of `b`, prefix included. Under the minimum there is no match.
+fn prefixed_len(b: &[u8]) -> Option<usize> {
+    PREFIXED.iter().find_map(|&(prefix, extra, min)| {
+        let body = b.strip_prefix(prefix)?;
+        let n = run(body, |c| c.is_ascii_alphanumeric() || extra.contains(&c));
+        (n >= min).then_some(prefix.len() + n)
+    })
+}
+
 /// Length of the secret starting at `b[0]`, if there is a high-confidence pattern.
 fn secret_len(b: &[u8]) -> Option<usize> {
     if let Some(n) = basic_len(b) {
@@ -413,6 +446,9 @@ fn secret_len(b: &[u8]) -> Option<usize> {
     if b.starts_with(b"AKIA") || b.starts_with(b"ASIA") {
         let n = run(&b[4..], |c| c.is_ascii_uppercase() || c.is_ascii_digit());
         return (n == 16).then_some(20);
+    }
+    if let Some(n) = prefixed_len(b) {
+        return Some(n);
     }
     if b.starts_with(b"-----BEGIN ") {
         const TAIL: &[u8] = b"PRIVATE KEY-----";
@@ -561,9 +597,12 @@ fn labeled(b: &[u8], before: &[u8]) -> Option<(usize, usize)> {
     (end > start).then_some((keep, end))
 }
 
-/// Replaces with `[REDACTED]` `Bearer <token>`, `Basic <b64>`, JWT (`eyJ..`), `AKIA` + 16 and
-/// `-----BEGIN ... PRIVATE KEY-----` blocks; and the value of `cookie:` and of `key=value`
-/// (`KV_KEYS` list). Manual matchers, without the `regex` crate.
+/// Replaces with `[REDACTED]`: `Bearer <token>`, `Basic <b64>`, JWT (`eyJ..`), `AKIA` + 16 and
+/// `-----BEGIN ... PRIVATE KEY-----` blocks; vendor tokens by prefix (`PREFIXED`): GitHub (`ghp_`,
+/// `gho_`, `ghu_`, `ghr_`, `ghs_`, `github_pat_`), GitLab (`glpat-`) and Slack (`xoxb-`, `xoxp-`,
+/// `xapp-`), Stripe (`sk_live_`, `rk_live_`, `sk_test_`, `rk_test_`, `sk_org_live_`, `sk_org_test_`)
+/// and Anthropic (`sk-ant-`); and the value of `cookie:` and of `key=value` (`KV_KEYS` list). Manual matchers, without
+/// the `regex` crate.
 pub(crate) fn mask_secrets(text: &str) -> String {
     scan_secrets(&redact_urls(text))
 }
@@ -1274,6 +1313,186 @@ after the key",
         });
         rx.recv_timeout(std::time::Duration::from_secs(10))
             .expect("redaction did not finish in 10 s")
+    }
+
+    /// `prefix` followed by `n` alphanumerics. Built at runtime: a complete literal token would trip the
+    /// push protection of the hosting service.
+    fn token(prefix: &str, n: usize) -> String {
+        format!("{prefix}{}", "A".repeat(n))
+    }
+
+    /// Checks one `PREFIXED` row. Contexts are neutral on purpose: behind a `KV_KEYS` key, `Bearer ` or a
+    /// sensitive JSON key another rule already masks the value and the test would pass without the row.
+    fn assert_prefixed_family(prefix: &str, extra: &str, min: usize) {
+        let full = token(prefix, min);
+        assert_eq!(mask_secrets(&full), MASK, "{prefix}: minimum body");
+        for lead in ["\"", "/", "x=", " ", "see ", "/repo/", "("] {
+            assert_eq!(
+                mask_secrets(&format!("{lead}{full}")),
+                format!("{lead}{MASK}"),
+                "{prefix}: after {lead:?}"
+            );
+        }
+        assert_eq!(
+            redact_body(&format!("{{\"note\":\"{full}\"}}")),
+            format!("{{\"note\":\"{MASK}\"}}"),
+            "{prefix}: JSON string under a neutral key"
+        );
+        let longer = format!("{full}{}", "b9".repeat(30));
+        assert_eq!(
+            mask_secrets(&format!("a {longer} z")),
+            format!("a {MASK} z"),
+            "{prefix}: longer body"
+        );
+        for c in extra.chars() {
+            let tail = format!("{full}{c}Zz9");
+            assert_eq!(
+                mask_secrets(&tail),
+                MASK,
+                "{prefix}: extra byte {c:?} is part of the body"
+            );
+        }
+        // Near misses that only one rule protects.
+        let short = token(prefix, min - 1);
+        assert_eq!(
+            mask_secrets(&format!("a {short} z")),
+            format!("a {short} z"),
+            "{prefix}: one under the minimum"
+        );
+        let glued = format!("x{full}");
+        assert_eq!(
+            mask_secrets(&glued),
+            glued,
+            "{prefix}: preceded by an alphanumeric"
+        );
+        for c in ['_', '-', '.'].into_iter().filter(|c| !extra.contains(*c)) {
+            let split = format!("{}{c}{}", token(prefix, min - 1), "A".repeat(5));
+            assert_eq!(
+                mask_secrets(&split),
+                split,
+                "{prefix}: {c:?} is not in the alphabet"
+            );
+            let tail = format!("{full}{c}Zz9");
+            assert_eq!(
+                mask_secrets(&tail),
+                format!("{MASK}{c}Zz9"),
+                "{prefix}: {c:?} ends the run"
+            );
+        }
+    }
+
+    #[test]
+    fn mask_secrets_github_classic_tokens() {
+        for prefix in ["ghp_", "gho_", "ghu_", "ghr_"] {
+            assert_prefixed_family(prefix, "", 36);
+        }
+    }
+
+    #[test]
+    fn mask_secrets_github_installation_and_fine_grained_tokens() {
+        assert_prefixed_family("ghs_", "_.-", 36);
+        assert_prefixed_family("github_pat_", "_", 36);
+    }
+
+    #[test]
+    fn mask_secrets_gitlab_and_slack_tokens() {
+        assert_prefixed_family("glpat-", "_-.", 20);
+        for prefix in ["xoxb-", "xoxp-", "xapp-"] {
+            assert_prefixed_family(prefix, "-", 20);
+        }
+        // Slack tokens are dash-separated groups: the whole token goes, not the first group.
+        let grouped = format!(
+            "xoxb-{}-{}-{}",
+            "1".repeat(12),
+            "2".repeat(12),
+            "A".repeat(24)
+        );
+        assert_eq!(
+            mask_secrets(&format!("t {grouped} e")),
+            format!("t {MASK} e")
+        );
+    }
+
+    #[test]
+    fn mask_secrets_stripe_and_anthropic_keys() {
+        for prefix in [
+            "sk_live_",
+            "rk_live_",
+            "sk_test_",
+            "rk_test_",
+            "sk_org_live_",
+            "sk_org_test_",
+        ] {
+            assert_prefixed_family(prefix, "", 24);
+        }
+        assert_prefixed_family("sk-ant-", "_-", 40);
+        // Real Anthropic keys have dash-separated groups after the prefix.
+        let key = format!(
+            "sk-ant-api03-{}_{}-{}",
+            "A".repeat(20),
+            "b".repeat(30),
+            "C".repeat(8)
+        );
+        assert_eq!(mask_secrets(&format!("k {key} e")), format!("k {MASK} e"));
+    }
+
+    #[test]
+    fn mask_secrets_every_prefixed_row_has_the_full_contract() {
+        for &(prefix, extra, min) in PREFIXED {
+            let (prefix, extra) = (
+                std::str::from_utf8(prefix).expect("ascii prefix"),
+                std::str::from_utf8(extra).expect("ascii alphabet"),
+            );
+            assert_prefixed_family(prefix, extra, min);
+        }
+    }
+
+    #[test]
+    fn mask_secrets_prefixed_near_misses_and_prose_stay_intact() {
+        // One byte short, glued to a word, or split by a byte outside the alphabet.
+        let ghp_split = format!("ghp_{}-{}", "A".repeat(35), "A".repeat(5));
+        for text in [
+            token("ghp_", 35),
+            format!("x{}", token("ghp_", 36)),
+            ghp_split,
+            token("sk_live_", 23),
+            token("sk-ant-", 39),
+            token("xoxb-", 19),
+            token("glpat-", 19),
+            token("github_pat_", 35),
+        ] {
+            let note = format!("{{\"note\":\"{text}\"}}");
+            assert_eq!(mask_secrets(&format!("a {text} z")), format!("a {text} z"));
+            assert_eq!(redact_body(&note), note);
+        }
+        let prose = "this outweighs_the_rest; see risk_live_value and task-ant-notes";
+        assert_eq!(mask_secrets(prose), prose);
+    }
+
+    #[test]
+    fn mask_secrets_ghs_app_id_and_jwt_body_leaves_no_tail() {
+        // `ghs_<app id>_<JWT>`: the `_` before `eyJ` blocks the JWT rule, so only the `ghs_` row can mask it.
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2ln-bmF0dXJl";
+        let jwt_token = format!("ghs_123456_{jwt}");
+        assert_eq!(
+            mask_secrets(&format!("x {jwt_token} y")),
+            format!("x {MASK} y")
+        );
+        // The `.` belongs to the alphabet, so a sentence-final dot goes with the token.
+        let plain = token("ghs_", 36);
+        assert_eq!(
+            mask_secrets(&format!("use {plain}.")),
+            format!("use {MASK}")
+        );
+    }
+
+    #[test]
+    fn mask_secrets_prefixed_run_with_separators_is_linear() {
+        // A maximum length that rejects would reopen an O(N) run at every separator.
+        for unit in ["ghs_", "github_pat_", "glpat-"] {
+            let text = unit.repeat(65536);
+            assert_eq!(within(move || mask_secrets(&text)), MASK);
+        }
     }
 
     #[test]
