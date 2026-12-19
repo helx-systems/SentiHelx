@@ -235,11 +235,13 @@ impl fmt::Display for ConfigError {
             }
             Self::PlaceholderUnclosed { test_id, path_template } => write!(
                 f,
-                "check '{test_id}': path_template '{path_template}' has an unclosed '{{' placeholder, missing '}}'"
+                "check '{test_id}': path_template '{}' has an unclosed '{{' placeholder, missing '}}'",
+                crate::redact::mask_secrets(path_template)
             ),
             Self::MissingIdPlaceholder { test_id, path_template } => write!(
                 f,
-                "check '{test_id}': path_template '{path_template}' must contain '{{id}}'"
+                "check '{test_id}': path_template '{}' must contain '{{id}}'",
+                crate::redact::mask_secrets(path_template)
             ),
             Self::DisabledWithoutReason { test_id } => {
                 write!(f, "check '{test_id}' is disabled (enabled = false) without a 'reason'")
@@ -302,7 +304,7 @@ impl fmt::Display for ConfigError {
                 "target {}: invalid override of '{test_id}' with path '{}': {}. Fix: use a path that starts with / and stays on the same host",
                 redact_urls(url),
                 crate::redact::mask_secrets(path),
-                redact_urls(detail)
+                crate::redact::mask_secrets(detail)
             ),
             Self::InvalidTargetUrl { url, detail } => write!(
                 f,
@@ -1949,6 +1951,16 @@ idor-second-identity = \"/v1/orders/{id}\""
         let msg = e.to_string();
         assert!(msg.contains("the redactor would mask"), "{msg}");
         assert!(!msg.contains("ghp_") && !msg.contains(&token), "{msg}");
+        // The other errors a bad override can hit before the redactor check must not repeat it either:
+        // the non-canonical detail (it names the path as it would be sent) and the IDOR template errors.
+        for line in [
+            format!("auth-bypass-admin = \"/hook/{token}/a b\""),
+            format!("idor-second-identity = \"/hook/{token}\""),
+            format!("idor-second-identity = \"/hook/{token}/{{id\""),
+        ] {
+            let e = overrides(&line).unwrap_err().to_string();
+            assert!(!e.contains("ghp_") && !e.contains(&token), "{line}: {e}");
+        }
         // A plain path still loads.
         assert_eq!(overrides("auth-bypass-admin = \"/hook/plain\""), Ok(()));
     }

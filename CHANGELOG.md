@@ -14,7 +14,7 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 - **Breaking:** the `url` of a target must be an origin (scheme, host and port). A path other than `/`, a query or a fragment is rejected before any request: when `targets.toml` loads and by `scan` and `init` (exit 1), at MCP server startup (exit 1), and by the MCP `scan` and `plan` tools (as a tool error). SentiHelx never sent them: each check requests its own path on the origin, so `https://host/app?token=x` was scanned as `https://host/`. The error shows only the origin, never the path or query. To migrate, set the `url` to the origin, delete any duplicate that results, and regenerate the baselines saved with the old url (an old baseline gives `TargetMismatch`). `init` now writes the canonical origin.
 - The error for a `url` with a path now points to `base_path` (the MCP tools tell the agent to pass the origin and leave `base_path` to the operator), and the duplicate-target error says it is one entry per origin.
-- A custom catalog check id, a `base_path` or a `[target.paths]` override that holds one of those tokens no longer loads, because the redactor would mask it in the report. The error does not repeat the value.
+- A custom catalog check id, a `base_path` or a `[target.paths]` override that holds text the redactor masks no longer loads, because the report would show it masked instead of as sent. That covers the new token prefixes and also a value under a sensitive query key, such as `/login?code=abcdef` or `?token=...`, which loaded before. The error does not repeat the value.
 - `[target.auth]` credentials are sent only by `idor-second-identity`; the `user:pass@` error no longer implies they apply to every check.
 
 ### Fixed
