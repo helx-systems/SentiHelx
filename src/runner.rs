@@ -263,6 +263,15 @@ fn scrub(text: &str, secrets: &[String]) -> String {
     out
 }
 
+/// Replaces the declared credentials in raw text. It runs before the heuristic masking: that one can
+/// cover only the prefix of a credential (`ghp_` + 36 characters of a longer value), and the literal would
+/// no longer be found afterwards, leaving its tail readable.
+fn pre_scrub(text: &str, secrets: &[String]) -> String {
+    secrets
+        .iter()
+        .fold(text.to_owned(), |out, s| out.replace(s.as_str(), MASK))
+}
+
 fn finish(
     t: &TestDef,
     order: usize,
@@ -401,6 +410,8 @@ struct Ctx<'a> {
     client: Client,
     origin: String,
     target: &'a Target,
+    /// Declared credentials, replaced before the heuristic masking (see `pre_scrub`).
+    secrets: Vec<String>,
 }
 
 /// CSP3 directive chains per context: the first present one wins (the most specific).
@@ -461,6 +472,7 @@ impl<'a> Ctx<'a> {
             client: build_client(&host, addr, timeout)?,
             origin: url.origin().ascii_serialization(),
             target,
+            secrets: secrets(target),
         })
     }
 
@@ -501,12 +513,13 @@ impl<'a> Ctx<'a> {
         log.request.push_str(&format!(
             "{} {}\n{}\n\n",
             method.to_ascii_uppercase(),
-            redact::mask_secrets(&url),
-            header_lines(&headers)
+            redact::mask_secrets(&pre_scrub(&url, &self.secrets)),
+            header_lines(&headers, &self.secrets)
         ));
         let resp = fetch(&self.client, method, &url, &headers)?;
         let snippet: String = if show_body {
-            let body = redact::strip_ansi(&redact::redact_body(&resp.body));
+            let body =
+                redact::strip_ansi(&redact::redact_body(&pre_scrub(&resp.body, &self.secrets)));
             body.chars().take(SNIPPET_CHARS).collect()
         } else {
             format!("(body omitted, {} bytes)", resp.body.len())
@@ -514,7 +527,7 @@ impl<'a> Ctx<'a> {
         log.response.push_str(&format!(
             "HTTP {}\n{}\n\n{}\n\n",
             resp.status,
-            header_lines(&resp.headers),
+            header_lines(&resp.headers, &self.secrets),
             snippet
         ));
         if (300..400).contains(&resp.status) {
@@ -522,7 +535,7 @@ impl<'a> Ctx<'a> {
             log.notes.push(format!(
                 "redirect {} not followed, Location: {}",
                 resp.status,
-                redact::mask_secrets(&redact::strip_ansi(loc))
+                redact::mask_secrets(&pre_scrub(&redact::strip_ansi(loc), &self.secrets))
             ));
         }
         if resp.status == 429 {
@@ -720,7 +733,7 @@ impl<'a> Ctx<'a> {
         if self.origin.starts_with("https://") {
             issues.extend(hsts_issue(&r));
         }
-        issues.extend(version_disclosure(&r));
+        issues.extend(version_disclosure(&r, &self.secrets));
         Ok(if issues.is_empty() {
             "OK: X-Content-Type-Options, Referrer-Policy and anti-framing protection present".into()
         } else {
@@ -942,7 +955,7 @@ fn hsts_issue(r: &Resp) -> Option<String> {
 
 /// Banner with a version in `Server` or `X-Powered-By`. Only flagged if the value carries an `N.N` number
 /// (`nginx/1.18.0`); `Server: nginx` or `X-Powered-By: Express` are not flagged (low false positive).
-fn version_disclosure(r: &Resp) -> Option<String> {
+fn version_disclosure(r: &Resp, secrets: &[String]) -> Option<String> {
     let has_version = |v: &str| {
         v.as_bytes()
             .windows(3)
@@ -953,7 +966,7 @@ fn version_disclosure(r: &Resp) -> Option<String> {
         .flat_map(|name| r.headers_named(name).map(move |v| (*name, v)))
         .filter(|(_, v)| has_version(v))
         .map(|(name, v)| {
-            let masked = redact::mask_secrets(v);
+            let masked = redact::mask_secrets(&pre_scrub(v, secrets));
             let banner: String = masked.chars().take(60).collect();
             format!("{name}: {banner}")
         })
@@ -1058,8 +1071,12 @@ fn credential(id: &Identity) -> (String, String) {
     }
 }
 
-fn header_lines(headers: &[(String, String)]) -> String {
-    redact::redact_headers(headers)
+fn header_lines(headers: &[(String, String)], secrets: &[String]) -> String {
+    let scrubbed: Vec<(String, String)> = headers
+        .iter()
+        .map(|(k, v)| (k.clone(), pre_scrub(v, secrets)))
+        .collect();
+    redact::redact_headers(&scrubbed)
         .iter()
         .map(|(k, v)| format!("{k}: {v}"))
         .collect::<Vec<_>>()
@@ -2856,6 +2873,45 @@ http_requests_total{user=\"u-secret\"} 7
             f.evidence
         );
         assert!(!f.evidence.contains("ghp_"), "{}", f.evidence);
+    }
+
+    #[test]
+    fn runner_scrubs_declared_credentials_before_the_heuristic_masking() {
+        // A declared value that starts with a known prefix but continues past the alphabet (`_`): the
+        // heuristic alone would mask the prefix part and leave the tail, and the final literal scrub could
+        // no longer find the whole value. Built at runtime: a complete token literal would trip push protection.
+        let cred = format!("ghp_{}_PRIVATE_TAIL", "A".repeat(36));
+        let a = Auth {
+            identity_a: identity(IdentityType::Bearer, &cred, "42", None),
+            identity_b: identity(IdentityType::Bearer, "other-credential-value", "77", None),
+        };
+        let cred_path = cred.clone();
+        let body = format!("{{\"note\":\"{cred}\"}}");
+        let (echo, banner, loc) = (
+            cred.clone(),
+            format!("nginx/1.25 {cred}"),
+            format!("/x/{cred}"),
+        );
+        let fx = spawn(move |_| {
+            reply(
+                302,
+                &[("X-Echo", &echo), ("Server", &banner), ("Location", &loc)],
+                &body,
+            )
+        });
+        let f = run_one(
+            "security_headers",
+            "GET",
+            &format!("path = \"/hook/{}\"", cred_path),
+            &fx,
+            Some(a),
+        );
+        let all = format!("{}\n{}\n{}", f.request, f.response, f.evidence);
+        assert!(all.contains(MASK), "{all}");
+        assert!(
+            !all.contains("PRIVATE_TAIL") && !all.contains("ghp_"),
+            "{all}"
+        );
     }
 
     #[test]
