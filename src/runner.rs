@@ -894,6 +894,13 @@ impl<'a> Ctx<'a> {
             .into_iter()
             .filter(|m| announced.iter().any(|a| a == m))
             .collect();
+        // An error page or a proxy can carry an Allow header too: only an answer to the OPTIONS itself can be OK.
+        if found.is_empty() && !((200..300).contains(&r.status) || r.status == 405) {
+            return Err(Stop::NotRun(format!(
+                "OPTIONS answered {}: the Allow header may not describe this resource",
+                r.status
+            )));
+        }
         Ok(if found.is_empty() {
             format!(
                 "OK: OPTIONS answered {} and Allow or Public does not announce {}",
@@ -2307,9 +2314,10 @@ mod tests {
     #[test]
     fn runner_disallowed_method_never_reaches_the_server() {
         let fx = spawn(|_| reply(200, &[], "x"));
+        // TRACE loads in a catalog but the default target does not allow it.
         let f = run_one(
             "csp_script_unsafe_inline",
-            "DELETE",
+            "TRACE",
             "path = \"/\"",
             &fx,
             None,
@@ -2726,12 +2734,12 @@ mod tests {
             None,
         );
         assert!(matches!(f.status, Status::Degraded(_)), "{:?}", f.status);
-        // A custom catalog cannot turn the check into a PUT: the gate lets it pass, the check refuses.
+        // A custom catalog cannot point the check at another method: the gate lets GET pass, the check refuses.
+        // (PUT, DELETE and PATCH cannot even load: config_catalog_rejects_any_method_that_can_change_data.)
         let fx = spawn(|_| reply(200, &[("Allow", "GET, PUT")], ""));
-        let mut t = target(format!("http://{}", fx.addr), None);
-        t.allowed_methods.push("PUT".into());
+        let t = target(format!("http://{}", fx.addr), None);
         let f = run(
-            &catalog("methods_allow_dangerous", "PUT", "path = \"/\""),
+            &catalog("methods_allow_dangerous", "GET", "path = \"/\""),
             &t,
             fx.addr,
             NOW,
@@ -3088,6 +3096,34 @@ mod tests {
         // A 304 is not followed by a browser, even with a Location to the nonce.
         let fx = login_server(|_, value| reply(304, &[("Location", value)], ""));
         assert!(matches!(open_redirect(&fx).status, Status::NotRun(_)));
+    }
+
+    #[test]
+    fn runner_allow_on_an_error_answer_is_not_run_never_ok() {
+        for status in [403, 404, 500] {
+            let fx = spawn(move |_| reply(status, &[("Allow", "GET, HEAD")], ""));
+            let f = run_one(
+                "methods_allow_dangerous",
+                "OPTIONS",
+                "path = \"/\"",
+                &fx,
+                None,
+            );
+            assert!(
+                matches!(f.status, Status::NotRun(_)),
+                "{status}: {:?}",
+                f.status
+            );
+        }
+        let fx = spawn(|_| reply(405, &[("Allow", "GET, HEAD")], ""));
+        let f = run_one(
+            "methods_allow_dangerous",
+            "OPTIONS",
+            "path = \"/\"",
+            &fx,
+            None,
+        );
+        assert!(f.evidence.starts_with("OK"), "{}", f.evidence);
     }
 
     #[test]

@@ -73,7 +73,7 @@ These work on `scan` but do not show in `--help`.
 |---|---|
 | `--target <url>` | Same as the positional URL. Use one or the other. |
 | `--targets <path>` | Path to the allowlist. Default `targets.toml` in the current directory. |
-| `--catalog <path>` | Use this catalog file instead of the one built into the binary. Same format as `catalog.toml` in the repository. Every check is validated on load. |
+| `--catalog <path>` | Use this catalog file instead of the one built into the binary. Same format as `catalog.toml` in the repository. Every check is validated on load, and a `method` other than `GET`, `HEAD`, `OPTIONS` or `TRACE` (exact case) does not load, even on a disabled check. |
 | `--config <path>` | Path to a `sentihelx.toml`. If you pass it and the file is missing, the command exits 1. |
 | `--llm-cmd "<command>"` | Run a command as the LLM: the prompt arrives on stdin, the answer leaves on stdout. Example: `--llm-cmd "claude -p"`. |
 | `--llm-url <url>` | Use an OpenAI-compatible `/v1/chat/completions` endpoint. Requires `--llm-model`. |
@@ -315,7 +315,7 @@ A bad value, a wrong `name` or an unknown key aborts the load with exit 1. No me
 
 **What is never shown.** The value, its percent-encoded and JSON-escaped forms, and the part after the scheme in `Basic <token>` (when it has 8 characters or more) are masked in the request, the response, the verdict, the notes and every error. The request line shows the header as `[REDACTED]` whatever its name. The body of a response to a request that carried the credential is left out of the report and of the LLM prompt (`body omitted, N bytes`): a page seen through a login can hold personal data and tokens SentiHelx does not know. The six checks read only headers.
 
-**An expired credential** (`expires_at` in the past) is an error before any request: exit 1, or a tool error in the MCP server, with the date and what to change. It is not a `not_run`, which `--fail-on` would let through. `idor-second-identity` is different: an expired `identity_b` gives `not_run`. A credential that expires between the plan and the run is sent, and the target's 401 makes the six checks `degraded`.
+**An expired credential** (`expires_at` in the past) is an error before any request: exit 1, or a tool error in the MCP server, with the date and what to change. It is not a `not_run`, which `--fail-on` would let through. `idor-second-identity` is different: an expired `identity_b` gives `not_run`. The date is checked again right before each target's first request, so one that expires after the plan, while you confirm or while earlier targets run, is still an error with nothing sent. Only a credential that expires in the middle of a target's run reaches it, and the target's 401 makes the six checks `degraded`.
 
 Things to know:
 

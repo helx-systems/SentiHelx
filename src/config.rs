@@ -208,6 +208,10 @@ pub enum ConfigError {
         test_id: String,
         check: String,
     },
+    UnsafeMethod {
+        test_id: String,
+        method: String,
+    },
     MissingOwner {
         url: String,
     },
@@ -327,6 +331,12 @@ impl fmt::Display for ConfigError {
                 f,
                 "check '{test_id}': unknown check type '{check}' (valid: {})",
                 crate::runner::CHECKS.join(", ")
+            ),
+            Self::UnsafeMethod { test_id, method } => write!(
+                f,
+                "check '{test_id}': method '{}' is not allowed in a catalog (valid: {}); SentiHelx never sends a method that can change data",
+                crate::redact::strip_ansi(method),
+                SAFE_METHODS.join(", ")
             ),
             Self::MissingOwner { url } => write!(
                 f,
@@ -551,6 +561,9 @@ pub(crate) fn id_has_invalid_shape(id: &str) -> bool {
 pub const DEFAULT_CATALOG: &str = include_str!("../catalog.toml");
 
 /// Parses `catalog.toml` and validates placeholders, unique ids and disabled checks.
+/// The only methods a catalog may use, exact case: none of them changes data on the target.
+pub const SAFE_METHODS: [&str; 4] = ["GET", "HEAD", "OPTIONS", "TRACE"];
+
 pub fn load_catalog(src: &str) -> Result<Catalog, ConfigError> {
     let catalog: Catalog = toml::from_str(src).map_err(toml_err)?;
     let mut seen = HashSet::new();
@@ -573,6 +586,13 @@ pub fn load_catalog(src: &str) -> Result<Catalog, ConfigError> {
         }
         if let Some(tpl) = &t.path_template {
             check_template(&t.id, tpl)?;
+        }
+        // Disabled checks too: a catalog never carries PUT, DELETE, PATCH, POST or any other write method.
+        if !SAFE_METHODS.contains(&t.method.as_str()) {
+            return Err(ConfigError::UnsafeMethod {
+                test_id: t.id.clone(),
+                method: t.method.clone(),
+            });
         }
         // Disabled checks may cite a discarded check (catalog.toml: csp_legacy_probe).
         if t.enabled && !crate::runner::CHECKS.contains(&t.check.as_str()) {
@@ -1642,6 +1662,32 @@ check = \"csp_scritp\"
                 check: "csp_scritp".into()
             }
         );
+    }
+
+    #[test]
+    fn config_catalog_rejects_any_method_that_can_change_data() {
+        for (method, enabled) in [
+            ("PUT", true),
+            ("DELETE", true),
+            ("PATCH", true),
+            ("POST", true),
+            ("delete", true),
+            ("DELETE", false),
+        ] {
+            let src = format!(
+                "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"high\"\nmethod = \"{method}\"\n\
+                 path = \"/\"\ncheck = \"open_redirect_param\"\nenabled = {enabled}\n"
+            );
+            assert_eq!(
+                load_catalog(&src).unwrap_err(),
+                ConfigError::UnsafeMethod {
+                    test_id: "t".into(),
+                    method: method.into()
+                },
+                "{method}"
+            );
+        }
+        assert!(load_catalog(DEFAULT_CATALOG).is_ok());
     }
 
     #[test]

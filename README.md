@@ -98,7 +98,7 @@ sentihelx scan https://a.example.com https://b.example.com
 sentihelx scan --all                  # every target in targets.toml
 ```
 
-Every URL must already be in `targets.toml`: one that is not stops the run before any request. You confirm once for the whole batch, the targets run one after another, and each writes its own report (`sentihelx-report-<host>.md`). The exit code is 5 if any target is incomplete, otherwise 4 if any has findings under `--fail-on`, otherwise 0. `--report -` and `--baseline` work with one target only. [docs/cli.md](docs/cli.md#several-targets) has the details.
+Every URL must already be in `targets.toml`: one that is not stops the run before any request. You confirm once for the whole batch, the targets run one after another, and each writes its own report, named after the target (`sentihelx-report-127.0.0.1-3000.md`). The exit code is 5 if any target is incomplete, otherwise 4 if any has findings under `--fail-on`, otherwise 0. `--report -` and `--baseline` work with one target only. [docs/cli.md](docs/cli.md#several-targets) has the details.
 
 ## Reports and CI
 
