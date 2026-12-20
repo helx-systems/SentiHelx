@@ -94,7 +94,7 @@ See [Baseline](cli.md#baseline) for what each class means.
 
 ## SARIF
 
-`--format sarif` writes SARIF 2.1.0 for tools that read it. There is one rule per check (`ruleId` is the `test_id`). `results` holds only the `VULNERABLE` findings: `critical` and `high` map to `error`, `medium` to `warning`, `low` to `note`. A result of a check that sent `[target.credential]` has `properties.authenticated` set to `true`. Checks that did not run, timed out or got a 429 appear under `invocations[0].toolExecutionNotifications`. With `--baseline`, each result has `baselineState` set to `new` or `unchanged`; fixed checks have no result.
+`--format sarif` writes SARIF 2.1.0 for tools that read it. There is one rule per check (`ruleId` is the `test_id`). `results` holds only the `VULNERABLE` findings: `critical` and `high` map to `error`, `medium` to `warning`, `low` to `note`. A result of a check that sent `[target.credential]` has `properties.authenticated` set to `true`. Checks that did not run, timed out or came back `degraded` (a 429, or a 401 to a request that carried `[target.credential]`) appear under `invocations[0].toolExecutionNotifications`. With `--baseline`, each result has `baselineState` set to `new` or `unchanged`; fixed checks have no result.
 
 A URL scanner has no source file, so each result's location is the target URL, without credentials. SARIF that GitHub Code Scanning accepts usually needs a path inside the repository. The file is valid SARIF, but uploading it to Code Scanning has not been tested and may need the location replaced.
 
