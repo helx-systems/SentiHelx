@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reproducible demo HTTP server for sentihelx.
 
-Simulates a local target with the 8 vulnerabilities detected by the catalog,
+Simulates a local target with the 12 vulnerabilities detected by the catalog,
 or in fixed mode (--fixed) to verify a clean re-scan.
 
 Usage:
