@@ -166,7 +166,8 @@ pub fn render_report_with(
         if let Some(cwe) = cwes.get(&f.test_id) {
             out.push_str(&format!("- CWE: {}\n", clean(cwe)));
         }
-        out.push_str(&format!("- Status: {}\n", status_text(&f.status)));
+        let auth = if f.authenticated { " [auth]" } else { "" };
+        out.push_str(&format!("- Status: {}{auth}\n", status_text(&f.status)));
         match verdicts.iter().find(|v| v.finding_id == f.id) {
             Some(v) => {
                 out.push_str(&format!("- Label: {}\n", label_text(v.label)));
@@ -349,7 +350,7 @@ fn json_findings(
         .map(|f| {
             let (status, reason) = status_code(&f.status);
             let v = verdicts.iter().find(|v| v.finding_id == f.id);
-            serde_json::json!({
+            let mut row = serde_json::json!({
                 "id": strip_ansi(&f.id),
                 "test_id": strip_ansi(&f.test_id),
                 "category": strip_ansi(&f.category),
@@ -364,7 +365,12 @@ fn json_findings(
                 "fix": opt_clean(&f.fix),
                 "reference": opt_clean(&f.reference),
                 "cwe": cwes.get(&f.test_id).map(|c| strip_ansi(c)),
-            })
+            });
+            // Only when true (additive to report/1): a reader of an `OK` needs to know it was seen behind the login.
+            if f.authenticated {
+                row["authenticated"] = true.into();
+            }
+            row
         })
         .collect()
 }
@@ -466,6 +472,9 @@ pub fn render_sarif_with(
                     "id": strip_ansi(&f.id),
                 },
             });
+            if f.authenticated {
+                result["properties"]["authenticated"] = true.into();
+            }
             if let Some(state) = comparison
                 .and_then(|c| c.class_of_test(&f.test_id))
                 .and_then(baseline_state)
@@ -612,6 +621,7 @@ mod tests {
             evidence: "evidence".to_string(),
             fix: None,
             reference: None,
+            authenticated: false,
         }
     }
 
@@ -1201,6 +1211,59 @@ mod tests {
             "properties": {"severity":"critical","label":"confirmed","source":"llm","rationale":"real","id":"T2#0"}
         });
         assert_eq!(results[0], expected);
+    }
+
+    /// `authenticated` is additive to report/1: present and true only when a request carried the target credential.
+    #[test]
+    fn authenticated_shows_in_json_markdown_and_sarif_only_when_true() {
+        let (mut findings, verdicts) = mixed();
+        let json = |f: &[Finding]| -> serde_json::Value {
+            let raw = render_json_with(
+                f,
+                &verdicts,
+                "http://h.test",
+                "0123456789ab",
+                "2026-11-16T01:02:03Z",
+                &Cwes::new(),
+                None,
+            );
+            serde_json::from_str(&raw).unwrap()
+        };
+        let plain = json(&findings);
+        let md = render_report_with(&findings, &verdicts, "2026-01-01T00:00:00Z", &Cwes::new());
+        let sarif = sarif_of(&findings, &verdicts, "https://t.test");
+        assert!(plain["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f.get("authenticated").is_none()));
+        assert!(!md.contains("[auth]"), "{md}");
+        assert!(sarif["runs"][0]["results"][0]["properties"]
+            .get("authenticated")
+            .is_none());
+
+        // T2 is the vulnerable one, T0 an OK; mark both.
+        for f in findings.iter_mut().filter(|f| f.order <= 2) {
+            f.authenticated = true;
+        }
+        let marked = json(&findings);
+        for f in marked["findings"].as_array().unwrap() {
+            let expected = matches!(f["test_id"].as_str(), Some("T0" | "T1" | "T2"));
+            assert_eq!(
+                f.get("authenticated") == Some(&true.into()),
+                expected,
+                "{f}"
+            );
+            assert!(f.get("authenticated").is_none() || f["authenticated"] == true);
+        }
+        let md = render_report_with(&findings, &verdicts, "2026-01-01T00:00:00Z", &Cwes::new());
+        assert_eq!(md.matches("[auth]").count(), 3, "{md}");
+        assert!(md.contains("- Status: ran [auth]"), "{md}");
+        let sarif = sarif_of(&findings, &verdicts, "https://t.test");
+        assert_eq!(
+            sarif["runs"][0]["results"][0]["properties"]["authenticated"],
+            true
+        );
     }
 
     #[test]

@@ -12,6 +12,7 @@ use std::time::Duration;
 use rand::distributions::Alphanumeric;
 use rand::Rng;
 use reqwest::blocking::Client;
+use reqwest::header::HeaderValue;
 use reqwest::{redirect, Method, Url};
 
 use crate::config::{self, Catalog, Identity, IdentityType, Target, TestDef};
@@ -44,6 +45,19 @@ pub const TEMPLATE_CHECKS: [&str; 1] = ["idor_cross_identity"];
 
 /// Checks that cannot run without `[target.auth]`; `sentihelx checks` reports them as needing credentials.
 pub const NEEDS_AUTH: [&str; 1] = ["idor_cross_identity"];
+
+/// Checks that send `[target.credential]`: they read only headers, so the verdict is about the logged-in app and
+/// no page body enters the report. A list of the ones that DO send (not of the ones that do not), so a check
+/// added later does not receive the credential by omission. `auth_bypass_baseline` stays anonymous (with a session
+/// its answer would be a false positive), `exposed_files` probes paths and `idor_cross_identity` brings its own two
+/// identities.
+pub const CREDENTIAL_CHECKS: [&str; 5] = [
+    "csp_script_unsafe_inline",
+    "csp_style_unsafe_inline",
+    "cors_matrix",
+    "cookie_flags",
+    "security_headers",
+];
 
 /// The evidence of a check that ran starts with `VULNERABLE` or `OK`; this is the only criterion.
 pub fn is_vulnerable(evidence: &str) -> bool {
@@ -153,7 +167,10 @@ fn run_with_timeout(
         .iter()
         .enumerate()
         .map(|(order, t)| {
-            let mut log = Log::default();
+            let mut log = Log {
+                credential: CREDENTIAL_CHECKS.contains(&t.check.as_str()),
+                ..Log::default()
+            };
             let result = if crate::is_interrupted() {
                 Err(Stop::NotRun("interrupted by Ctrl+C".into()))
             } else if !t.enabled {
@@ -194,12 +211,23 @@ pub fn with_path_override<'a>(target: &Target, t: &'a TestDef) -> Cow<'a, TestDe
 // ponytail: base64 is not covered; JSON and \/ escapes are derived to avoid leaks if the target reflects them.
 fn secrets(target: &Target) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for value in target
+    let mut values: Vec<&str> = target
         .auth
         .iter()
         .flat_map(|a| [&a.identity_a, &a.identity_b])
         .map(|i| i.value.as_str())
-    {
+        .collect();
+    if let Some(c) = &target.credential {
+        values.push(&c.value);
+        // `Basic <token>`: the target may echo the token without its scheme.
+        values.extend(
+            c.value
+                .split_once(' ')
+                .map(|(_, token)| token)
+                .filter(|token| token.chars().count() >= 8),
+        );
+    }
+    for value in values {
         let mut forms = vec![value.to_owned()];
         for pair in value.split(';').map(str::trim) {
             if let Some((_, v)) = pair.split_once('=').filter(|(_, v)| !v.is_empty()) {
@@ -304,6 +332,7 @@ fn finish(
         evidence: scrub(&evidence, secrets),
         fix: t.fix.clone(),
         reference: t.reference.clone(),
+        authenticated: log.authenticated,
     }
 }
 
@@ -319,6 +348,10 @@ struct Log {
     request: String,
     response: String,
     notes: Vec<String>,
+    /// The check is in `CREDENTIAL_CHECKS`: its requests may carry `[target.credential]`.
+    credential: bool,
+    /// A request of the check did carry it (`Finding.authenticated`).
+    authenticated: bool,
 }
 
 struct Resp {
@@ -347,6 +380,9 @@ impl Resp {
 fn build_client(host: &str, addr: SocketAddr, timeout: Duration) -> Result<Client, String> {
     Client::builder()
         .resolve(host, addr)
+        // Never follow: reqwest would drop only `Authorization` and `Cookie` on a cross-host hop, so a
+        // `type = "header"` credential (X-Api-Key) would travel to the other host. If this ever changes, so does
+        // the credential's scope.
         .redirect(redirect::Policy::none())
         .no_proxy()
         .timeout(timeout)
@@ -368,12 +404,20 @@ fn fetch(
     method: &str,
     url: &str,
     headers: &[(String, String)],
+    credential: Option<&(String, String)>,
 ) -> Result<Resp, Stop> {
     let m = Method::from_bytes(method.to_ascii_uppercase().as_bytes())
         .map_err(|_| Stop::NotRun(format!("invalid HTTP method '{method}'")))?;
     let mut rb = client.request(m, url);
     for (k, v) in headers {
         rb = rb.header(k.as_str(), v.as_str());
+    }
+    if let Some((k, v)) = credential {
+        // Marked sensitive so nothing that prints the request with Debug shows it.
+        let mut value = HeaderValue::from_str(v)
+            .map_err(|_| Stop::NotRun("the credential is not a valid header value".into()))?;
+        value.set_sensitive(true);
+        rb = rb.header(k.as_str(), value);
     }
     let resp = rb.send().map_err(net_err)?;
     let status = resp.status().as_u16();
@@ -510,13 +554,27 @@ impl<'a> Ctx<'a> {
             return Err(Stop::NotRun(msg));
         }
         let url = format!("{}{}", self.origin, path);
+        // Added after the origin check above, so it only ever goes to the target's own origin.
+        let credential = self.credential_header(log, &headers);
+        let mut shown = header_lines(&headers, &self.secrets);
+        if let Some((name, _)) = &credential {
+            // Written as the mask whatever the header is called: the name is the operator's choice.
+            if !shown.is_empty() {
+                shown.push('\n');
+            }
+            shown.push_str(&format!("{name}: {MASK}"));
+            log.authenticated = true;
+        }
         log.request.push_str(&format!(
             "{} {}\n{}\n\n",
             method.to_ascii_uppercase(),
             redact::mask_secrets(&pre_scrub(&url, &self.secrets)),
-            header_lines(&headers, &self.secrets)
+            shown
         ));
-        let resp = fetch(&self.client, method, &url, &headers)?;
+        let resp = fetch(&self.client, method, &url, &headers, credential.as_ref())?;
+        // The body of a page seen through a login can hold personal data and tokens nobody declared; the
+        // checks that send the credential read only headers.
+        let show_body = show_body && credential.is_none();
         let snippet: String = if show_body {
             let body =
                 redact::strip_ansi(&redact::redact_body(&pre_scrub(&resp.body, &self.secrets)));
@@ -543,7 +601,27 @@ impl<'a> Ctx<'a> {
                 "the target answered 429 (rate limit)".into(),
             ));
         }
+        // Only when the request carried the credential: a 401 to an anonymous check is that check's result.
+        // A 403 is not this: it can be the finding.
+        if credential.is_some() && resp.status == 401 {
+            return Err(Stop::Degraded("credential rejected (401)".into()));
+        }
         Ok(resp)
+    }
+
+    /// The header `[target.credential]` travels in, for a check in `CREDENTIAL_CHECKS`. A header of the same
+    /// name already set by the check wins (cors sets `Origin`), so nothing is sent twice.
+    fn credential_header(
+        &self,
+        log: &Log,
+        headers: &[(String, String)],
+    ) -> Option<(String, String)> {
+        if !log.credential {
+            return None;
+        }
+        let (name, value) = self.target.credential.as_ref()?.header();
+        let taken = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(&name));
+        (!taken).then_some((name, value))
     }
 
     fn dispatch(&self, t: &TestDef, now: &str, log: &mut Log) -> Result<String, Stop> {
@@ -2085,7 +2163,7 @@ mod tests {
         let big = "a".repeat(2 * 1024 * 1024);
         let fx = spawn(move |_| reply(200, &[], &big));
         let client = build_client("127.0.0.1", fx.addr, Duration::from_secs(5)).unwrap();
-        let r = match fetch(&client, "GET", &format!("http://{}/", fx.addr), &[]) {
+        let r = match fetch(&client, "GET", &format!("http://{}/", fx.addr), &[], None) {
             Ok(r) => r,
             Err(e) => panic!("{}", stop_text(Err(e))),
         };
@@ -2754,7 +2832,7 @@ http_requests_total{user=\"u-secret\"} 7
     fn fetch_from(addr: SocketAddr, timeout: Duration) -> String {
         let client = build_client("127.0.0.1", addr, timeout).unwrap();
         let url = format!("http://127.0.0.1:{}/", addr.port());
-        stop_text(fetch(&client, "GET", &url, &[]))
+        stop_text(fetch(&client, "GET", &url, &[], None))
     }
 
     #[test]
@@ -3617,5 +3695,446 @@ path_template = \"/r/{id}\"",
         );
         assert!(!f.evidence.contains("mi_val"), "{}", f.evidence);
         assert!(!f.evidence.contains('\u{1b}'), "{}", f.evidence);
+    }
+
+    /// `[target.credential]`: who sends it, how it travels and that its value never reaches an output.
+    mod credential {
+        use super::*;
+        use crate::config::{Credential, CredentialType};
+        use crate::report::{render_json_with, render_report_with, render_sarif_with, Cwes};
+        use std::sync::Mutex;
+
+        const CANARY: &str = "CANARY-tok-7f3a9c1d2b";
+        const BODY_CANARY: &str = "PRIVATE-BODY-5e8d2a";
+
+        /// The headers of every request the fixture saw, with the path.
+        type Seen = Arc<Mutex<Vec<(String, Vec<(String, String)>)>>>;
+
+        fn credential(type_: CredentialType, name: Option<&str>, value: &str) -> Credential {
+            Credential {
+                type_,
+                name: name.map(str::to_string),
+                value: value.into(),
+                expires_at: None,
+            }
+        }
+
+        fn bearer() -> Credential {
+            credential(CredentialType::Bearer, None, CANARY)
+        }
+
+        fn target_with(fx: &Fixture, c: Option<Credential>) -> Target {
+            let mut t = target(format!("http://{}", fx.addr), None);
+            t.credential = c;
+            t
+        }
+
+        fn scan(fx: &Fixture, t: &Target) -> Vec<Finding> {
+            let cat = load_catalog(crate::config::DEFAULT_CATALOG).unwrap();
+            run(&cat, t, fx.addr, NOW, &mut |_| {})
+        }
+
+        fn by_id<'a>(findings: &'a [Finding], id: &str) -> &'a Finding {
+            findings.iter().find(|f| f.test_id == id).unwrap()
+        }
+
+        /// A target that answers only behind a login (the header it expects is `(name, value)`), reflects the
+        /// origin on OPTIONS and records every request.
+        fn gated(name: &'static str, value: String) -> (Fixture, Seen) {
+            let seen: Seen = Arc::default();
+            let log = seen.clone();
+            let fx = spawn(move |req| {
+                log.lock()
+                    .unwrap()
+                    .push((req.path.clone(), req.headers.clone()));
+                if req.h(name) != Some(value.as_str()) {
+                    return reply(401, &[], "login required");
+                }
+                match req.path.as_str() {
+                    "/" => reply(
+                        200,
+                        &[("Set-Cookie", "sid=abc; Path=/")],
+                        &format!("<h1>dashboard {BODY_CANARY}</h1>"),
+                    ),
+                    "/admin" => reply(200, &[], "<h1>admin panel</h1>"),
+                    "/api/*" => {
+                        let origin = req.h("origin").unwrap_or("");
+                        reply(
+                            200,
+                            &[
+                                ("Access-Control-Allow-Origin", origin),
+                                ("Access-Control-Allow-Credentials", "true"),
+                            ],
+                            "",
+                        )
+                    }
+                    _ => reply(404, &[], "nf"),
+                }
+            });
+            (fx, seen)
+        }
+
+        fn count(seen: &Seen, header: &str) -> usize {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, h)| h.iter().any(|(k, _)| k == header))
+                .count()
+        }
+
+        const CREDENTIAL_TESTS: [&str; 5] = [
+            "headers-csp-script-unsafe",
+            "headers-csp-style-unsafe",
+            "cors-reflected-credentials",
+            "cookies-flags",
+            "headers-security-basic",
+        ];
+
+        #[test]
+        fn credential_checks_exist_in_the_runner_and_need_no_second_identity() {
+            for c in CREDENTIAL_CHECKS {
+                assert!(CHECKS.contains(&c), "{c} is not a runner check");
+                assert!(!NEEDS_AUTH.contains(&c), "{c} needs [target.auth]");
+            }
+            for anonymous in [
+                "auth_bypass_baseline",
+                "exposed_files",
+                "idor_cross_identity",
+            ] {
+                assert!(!CREDENTIAL_CHECKS.contains(&anonymous), "{anonymous}");
+            }
+        }
+
+        #[test]
+        fn only_the_listed_checks_send_it_and_seven_of_twenty_one_requests_carry_it() {
+            let (fx, seen) = gated("authorization", format!("Bearer {CANARY}"));
+            let findings = scan(&fx, &target_with(&fx, Some(bearer())));
+            assert_eq!(seen.lock().unwrap().len(), 21);
+            assert_eq!(count(&seen, "authorization"), 7);
+            // One header per request, never two.
+            for (_, headers) in seen.lock().unwrap().iter() {
+                let n = headers.iter().filter(|(k, _)| k == "authorization").count();
+                assert!(n <= 1, "{headers:?}");
+            }
+            let authenticated: Vec<&str> = findings
+                .iter()
+                .filter(|f| f.authenticated)
+                .map(|f| f.test_id.as_str())
+                .collect();
+            assert_eq!(authenticated, CREDENTIAL_TESTS);
+            // The anonymous checks send nothing: auth-bypass sees the wall and that stays its result.
+            let bypass = by_id(&findings, "auth-bypass-admin");
+            assert_eq!(bypass.status, Status::Ran);
+            assert_eq!(
+                bypass.evidence,
+                "OK: the protected path answers 401 and the baseline 401"
+            );
+            assert!(
+                bypass.response.contains("login required"),
+                "{}",
+                bypass.response
+            );
+            for path_prefix in ["/admin", "/sentihelx-", "/.git", "/.env"] {
+                for (path, headers) in seen.lock().unwrap().iter() {
+                    if path.starts_with(path_prefix) {
+                        assert!(
+                            headers.iter().all(|(k, _)| k != "authorization"),
+                            "{path}: {headers:?}"
+                        );
+                    }
+                }
+            }
+            let idor = by_id(&findings, "idor-second-identity");
+            assert!(matches!(idor.status, Status::NotRun(_)) && !idor.authenticated);
+            // The five checks behind the login see the real answers, not the wall.
+            for id in CREDENTIAL_TESTS {
+                assert_eq!(by_id(&findings, id).status, Status::Ran, "{id}");
+            }
+            assert!(by_id(&findings, "cors-reflected-credentials")
+                .evidence
+                .starts_with("VULNERABLE"));
+        }
+
+        #[test]
+        fn without_a_credential_nothing_is_authenticated_and_a_401_is_not_degraded() {
+            let (fx, seen) = gated("authorization", format!("Bearer {CANARY}"));
+            let findings = scan(&fx, &target_with(&fx, None));
+            assert_eq!(count(&seen, "authorization"), 0);
+            assert!(findings.iter().all(|f| !f.authenticated));
+            assert!(findings
+                .iter()
+                .filter(|f| CREDENTIAL_TESTS.contains(&f.test_id.as_str()))
+                .all(|f| f.status == Status::Ran));
+        }
+
+        #[test]
+        fn each_type_travels_in_its_header_once() {
+            for (c, header, expected) in [
+                (bearer(), "authorization", format!("Bearer {CANARY}")),
+                (
+                    credential(CredentialType::Cookie, None, &format!("sid={CANARY}")),
+                    "cookie",
+                    format!("sid={CANARY}"),
+                ),
+                (
+                    credential(CredentialType::Header, Some("X-Api-Key"), CANARY),
+                    "x-api-key",
+                    CANARY.to_string(),
+                ),
+                (
+                    credential(
+                        CredentialType::Header,
+                        Some("Authorization"),
+                        &format!("Basic {CANARY}"),
+                    ),
+                    "authorization",
+                    format!("Basic {CANARY}"),
+                ),
+            ] {
+                let (fx, seen) = gated(header, expected);
+                let f = run_with(&fx, &c);
+                assert_eq!(f.status, Status::Ran, "{header}: {}", f.response);
+                assert!(f.authenticated, "{header}");
+                assert_eq!(count(&seen, header), 1, "{header}");
+            }
+        }
+
+        fn run_with(fx: &Fixture, c: &Credential) -> Finding {
+            let t = target_with(fx, Some(c.clone()));
+            run(
+                &catalog("security_headers", "GET", "path = \"/\""),
+                &t,
+                fx.addr,
+                NOW,
+                &mut |_| {},
+            )
+            .remove(0)
+        }
+
+        #[test]
+        fn a_check_that_sets_the_same_header_wins_and_the_credential_is_not_sent_twice() {
+            // The loader refuses Origin as a credential name; a Target built by hand must still behave.
+            let (fx, seen) = gated("x-none", "never".into());
+            let t = target_with(
+                &fx,
+                Some(credential(CredentialType::Header, Some("origin"), CANARY)),
+            );
+            let findings = scan(&fx, &t);
+            let cors = by_id(&findings, "cors-reflected-credentials");
+            assert!(!cors.authenticated, "{}", cors.request);
+            for (path, headers) in seen.lock().unwrap().iter() {
+                if path == "/api/*" {
+                    let origins: Vec<_> = headers.iter().filter(|(k, _)| k == "origin").collect();
+                    assert_eq!(origins.len(), 1, "{headers:?}");
+                    assert_ne!(origins[0].1, CANARY);
+                }
+            }
+            // The other four checks do send it.
+            assert!(by_id(&findings, "cookies-flags").authenticated);
+        }
+
+        /// Every output a finding can reach: the three report formats and the triage prompt.
+        fn surfaces(findings: &[Finding]) -> Vec<(&'static str, String)> {
+            let cwes = Cwes::new();
+            vec![
+                (
+                    "md",
+                    render_report_with(findings, &[], "2026-01-01T00:00:00Z", &cwes),
+                ),
+                (
+                    "json",
+                    render_json_with(
+                        findings,
+                        &[],
+                        "http://h.test",
+                        "0123456789ab",
+                        "2026-01-01T00:00:00Z",
+                        &cwes,
+                        None,
+                    ),
+                ),
+                (
+                    "sarif",
+                    render_sarif_with(findings, &[], "http://h.test", &cwes, None),
+                ),
+                (
+                    "prompt",
+                    crate::triage::build_request(findings, &std::collections::HashMap::new()),
+                ),
+                ("debug", format!("{findings:?}")),
+            ]
+        }
+
+        fn assert_no_leak(findings: &[Finding], what: &str) {
+            for (name, text) in surfaces(findings) {
+                for secret in [CANARY, BODY_CANARY] {
+                    assert!(
+                        !text.contains(secret),
+                        "{what}: {secret} in {name}:\n{text}"
+                    );
+                }
+            }
+        }
+
+        /// A target that reflects the credential everywhere it can, for a request with or without the login.
+        fn reflecting(status: u16) -> Fixture {
+            spawn(move |req| {
+                let sent = req
+                    .h("authorization")
+                    .map(|a| a.trim_start_matches("Bearer ").to_string())
+                    .unwrap_or_default();
+                let cookie_name = format!("{sent}=1; HttpOnly");
+                let location = format!("/next?t={sent}");
+                // Only the logged-in view carries the private page; an anonymous request gets a public one.
+                let body = if sent.is_empty() {
+                    "public page".to_string()
+                } else {
+                    format!("denied {sent} {BODY_CANARY}")
+                };
+                let mut headers = vec![
+                    ("X-Reflect", sent.as_str()),
+                    ("Set-Cookie", cookie_name.as_str()),
+                    ("Location", location.as_str()),
+                ];
+                headers.push(("Content-Security-Policy", "default-src 'self'"));
+                reply(status, &headers, &body)
+            })
+        }
+
+        #[test]
+        fn the_value_and_the_page_body_never_reach_any_output() {
+            for status in [200, 302, 401, 403, 500] {
+                let fx = reflecting(status);
+                let findings = scan(&fx, &target_with(&fx, Some(bearer())));
+                assert_no_leak(&findings, &format!("status {status}"));
+                // The fixture does reflect: the masked line proves the leak test is not vacuous.
+                let all = format!("{findings:?}");
+                assert!(all.contains("x-reflect: [REDACTED]"), "{status}: {all}");
+            }
+        }
+
+        #[test]
+        fn the_value_is_masked_in_the_other_forms_the_target_may_echo() {
+            // `Basic <token>`: the target may echo the token without its scheme, percent-encoded or JSON-escaped.
+            let raw = "Basic dXNlcjpwYS5zcw+/==";
+            let fx = spawn(|_| {
+                reply(
+                    200,
+                    &[
+                        ("X-Token", "dXNlcjpwYS5zcw+/=="),
+                        ("X-Encoded", "dXNlcjpwYS5zcw%2B%2F%3D%3D"),
+                        ("X-Json", "dXNlcjpwYS5zcw+\\/=="),
+                    ],
+                    "",
+                )
+            });
+            let c = credential(CredentialType::Header, Some("Authorization"), raw);
+            let f = run_with(&fx, &c);
+            for h in ["x-token", "x-encoded", "x-json"] {
+                assert!(
+                    f.response.contains(&format!("{h}: [REDACTED]")),
+                    "{h}: {}",
+                    f.response
+                );
+            }
+            assert!(!f.response.contains("dXNlcjpwYS5zcw"), "{}", f.response);
+        }
+
+        #[test]
+        fn a_401_to_a_request_that_carried_the_credential_is_degraded_and_a_403_is_not() {
+            let fx = spawn(|_| reply(401, &[], "login required"));
+            let findings = scan(&fx, &target_with(&fx, Some(bearer())));
+            for id in CREDENTIAL_TESTS {
+                let f = by_id(&findings, id);
+                assert_eq!(
+                    f.status,
+                    Status::Degraded("credential rejected (401)".into()),
+                    "{id}"
+                );
+                assert!(f.authenticated, "{id}: the request did carry it");
+            }
+            // Anonymous checks: a 401 is their normal answer.
+            assert_eq!(by_id(&findings, "auth-bypass-admin").status, Status::Ran);
+            assert_eq!(by_id(&findings, "exposed-files").status, Status::Ran);
+
+            let fx = spawn(|_| reply(403, &[], "forbidden"));
+            let findings = scan(&fx, &target_with(&fx, Some(bearer())));
+            for id in CREDENTIAL_TESTS {
+                assert_eq!(by_id(&findings, id).status, Status::Ran, "{id}");
+            }
+        }
+
+        #[test]
+        fn a_check_that_never_reached_the_network_is_not_authenticated() {
+            let (fx, _) = gated("authorization", format!("Bearer {CANARY}"));
+            let mut t = target_with(&fx, Some(bearer()));
+            t.allowed_methods = vec!["GET".into()];
+            let findings = scan(&fx, &t);
+            let cors = by_id(&findings, "cors-reflected-credentials");
+            assert_eq!(cors.status, Status::NotRun("method not allowed".into()));
+            assert!(!cors.authenticated);
+            assert!(by_id(&findings, "headers-csp-script-unsafe").authenticated);
+        }
+
+        #[test]
+        fn the_request_log_writes_the_header_as_the_mask_whatever_its_name() {
+            let (fx, _) = gated("x-custom-thing", CANARY.into());
+            let t = target_with(
+                &fx,
+                Some(credential(
+                    CredentialType::Header,
+                    Some("X-Custom-Thing"),
+                    CANARY,
+                )),
+            );
+            let ctx = Ctx::new(&t, fx.addr, Duration::from_secs(5)).unwrap();
+            let mut log = Log {
+                credential: true,
+                ..Log::default()
+            };
+            assert!(ctx.exec(&mut log, "GET", "/", vec![]).is_ok());
+            assert!(
+                log.request.contains("X-Custom-Thing: [REDACTED]"),
+                "{}",
+                log.request
+            );
+            assert!(!log.request.contains(CANARY), "{}", log.request);
+            assert!(log.authenticated);
+            // A check outside the list sends nothing, even on the same context.
+            let mut anonymous = Log::default();
+            let Ok(r) = ctx.exec(&mut anonymous, "GET", "/", vec![]) else {
+                panic!("the anonymous request must reach the target");
+            };
+            assert_eq!(r.status, 401);
+            assert!(!anonymous.authenticated);
+        }
+
+        #[test]
+        fn a_redirect_is_never_followed_so_the_credential_stays_on_its_origin() {
+            let elsewhere = spawn(|_| reply(200, &[], "other host"));
+            let to = format!("http://{}/", elsewhere.addr);
+            let fx = spawn(move |_| reply(302, &[("Location", &to)], ""));
+            let c = credential(CredentialType::Header, Some("X-Api-Key"), CANARY);
+            let f = run_with(&fx, &c);
+            assert_eq!(f.status, Status::Ran);
+            assert!(
+                f.evidence.contains("redirect 302 not followed"),
+                "{}",
+                f.evidence
+            );
+            assert_eq!(fx.hits(), 1);
+            assert_eq!(elsewhere.hits(), 0);
+        }
+
+        #[test]
+        fn a_path_that_leaves_the_origin_sends_nothing_and_is_not_authenticated() {
+            let (fx, seen) = gated("authorization", format!("Bearer {CANARY}"));
+            let cat = catalog("security_headers", "GET", "path = \"@evil.example/x\"");
+            let t = target_with(&fx, Some(bearer()));
+            let f = run(&cat, &t, fx.addr, NOW, &mut |_| {}).remove(0);
+            assert!(matches!(f.status, Status::NotRun(_)), "{:?}", f.status);
+            assert!(!f.authenticated);
+            assert_eq!(seen.lock().unwrap().len(), 0);
+        }
     }
 }

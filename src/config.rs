@@ -164,6 +164,17 @@ impl fmt::Debug for Credential {
     }
 }
 
+impl Credential {
+    /// The request header this credential travels in, as `(name, value)`; compare the name case-insensitively.
+    pub fn header(&self) -> (String, String) {
+        match self.type_ {
+            CredentialType::Bearer => ("Authorization".into(), format!("Bearer {}", self.value)),
+            CredentialType::Cookie => ("Cookie".into(), self.value.clone()),
+            CredentialType::Header => (self.name.clone().unwrap_or_default(), self.value.clone()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
     Toml(String),
@@ -3126,7 +3137,10 @@ mod credential_tests {
         let b = load(&format!("type = \"bearer\"\nvalue = \"{CANARY}\"")).unwrap();
         let c = b.credential.unwrap();
         assert_eq!(c.type_, CredentialType::Bearer);
-        assert_eq!(c.value, CANARY);
+        assert_eq!(
+            c.header(),
+            ("Authorization".into(), format!("Bearer {CANARY}"))
+        );
 
         let k = load(&format!(
             "type = \"cookie\"\nvalue = \"sid={CANARY}\"\nexpires_at = \"2999-01-01T00:00:00Z\""
@@ -3134,7 +3148,7 @@ mod credential_tests {
         .unwrap()
         .credential
         .unwrap();
-        assert_eq!(k.type_, CredentialType::Cookie);
+        assert_eq!(k.header(), ("Cookie".into(), format!("sid={CANARY}")));
         assert_eq!(k.expires_at.as_deref(), Some("2999-01-01T00:00:00Z"));
 
         let h = load(&format!(
@@ -3143,7 +3157,7 @@ mod credential_tests {
         .unwrap()
         .credential
         .unwrap();
-        assert_eq!(h.name.as_deref(), Some("X-Api-Key"));
+        assert_eq!(h.header(), ("X-Api-Key".into(), CANARY.into()));
         // Basic and other schemes travel in Authorization.
         assert!(load(&format!(
             "type = \"header\"\nname = \"Authorization\"\nvalue = \"Basic {CANARY}\""

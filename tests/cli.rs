@@ -3316,3 +3316,93 @@ fn an_invalid_credential_exits_1_before_any_request_without_echoing_it() {
         assert_eq!(t.hits.load(Ordering::SeqCst), 0, "{table}");
     }
 }
+
+const PRIVATE_BODY: &str = "PRIVATE-BODY-8d41c0";
+
+/// A target that answers only behind `Authorization: Bearer <CRED_CANARY>`, and reflects the credential in a
+/// header, a cookie name and the page body when it gets it.
+fn login_wall_server() -> Server {
+    serve(|req| {
+        let line = req.lines().next().unwrap_or_default();
+        let logged_in = req
+            .lines()
+            .any(|l| l == format!("authorization: Bearer {CRED_CANARY}"));
+        if !logged_in {
+            return http("401 Unauthorized", "", "login required");
+        }
+        let reflect =
+            format!("X-Reflect: {CRED_CANARY}\r\nSet-Cookie: {CRED_CANARY}=1; HttpOnly\r\n");
+        if line.starts_with("GET / ") {
+            http(
+                "200 OK",
+                &format!("Content-Security-Policy: default-src 'self'\r\n{reflect}"),
+                &format!("dashboard {CRED_CANARY} {PRIVATE_BODY}"),
+            )
+        } else if line.starts_with("OPTIONS ") {
+            http("204 No Content", &reflect, "")
+        } else {
+            http("404 Not Found", "", "nothing")
+        }
+    })
+}
+
+#[test]
+fn a_target_credential_reaches_only_its_checks_and_never_the_output() {
+    let t = login_wall_server();
+    let env = Env::new(t.port, false);
+    set_credential(
+        &env,
+        &format!("type = \"bearer\"\nvalue = \"{CRED_CANARY}\""),
+    );
+    let mut surfaces = Vec::new();
+    for fmt in ["json", "md", "sarif"] {
+        t.seen.lock().unwrap().clear();
+        let o = env.scan(
+            &env.url(),
+            &["--yes", "--profile", "full", "--format", fmt],
+            &[],
+        );
+        assert_eq!(code(&o), 0, "{fmt}: {}{}", out(&o), err(&o));
+        let seen = t.seen.lock().unwrap().clone();
+        let carried = seen
+            .iter()
+            .filter(|r| r.contains(&format!("authorization: Bearer {CRED_CANARY}")))
+            .count();
+        assert_eq!((seen.len(), carried), (21, 7), "{fmt}");
+        surfaces.push(out(&o));
+        surfaces.push(err(&o));
+        for entry in std::fs::read_dir(env.dir.path()).unwrap().flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("sentihelx-report")
+            {
+                surfaces.push(std::fs::read_to_string(entry.path()).unwrap());
+            }
+        }
+    }
+    for text in &surfaces {
+        assert!(!text.contains(CRED_CANARY), "{text}");
+        assert!(!text.contains(PRIVATE_BODY), "{text}");
+    }
+    let report = read_json(&env.dir.path().join("sentihelx-report.json"));
+    let authenticated: Vec<&str> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["authenticated"] == true)
+        .map(|f| f["test_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        authenticated,
+        [
+            "headers-csp-script-unsafe",
+            "headers-csp-style-unsafe",
+            "cors-reflected-credentials",
+            "cookies-flags",
+            "headers-security-basic"
+        ]
+    );
+    let md = std::fs::read_to_string(env.report()).unwrap();
+    assert_eq!(md.matches("[auth]").count(), 5, "{md}");
+}
