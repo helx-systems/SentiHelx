@@ -14,9 +14,10 @@ SentiHelx sends requests only to URLs listed in `targets.toml` with `owner = tru
 ## scan
 
 ```
-sentihelx scan <url> [--profile quick|full | --only <categories>] [--dry-run] [--yes]
-                     [--format md|json|sarif] [--report <path>] [--baseline <file>]
-                     [--llm <preset>] [--fail-on <severity>]
+sentihelx scan <url>... [--profile quick|full | --only <categories>] [--dry-run] [--yes]
+                        [--format md|json|sarif] [--report <path>] [--baseline <file>]
+                        [--llm <preset>] [--fail-on <severity>]
+sentihelx scan --all    [same flags except --baseline]
 ```
 
 Steps, in order:
@@ -34,7 +35,8 @@ Plan, progress and the summary go to stderr. The only things written to stdout a
 
 | Flag | Meaning |
 |---|---|
-| `<url>` | Target URL, for example `http://127.0.0.1:3000`. Must match a `[[target]]` in `targets.toml` (a trailing slash does not matter). |
+| `<url>` | Target URL, for example `http://127.0.0.1:3000`. Must match a `[[target]]` in `targets.toml` (a trailing slash does not matter). Give several to scan them in one run; see [Several targets](#several-targets). |
+| `--all` | Scan every `[[target]]` in `targets.toml`, in file order. Cannot be combined with a URL or `--target`. An empty or missing file exits 1. |
 | `--profile quick\|full` | `full` (default) runs every enabled check. `quick` runs the `headers`, `cors`, `cookies` and `exposure` categories and needs no credentials. Cannot be combined with `--only`. |
 | `--only <a,b>` | Run only these categories, comma-separated. Valid names: `auth`, `cookies`, `cors`, `exposure`, `headers`, `idor`, `methods`, `redirect`. An unknown name exits 1 and lists the valid ones. |
 | `--dry-run` | Print the plan and exit 0 without sending a request. |
@@ -44,6 +46,24 @@ Plan, progress and the summary go to stderr. The only things written to stdout a
 | `--baseline <file>` | Compare this run with an earlier `--format json` report of the same target. See [Baseline](#baseline). |
 | `--llm <preset>` | Label findings with an LLM: `claude` or `ollama:<model>`. See [LLM triage](#llm-triage). |
 | `--fail-on <severity>` | Exit 4 or 5 when findings reach `low`, `medium`, `high` or `critical`. See [Failing a CI job](#failing-a-ci-job). |
+
+### Several targets
+
+```
+sentihelx scan https://a.example.com https://b.example.com --yes --fail-on high
+sentihelx scan --all --dry-run
+```
+
+The run is all or nothing before the first request. Every URL must be valid, given once (`HTTP://Host/` and `http://host` are the same target) and already listed in `targets.toml`. One that is not stops the whole run with exit 1 and no request to any target; with several targets nothing is offered to add, so run `sentihelx init <url>` first. The credential, path-override and DNS checks of every target also run before the first request, and so does the refusal of the two flags below.
+
+- The plan prints once per target, under a `target i/N: <url>` line, and one question ("Send these checks to the N targets above?") covers the batch. `--yes` skips it and `--dry-run` prints every plan and exits.
+- The targets run one after another, in the order given (`--all`: file order). Each one resolves and pins its own IP, triages and writes its report before the next starts.
+- Each target gets its own report: `<stem>-<slug>.<ext>` next to the path that `--report`, `SENTIHELX_REPORT` or `[paths]` would give, for example `sentihelx-report-127.0.0.1-3000.md`. The slug is the host, the port if the URL spells one, and the `base_path` if there is one, with every other character turned into `-`. Two targets whose slugs match, ignoring letter case (`http://h` and `https://h`, or `http://h:8080` and `http://h-8080`), exit 1 before any request: scan them in separate runs.
+- `--report -` and `--baseline` exit 1 with several targets: stdout cannot tell the reports apart, and a baseline belongs to one target. Scan that target alone. With one target, including `--all` on a file with one entry, nothing changes.
+- A summary at the end lists url, report file and exit code per target.
+- An error of the run itself (exit 1, 3 or Ctrl+C) ends the batch there. The reports already written stay, and the summary marks the targets that did not run. If every target finishes, the exit code is 5 if any is incomplete, otherwise 4 if any has findings under `--fail-on`, otherwise 0.
+
+The MCP `scan` tool still takes one target per call.
 
 ### Hidden flags
 
@@ -344,3 +364,5 @@ The report shows a 12-character fingerprint: a SHA-256 prefix over what the allo
 | 4 | findings | `--fail-on`: a vulnerable check at or above the threshold. |
 | 5 | incomplete | `--fail-on`: a check at or above the threshold timed out, got a 429 or had its credential rejected (401), or no check ran at all. |
 | 130 | interrupted | Ctrl+C. No report is written. |
+
+With several targets the batch exit follows [Several targets](#several-targets).
