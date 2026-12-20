@@ -66,7 +66,7 @@ A unit test in `src/report.rs` fixes the keys listed below. It fails if one is r
 | `test_id` | string | The check id, for example `cookies-flags`. |
 | `category` | string | `headers`, `cors`, `auth`, `idor`, `cookies` or `exposure`. |
 | `severity` | string | `low`, `medium`, `high` or `critical`. Fixed by the catalog; the LLM never changes it. |
-| `status` | string | `ran`, `not_run`, `timed_out` or `degraded`. `degraded` means the target answered 429. |
+| `status` | string | `ran`, `not_run`, `timed_out` or `degraded`. `degraded` means the target answered 429, or answered 401 to a request that carried `[target.credential]`. |
 | `status_reason` | string or null | Why the check did not complete. `null` when `status` is `ran`. |
 | `vulnerable` | boolean | `true` only if the check ran and its verdict starts with `VULNERABLE`. A check with `status` other than `ran` is never `vulnerable` and never clean: it has no verdict. |
 | `verdict` | string | The check's own result text. For a check that ran it starts with `VULNERABLE` or `OK`, and may carry notes after ` | `. Empty if the check did not run. |
@@ -76,6 +76,7 @@ A unit test in `src/report.rs` fixes the keys listed below. It fails if one is r
 | `fix` | string or null | Suggested fix from the catalog. |
 | `reference` | string or null | Link from the catalog. |
 | `cwe` | string or null | `CWE-<number>` from the catalog. |
+| `authenticated` | boolean, only when `true` | Present, and `true`, when a request of the check carried `[target.credential]`: the verdict is about what a logged-in client sees. Absent otherwise. |
 
 The report holds no raw request or response. `verdict`, `status_reason` and `rationale` can still contain text from the target: treat them as untrusted.
 
@@ -93,7 +94,7 @@ See [Baseline](cli.md#baseline) for what each class means.
 
 ## SARIF
 
-`--format sarif` writes SARIF 2.1.0 for tools that read it. There is one rule per check (`ruleId` is the `test_id`). `results` holds only the `VULNERABLE` findings: `critical` and `high` map to `error`, `medium` to `warning`, `low` to `note`. Checks that did not run, timed out or got a 429 appear under `invocations[0].toolExecutionNotifications`. With `--baseline`, each result has `baselineState` set to `new` or `unchanged`; fixed checks have no result.
+`--format sarif` writes SARIF 2.1.0 for tools that read it. There is one rule per check (`ruleId` is the `test_id`). `results` holds only the `VULNERABLE` findings: `critical` and `high` map to `error`, `medium` to `warning`, `low` to `note`. A result of a check that sent `[target.credential]` has `properties.authenticated` set to `true`. Checks that did not run, timed out or got a 429 appear under `invocations[0].toolExecutionNotifications`. With `--baseline`, each result has `baselineState` set to `new` or `unchanged`; fixed checks have no result.
 
 A URL scanner has no source file, so each result's location is the target URL, without credentials. SARIF that GitHub Code Scanning accepts usually needs a path inside the repository. The file is valid SARIF, but uploading it to Code Scanning has not been tested and may need the location replaced.
 

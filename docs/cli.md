@@ -80,7 +80,7 @@ These work on `scan` but do not show in `--help`.
 `--fail-on <severity>` sets the exit code after the report is written:
 
 - Exit 4 if a check that ran came out `VULNERABLE` with severity at or above the threshold. An LLM `likely_fp` label does not excuse it, because the target controls the text the LLM reads. `--trust-llm-fp` turns that off.
-- Exit 5 if a check at or above the threshold timed out or hit a 429 (`timed_out`, `degraded`), so the run is incomplete.
+- Exit 5 if a check at or above the threshold timed out, hit a 429 or had its credential rejected with a 401 (`timed_out`, `degraded`), so the run is incomplete.
 - Otherwise exit 0.
 
 A single `not_run` check does not change the exit code (for example, IDOR without `[target.auth]`). If no check ran at all, as with a target that refuses the connection, `--fail-on` exits 5. In CI, also look at the `status` of the findings or at the `Ran:` line in the Markdown report.
@@ -142,7 +142,7 @@ In a terminal it asks whether you own the target or have permission to test it. 
 sentihelx checks
 ```
 
-Prints a table to stdout: id, category, severity, and whether the check needs credentials. It lists the same catalog `scan` would use: the embedded one, or the one set by `SENTIHELX_CATALOG` or `[paths]` in `sentihelx.toml`. It never reads `[llm]`, so a `sentihelx.toml` with a `cmd` does not stop it.
+Prints a table to stdout: id, category, severity, and whether the check needs credentials (`[target.auth]`; a `[target.credential]` is never required). It lists the same catalog `scan` would use: the embedded one, or the one set by `SENTIHELX_CATALOG` or `[paths]` in `sentihelx.toml`. It never reads `[llm]`, so a `sentihelx.toml` with a `cmd` does not stop it.
 
 ```
 ID                          CATEGORY  SEVERITY  NEEDS CREDENTIALS
@@ -228,6 +228,11 @@ base_path = "/app"                   # optional: the app is mounted at https://s
 auth-bypass-admin = "/panel"
 idor-second-identity = "/v1/orders/{id}"
 
+[target.credential]                  # optional: one credential that the header, CORS, cookie and CSP checks send
+type = "bearer"
+value = "session-token-of-a-test-user"
+expires_at = "2026-12-31T00:00:00Z"
+
 [target.auth.identity_a]             # optional, needed by idor-second-identity
 type = "bearer"
 value = "token-of-alice"
@@ -249,12 +254,49 @@ expires_at = "2026-12-31T00:00:00Z"
 | `allow_private` | Default `false`. Set `true` for a target that resolves to a loopback, private, link-local or other reserved address. `sentihelx init` sets it for you when the host is `localhost` or a private or loopback IP. |
 | `follow_redirects` | Accepted only as `false`. Redirects are never followed; the check evaluates the 3xx answer. |
 | `[target.auth.identity_a]`, `[target.auth.identity_b]` | Both or neither. Only `idor-second-identity` sends these credentials. `type` is `bearer` (sent as `Authorization: Bearer <value>`) or `cookie` (`value` is sent as the `Cookie` header). `resource_id` is a single path segment. `label` and `expires_at` are optional; `expires_at` is RFC 3339. |
+| `[target.credential]` | Optional. One credential that five checks send, for a target that answers only behind a login. See [Credential](#credential). It is not `[target.auth]`: that table holds the two identities of `idor-second-identity`. |
 | `base_path` | Optional. The path prefix the app is mounted under, such as `/app`. Every request goes below it. See below. |
 | `[target.paths]` | Replace the path a check requests, by check id. See below. |
 
 Unknown keys, a malformed `expires_at` or a misspelled table abort the load with exit 1.
 
 `idor-second-identity` asks for `GET /api/resource/{id}` using `identity_b`'s credential and `identity_a`'s `resource_id`. A 2xx answer with a body means identity B can read A's resource. If `identity_b` has expired, or there is no `[target.auth]`, the check is `not_run`.
+
+### Credential
+
+A target that answers only behind a login returns its login page or a 401 to every anonymous request, and the checks would report on that page. With `[target.credential]` the checks that read response headers send one credential, so they report on the app a logged-in user sees.
+
+```toml
+[target.credential]
+type = "header"
+name = "X-Api-Key"
+value = "key-of-a-test-user"
+expires_at = "2026-12-31T00:00:00Z"   # optional, RFC 3339
+```
+
+| Key | Meaning |
+|---|---|
+| `type` | `bearer` (sent as `Authorization: Bearer <value>`), `cookie` (`value` is the `Cookie` header, such as `sid=abc; theme=dark`) or `header` (sent as `<name>: <value>`). |
+| `name` | Required with `header`, forbidden with the other two types. An HTTP header name. These are rejected because the HTTP layer or the checks set them: `Cookie` (use `type = "cookie"`), `Host`, `Origin`, `Content-Length`, `Transfer-Encoding`, `Connection`, `TE`, `Upgrade`, `Expect`, `Keep-Alive`, `Trailer`, `Proxy-Authorization`, `Accept-Encoding` and any `Access-Control-*`. `Authorization` is allowed, for Basic and other schemes. |
+| `value` | 8 to 4096 printable ASCII characters. |
+| `expires_at` | Optional, RFC 3339. |
+
+A bad value, a wrong `name` or an unknown key aborts the load with exit 1. No message repeats the `value` or the `name`.
+
+**Who sends it.** Only `headers-csp-script-unsafe`, `headers-csp-style-unsafe`, `cors-reflected-credentials`, `cookies-flags` and `headers-security-basic`. `auth-bypass-admin` stays anonymous: with a session it would report the admin page as an access-control bypass. `exposed-files` sends only probes and `idor-second-identity` uses its own two identities. A check that already sets a header of the same name keeps its own, so the credential is never sent twice. With `--dry-run` the plan shows `Credential: <type>[ <name>], sent by N of M checks` and marks each check that sends it with `[auth]`. A full scan sends 21 requests, and 7 of them carry the credential.
+
+**What the report says.** A finding from a check that sent it has `"authenticated": true` in the JSON report, `[auth]` after its status in Markdown and `properties.authenticated` in SARIF. An `OK` without that mark was seen without the credential. A `401` to a request that carried the credential gives `degraded` with the reason `credential rejected (401)`, never a pass, so a dead session shows up instead of an empty result. A `403` is not treated that way, because it can be the finding. With `--fail-on`, a degraded check at or above the threshold exits 5.
+
+**What is never shown.** The value, its percent-encoded and JSON-escaped forms, and the part after the scheme in `Basic <token>` are masked in the request, the response, the verdict, the notes and every error. The request line shows the header as `[REDACTED]` whatever its name. The body of a response to a request that carried the credential is left out of the report and of the LLM prompt (`body omitted, N bytes`): a page seen through a login can hold personal data and tokens SentiHelx does not know. The five checks read only headers.
+
+**An expired credential** (`expires_at` in the past) is an error before any request: exit 1, or a tool error in the MCP server, with the date and what to change. It is not a `not_run`, which `--fail-on` would let through. `idor-second-identity` is different: an expired `identity_b` gives `not_run`. A credential that expires between the plan and the run is sent, and the target's 401 makes the five checks `degraded`.
+
+Things to know:
+
+- Redirects are never followed, so the credential never leaves the target's origin. For the same reason a rejected credential that the target answers with a 302 to `/login` shows only the note `redirect 302 not followed`: use a target that answers 401.
+- `[target.paths]` overrides are not checked for logout URLs. An override that points a check at `/logout` logs the session out. A session that dies mid-scan shows as `degraded`. Use a test account.
+- A baseline taken without the credential compared with a run that has it can show checks as `fixed`, because the first run read the login page. The fingerprint warning is the only signal: take a new baseline.
+- Not supported: a scripted login, token refresh, MFA, or passing the credential on the command line. The value lives in `targets.toml`, which stays out of version control.
 
 ### base_path
 
@@ -281,7 +323,7 @@ The plan marks each overridden check with the path in use and the catalog path (
 
 ### Fingerprint
 
-The report shows a 12-character fingerprint: a SHA-256 prefix over what the allowlist authorizes for the target (URL, owner, methods, flags, path overrides, `base_path`). Credentials are not in it. A baseline run warns when the fingerprint changed, because the two runs then authorized different things.
+The report shows a 12-character fingerprint: a SHA-256 prefix over what the allowlist authorizes for the target (URL, owner, methods, flags, path overrides, `base_path`, and for a `[target.credential]` its type and lower-cased header name). Credential values, `expires_at` and `[target.auth]` are not in it. A target without a credential keeps the fingerprint it had before the table existed. A baseline run warns when the fingerprint changed, because the two runs then authorized different things.
 
 ## Exit codes
 
@@ -294,5 +336,5 @@ The report shows a 12-character fingerprint: a SHA-256 prefix over what the allo
 | 2 | declined | You answered no, there was no terminal and no `--yes` or `--i-own-this`, or the command line was invalid. |
 | 3 | id-mismatch | Internal check failed: the triage verdicts do not match the findings. No report is written. This is a bug; please report it. |
 | 4 | findings | `--fail-on`: a vulnerable check at or above the threshold. |
-| 5 | incomplete | `--fail-on`: a check at or above the threshold timed out or got a 429, or no check ran at all. |
+| 5 | incomplete | `--fail-on`: a check at or above the threshold timed out, got a 429 or had its credential rejected (401), or no check ran at all. |
 | 130 | interrupted | Ctrl+C. No report is written. |

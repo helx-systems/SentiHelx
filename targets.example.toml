@@ -14,6 +14,14 @@ allow_private = true  # Explicitly required for loopback / private-IP targets
 # auth-bypass-admin = "/panel"
 # idor-second-identity = "/v1/orders/{id}"
 
+# One credential for a target that answers only behind a login (optional). The header, CORS, cookie and
+# CSP checks send it; auth-bypass-admin, exposed-files and idor-second-identity stay anonymous.
+# type = "bearer" | "cookie" | "header" (header needs name). See docs/cli.md#credential.
+# [target.credential]
+# type = "bearer"
+# value = "session-token-of-a-test-user"
+# expires_at = "2026-12-31T00:00:00Z"
+
 # Authentication for checks that need two identities (e.g. idor-second-identity)
 [target.auth.identity_a]
 type = "bearer"

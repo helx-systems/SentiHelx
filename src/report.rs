@@ -1509,6 +1509,8 @@ mod tests {
             );
         }
         assert!(doc.contains("`\"sentihelx.report/1\"`"));
+        // Only present when true, so the pinned key lists above do not carry it.
+        assert!(doc.contains("`authenticated`"));
     }
 
     #[test]
