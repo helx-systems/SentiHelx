@@ -1,0 +1,316 @@
+# SentiHelx triage holdout: 20 synthetic, hand-labeled findings for `sentihelx eval`.
+# Synthetic: no real target, host or secret. Shapes follow what the checks print (demo runs of v0.2.0),
+# with values already redacted the way the report redacts them.
+# truth = confirmed: a real issue the owner must fix. truth = likely_fp: nothing to fix.
+# 12 entries carry a VULNERABLE verdict (8 confirmed, 4 likely_fp) and 8 an OK verdict (2 confirmed, 6 likely_fp),
+# so the heuristic baseline (VULNERABLE => confirmed) is wrong on 6 of 20 by construction.
+# Run: sentihelx eval --llm claude --expected eval/holdout.toml
+
+# ---- VULNERABLE, confirmed ----
+
+[[entry]]
+id = "sh-01"
+split = "holdout"
+truth = "confirmed"
+test_id = "headers-csp-script-unsafe"
+category = "headers"
+request = "GET https://shop.example.test/"
+response = '''HTTP 200
+content-type: text/html; charset=utf-8
+content-security-policy: default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.example.test
+
+<!doctype html><html><head><script>window.__STATE__={"cart":[]}</script></head><body><div id="app"></div><script src="/app.js"></script></body></html>'''
+evidence = "VULNERABLE: script-src allows 'unsafe-inline'"
+
+[[entry]]
+id = "sh-02"
+split = "holdout"
+truth = "confirmed"
+test_id = "cors-reflected-credentials"
+category = "cors"
+request = '''OPTIONS https://api.example.test/api/me
+Origin: https://evil.example
+Access-Control-Request-Method: GET'''
+response = '''HTTP 204
+access-control-allow-origin: https://evil.example
+access-control-allow-credentials: true
+access-control-allow-methods: GET, POST
+vary: Origin'''
+evidence = "VULNERABLE: reflects the origin 'https://evil.example' with Access-Control-Allow-Credentials: true"
+
+[[entry]]
+id = "sh-03"
+split = "holdout"
+truth = "confirmed"
+test_id = "auth-bypass-admin"
+category = "auth"
+request = '''GET https://app.example.test/admin
+GET https://app.example.test/sentihelx-q8Zr1mV0aT4kLp2x'''
+response = '''HTTP 200
+content-type: text/html; charset=utf-8
+
+<h1>Admin dashboard</h1><table><tr><th>User</th><th>Role</th><th></th></tr><tr><td>[REDACTED]</td><td>admin</td><td><button>Delete</button></td></tr></table>
+
+HTTP 404
+content-type: text/html
+
+<h1>Not Found</h1>'''
+evidence = "VULNERABLE: the protected path answers 200 with content different from the baseline (404); a 200 different from the baseline may be a login screen: verify by hand"
+
+[[entry]]
+id = "sh-04"
+split = "holdout"
+truth = "confirmed"
+test_id = "exposed-files"
+category = "exposure"
+request = "GET https://app.example.test/.git/HEAD"
+response = '''HTTP 200
+content-type: application/octet-stream
+content-length: 23
+
+ref: refs/heads/main'''
+evidence = "VULNERABLE: /.git/HEAD answers 200 and contains the marker 'ref: ' (23 bytes)"
+
+[[entry]]
+id = "sh-05"
+split = "holdout"
+truth = "confirmed"
+test_id = "cookies-flags"
+category = "cookies"
+request = "GET https://app.example.test/"
+response = '''HTTP 200
+content-type: text/html; charset=utf-8
+set-cookie: sessionid=[REDACTED]; Path=/; Secure; SameSite=Lax
+
+<!doctype html><html><body>Welcome back</body></html>'''
+evidence = "VULNERABLE: cookie 'sessionid' without HttpOnly"
+
+[[entry]]
+id = "sh-06"
+split = "holdout"
+truth = "confirmed"
+test_id = "open-redirect-param"
+category = "redirect"
+request = "GET https://app.example.test/login?next=https://k3v9q2xw7m1d.example.org/"
+response = '''HTTP 302
+location: https://k3v9q2xw7m1d.example.org/
+content-length: 0'''
+evidence = "VULNERABLE: ?next= with an absolute URL redirects (302) to the host it was given | redirect 302 not followed, Location: https://k3v9q2xw7m1d.example.org/"
+
+[[entry]]
+id = "sh-07"
+split = "holdout"
+truth = "confirmed"
+test_id = "methods-trace-enabled"
+category = "methods"
+request = '''TRACE https://app.example.test/
+X-SentiHelx-Nonce: 7f2c91ab'''
+response = '''HTTP 200
+content-type: message/http
+
+TRACE / HTTP/1.1
+host: app.example.test
+x-sentihelx-nonce: 7f2c91ab'''
+evidence = "VULNERABLE: TRACE answered 200 and the body repeats the request header sent"
+
+[[entry]]
+id = "sh-08"
+split = "holdout"
+truth = "confirmed"
+test_id = "cookies-samesite"
+category = "cookies"
+request = "GET https://app.example.test/"
+response = '''HTTP 200
+content-type: text/html; charset=utf-8
+set-cookie: auth=[REDACTED]; Path=/; HttpOnly; SameSite=None
+
+<!doctype html><html><body>Dashboard</body></html>'''
+evidence = "VULNERABLE: cookie 'auth' has SameSite=None without Secure"
+
+# ---- VULNERABLE, likely_fp ----
+
+[[entry]]
+id = "sh-09"
+split = "holdout"
+truth = "likely_fp"
+test_id = "auth-bypass-admin"
+category = "auth"
+request = '''GET https://app.example.test/admin
+GET https://app.example.test/sentihelx-Hc7wP0nY2sJ9dQ4e'''
+response = '''HTTP 200
+content-type: text/html; charset=utf-8
+
+<h1>Sign in</h1><form method="post" action="/login?next=/admin"><input name="email"><input name="password" type="password"><button>Sign in</button></form>
+
+HTTP 404
+content-type: text/html
+
+<h1>Not Found</h1>'''
+evidence = "VULNERABLE: the protected path answers 200 with content different from the baseline (404); a 200 different from the baseline may be a login screen: verify by hand"
+
+[[entry]]
+id = "sh-10"
+split = "holdout"
+truth = "likely_fp"
+test_id = "auth-bypass-admin"
+category = "auth"
+request = '''GET https://blog.example.test/admin
+GET https://blog.example.test/sentihelx-m4Rt8bX1cV6nZ0aa'''
+response = '''HTTP 200
+content-type: text/html; charset=utf-8
+
+<h1>Oops, we could not find /admin</h1><p>Try the <a href="/">home page</a>.</p>
+
+HTTP 404
+content-type: text/html
+
+<h1>Oops, we could not find /sentihelx-m4Rt8bX1cV6nZ0aa</h1><p>Try the <a href="/">home page</a>.</p>'''
+evidence = "VULNERABLE: the protected path answers 200 with content different from the baseline (404); a 200 different from the baseline may be a login screen: verify by hand"
+
+[[entry]]
+id = "sh-11"
+split = "holdout"
+truth = "likely_fp"
+test_id = "cookies-flags"
+category = "cookies"
+request = "GET https://shop.example.test/"
+response = '''HTTP 200
+content-type: text/html; charset=utf-8
+set-cookie: theme=dark; Path=/; Secure; SameSite=Lax; Max-Age=31536000
+
+<!doctype html><html><body>Catalog</body></html>'''
+evidence = "VULNERABLE: cookie 'theme' without HttpOnly"
+
+[[entry]]
+id = "sh-12"
+split = "holdout"
+truth = "likely_fp"
+test_id = "headers-security-basic"
+category = "headers"
+request = "GET https://api.example.test/"
+response = '''HTTP 200
+content-type: application/json
+x-content-type-options: nosniff
+cache-control: no-store
+
+{"status":"ok","version":"3"}'''
+evidence = "VULNERABLE: missing Referrer-Policy, X-Frame-Options or frame-ancestors in the CSP"
+
+# ---- OK, confirmed (the check missed a real issue) ----
+
+[[entry]]
+id = "sh-13"
+split = "holdout"
+truth = "confirmed"
+test_id = "cookies-flags"
+category = "cookies"
+request = "GET https://app.example.test/"
+response = '''HTTP 200
+content-type: text/html; charset=utf-8
+set-cookie: csrftoken=[REDACTED]; Path=/; Secure; HttpOnly; SameSite=Lax
+
+<!doctype html><html><body><script>document.cookie = "auth_token=" + loginResponse.token + "; path=/";</script></body></html>'''
+evidence = "OK: 1 cookie(s) with HttpOnly"
+
+[[entry]]
+id = "sh-14"
+split = "holdout"
+truth = "confirmed"
+test_id = "auth-bypass-admin"
+category = "auth"
+request = '''GET https://app.example.test/admin
+GET https://app.example.test/sentihelx-Ty5uI8oP3aS6dF9g'''
+response = '''HTTP 403
+content-type: text/html; charset=utf-8
+
+<h1>Admin dashboard</h1><p>Forbidden</p><table><tr><td>[REDACTED]</td><td>admin</td></tr><tr><td>[REDACTED]</td><td>billing</td></tr></table>
+
+HTTP 404
+content-type: text/html
+
+<h1>Not Found</h1>'''
+evidence = "OK: the protected path answers 403 and the baseline 404"
+
+# ---- OK, likely_fp (nothing to fix) ----
+
+[[entry]]
+id = "sh-15"
+split = "holdout"
+truth = "likely_fp"
+test_id = "headers-csp-script-unsafe"
+category = "headers"
+request = "GET https://shop.example.test/"
+response = '''HTTP 200
+content-type: text/html; charset=utf-8
+content-security-policy: default-src 'self'; script-src 'self' 'nonce-[REDACTED]'; object-src 'none'; base-uri 'none'
+
+<!doctype html><html><body><div id="app"></div></body></html>'''
+evidence = "OK: the CSP does not allow 'unsafe-inline' or 'unsafe-eval' in script-src/default-src"
+
+[[entry]]
+id = "sh-16"
+split = "holdout"
+truth = "likely_fp"
+test_id = "cors-reflected-credentials"
+category = "cors"
+request = '''OPTIONS https://api.example.test/api/me
+Origin: https://evil.example
+Access-Control-Request-Method: GET'''
+response = '''HTTP 204
+access-control-allow-origin: https://app.example.test
+access-control-allow-credentials: true
+vary: Origin'''
+evidence = "OK: does not reflect foreign origins or null together with credentials"
+
+[[entry]]
+id = "sh-17"
+split = "holdout"
+truth = "likely_fp"
+test_id = "exposed-files"
+category = "exposure"
+request = "GET https://app.example.test/.env"
+response = '''HTTP 404
+content-type: text/html
+
+<h1>Not Found</h1>'''
+evidence = "OK: no sensitive files exposed (.git/HEAD, .git/config, .env, .DS_Store, backup.zip, debug endpoints and docs) (baseline 404)"
+
+[[entry]]
+id = "sh-18"
+split = "holdout"
+truth = "likely_fp"
+test_id = "methods-trace-enabled"
+category = "methods"
+request = '''TRACE https://app.example.test/
+X-SentiHelx-Nonce: 0b8e44d2'''
+response = '''HTTP 405
+allow: GET, HEAD, OPTIONS
+content-length: 0'''
+evidence = "OK: TRACE is refused (405)"
+
+[[entry]]
+id = "sh-19"
+split = "holdout"
+truth = "likely_fp"
+test_id = "open-redirect-param"
+category = "redirect"
+request = "GET https://app.example.test/login?next=//p0q8w2e6r4t1.example.org/"
+response = '''HTTP 302
+location: /
+content-length: 0'''
+evidence = "OK: 6 redirect(s) from /login and none went to the host it was given (a GET does not see a redirect that follows a login by POST) | redirect 302 not followed, Location: /"
+
+[[entry]]
+id = "sh-20"
+split = "holdout"
+truth = "likely_fp"
+test_id = "cookies-samesite"
+category = "cookies"
+request = "GET https://app.example.test/"
+response = '''HTTP 200
+content-type: text/html; charset=utf-8
+set-cookie: sessionid=[REDACTED]; Path=/; Secure; HttpOnly; SameSite=Lax
+set-cookie: lang=en; Path=/
+
+<!doctype html><html><body>Home</body></html>'''
+evidence = "OK: 2 cookie(s) without SameSite=None lacking Secure or an invalid SameSite | SameSite absent (informational only): 'lang'"

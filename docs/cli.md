@@ -200,7 +200,7 @@ Details in [mcp.md](mcp.md).
 sentihelx eval --llm claude [--expected expected.toml] [--catalog catalog.toml] [--out eval.md]
 ```
 
-It needs an LLM (the same flags as `scan`) and an `expected.toml` fixture. It does not read `targets.toml` and sends no request to any target. `expected.example.toml` shows the format with synthetic data. Each `[[entry]]` has an `id`, a `split` (`calibration` or `holdout`), a hand-labelled `truth` (`confirmed` or `likely_fp`), and the redacted snapshot of a finding. The holdout must have exactly 20 entries and the calibration at most 10, or the command exits 1 before calling the model.
+It needs an LLM (the same flags as `scan`) and an `expected.toml` fixture. It does not read `targets.toml` and sends no request to any target. `expected.example.toml` shows the format with synthetic data. [`eval/holdout.toml`](../eval/holdout.toml) is the 20-case holdout behind the README's Results section. Each `[[entry]]` has an `id`, a `split` (`calibration` or `holdout`), a hand-labelled `truth` (`confirmed` or `likely_fp`), and the redacted snapshot of a finding. The holdout must have exactly 20 entries and the calibration at most 10, or the command exits 1 before calling the model.
 
 The report prints precision and recall of the LLM and of a heuristic baseline, each with a 95% Clopper-Pearson interval, and the SHA-256 of the triage prompt. The prompt hash for version 0.1.0 is in the [changelog](../CHANGELOG.md).
 
