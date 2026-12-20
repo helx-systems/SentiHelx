@@ -17,7 +17,7 @@ mod settings;
 mod triage;
 mod types;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -177,16 +177,20 @@ impl Format {
 
 #[derive(Args)]
 struct ScanArgs {
-    /// Target URL, e.g. http://127.0.0.1:3000 (if it is not in targets.toml you are asked to add it)
+    /// Target URL, e.g. http://127.0.0.1:3000 (if it is not in targets.toml you are asked to add it). Several
+    /// URLs scan each one in turn; with more than one, every URL must already be listed in targets.toml
     #[arg(
         value_name = "URL",
-        required_unless_present = "target",
-        conflicts_with = "target"
+        required_unless_present_any = ["target", "all"],
+        conflicts_with_all = ["target", "all"]
     )]
-    url: Option<String>,
-    /// Alias of the positional URL
+    url: Vec<String>,
+    /// Alias of the positional URL (one target)
     #[arg(long, hide = true)]
     target: Option<String>,
+    /// Scan every target in targets.toml, in file order
+    #[arg(long, conflicts_with = "target")]
+    all: bool,
     /// quick: headers, cors, cookies and exposure, no credentials. full: every enabled check
     #[arg(long, value_enum, default_value = "full")]
     profile: scan::Profile,
@@ -381,16 +385,26 @@ fn main() -> ExitCode {
     }
 }
 
+/// One target of the run, fully resolved: nothing in here sends a request.
+struct Planned<'a> {
+    target: &'a Target,
+    prepared: scan::Prepared,
+    report_path: PathBuf,
+}
+
 fn scan(args: &ScanArgs) -> Result<(), CliError> {
     // The whole configuration is resolved before touching anything: an error here is exit 1 with no requests.
-    // clap guarantees exactly one of the positional URL and its `--target` alias.
-    let url = args
+    // clap guarantees the positional URLs, the `--target` alias or `--all`, and only one of them.
+    let given: Vec<&str> = args
         .url
-        .as_deref()
-        .or(args.target.as_deref())
-        .unwrap_or_default()
-        .trim();
-    config::validate_target_url(url).map_err(config_err)?;
+        .iter()
+        .map(String::as_str)
+        .chain(args.target.as_deref())
+        .map(str::trim)
+        .collect();
+    for url in &given {
+        config::validate_target_url(url).map_err(config_err)?;
+    }
     check_env_vars()?;
     let file = settings::load(args.llm.config.as_deref()).map_err(config_err)?;
     let backend = args.llm.backend(&file)?;
@@ -431,8 +445,26 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
             ))
         }
     };
-    if scan::authorize(&targets, url).is_err() {
-        offer_to_add(&targets_path, url)?;
+    let urls: Vec<String> = if args.all {
+        if targets.targets.is_empty() {
+            return Err(CliError::new(
+                EXIT_CONFIG,
+                format!(
+                    "--all: {} lists no targets. Fix: add one with `sentihelx init <url>`",
+                    targets_path.display()
+                ),
+            ));
+        }
+        targets.targets.iter().map(|t| t.url.clone()).collect()
+    } else {
+        given.iter().map(|u| (*u).to_owned()).collect()
+    };
+    let n = urls.len();
+    if n > 1 {
+        check_batch(args, &urls, &report_path)?;
+    } else if scan::authorize(&targets, &urls[0]).is_err() {
+        // One target keeps today's flow: in a terminal the owner may add it.
+        offer_to_add(&targets_path, &urls[0])?;
         let src = std::fs::read_to_string(&targets_path).map_err(|e| {
             CliError::new(
                 EXIT_CONFIG,
@@ -442,26 +474,42 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         targets = config::load_targets(&src)
             .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?;
     }
-    let target: &Target = scan::authorize(&targets, url).map_err(|_| {
-        CliError::new(
-            EXIT_CONFIG,
-            format!(
-                "{} is still not in {} after the add",
-                baseline::display_url(url),
-                targets_path.display()
-            ),
-        )
-    })?;
+    // All or nothing: a URL that is not listed stops the whole run before the first request.
+    let selected: Vec<&Target> = urls
+        .iter()
+        .map(|url| {
+            scan::authorize(&targets, url).map_err(|_| {
+                if n > 1 {
+                    CliError::new(
+                        EXIT_CONFIG,
+                        format!(
+                            "{} No request was sent to any of the {n} targets: with several targets, every URL must be listed first.",
+                            not_listed_msg(&targets_path, url)
+                        ),
+                    )
+                } else {
+                    CliError::new(
+                        EXIT_CONFIG,
+                        format!(
+                            "{} is still not in {} after the add",
+                            baseline::display_url(url),
+                            targets_path.display()
+                        ),
+                    )
+                }
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let report_paths = report_paths(&report_path, &selected)?;
 
-    // The baseline is read and validated in full before resolving DNS or sending anything (and before writing
-    // the report, which may be the same file).
-    let fingerprint = config::target_fingerprint(target);
+    // The baseline (one target only, see `check_batch`) is read and validated in full before resolving DNS or
+    // sending anything (and before writing the report, which may be the same file).
     let baseline = args
         .baseline
         .as_deref()
         .map(|path| {
             let b = baseline::load(path)?;
-            b.check_target(&target.url)?;
+            b.check_target(&selected[0].url)?;
             Ok(b)
         })
         .transpose()
@@ -478,37 +526,252 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
             scan::Profile::Full => "full (every enabled check)".to_owned(),
         },
     };
-    let prepared = scan::prepare(&catalog, target, &filter).map_err(|e| match e {
-        scan::ScanError::PathOverrides(e) => {
-            CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display()))
-        }
-        other => CliError::new(EXIT_CONFIG, other),
-    })?;
-    let catalog = &prepared.catalog;
+    // Every target is prepared (credential freshness, path overrides, DNS pin) before the first request.
+    let planned = selected
+        .iter()
+        .zip(report_paths)
+        .map(|(&target, report_path)| {
+            let prepared = scan::prepare(&catalog, target, &filter).map_err(|e| {
+                let msg = match e {
+                    scan::ScanError::PathOverrides(e) => {
+                        format!("{}: {e}", targets_path.display())
+                    }
+                    other => other.to_string(),
+                };
+                let msg = if n > 1 {
+                    format!("{}: {msg}", baseline::display_url(&target.url))
+                } else {
+                    msg
+                };
+                CliError::new(EXIT_CONFIG, msg)
+            })?;
+            Ok(Planned {
+                target,
+                prepared,
+                report_path,
+            })
+        })
+        .collect::<Result<Vec<_>, CliError>>()?;
 
-    print_plan(
-        &targets_path,
-        target,
-        prepared.addr,
-        catalog,
-        backend.as_ref(),
-        &scope,
-    );
+    for (i, p) in planned.iter().enumerate() {
+        if n > 1 {
+            eprintln!(
+                "target {}/{n}: {}",
+                i + 1,
+                baseline::display_url(&p.target.url)
+            );
+        }
+        print_plan(
+            &targets_path,
+            p.target,
+            p.prepared.addr,
+            &p.prepared.catalog,
+            backend.as_ref(),
+            &scope,
+        );
+    }
     if let (Some(path), Some(b)) = (&args.baseline, &baseline) {
-        print_baseline(path, b, &fingerprint);
+        print_baseline(path, b, &config::target_fingerprint(planned[0].target));
     }
     if args.dry_run {
         eprintln!("--dry-run: no request was sent.");
         return Ok(());
     }
-    confirm(args.yes)?;
+    confirm(args.yes, n)?;
+
+    if n == 1 {
+        return run_target(args, backend.as_ref(), &planned[0], baseline.as_ref());
+    }
+    run_batch(args, backend.as_ref(), &planned)
+}
+
+/// Checks that only make sense with several targets, before anything is sent: each URL once (compared as
+/// `authorize` does), and no `--report -` or `--baseline`.
+fn check_batch(args: &ScanArgs, urls: &[String], report_path: &Path) -> Result<(), CliError> {
+    let mut seen = HashSet::new();
+    for url in urls {
+        let parsed = config::validate_target_url(url).map_err(config_err)?;
+        if !seen.insert(config::canonical_url(&parsed)) {
+            return Err(CliError::new(
+                EXIT_CONFIG,
+                format!(
+                    "{} is given more than once. Fix: pass each target once",
+                    baseline::display_url(url)
+                ),
+            ));
+        }
+    }
+    if report_path == Path::new("-") {
+        return Err(CliError::new(
+            EXIT_CONFIG,
+            "--report - cannot hold several reports: stdout does not separate them. Fix: scan one target, or pass a file name",
+        ));
+    }
+    if args.baseline.is_some() {
+        return Err(CliError::new(
+            EXIT_CONFIG,
+            "--baseline compares one target: it cannot be used with several. Fix: scan that target alone",
+        ));
+    }
+    Ok(())
+}
+
+/// With several targets each report gets its own file: `<stem>-<slug>.<ext>` next to the resolved path. Two
+/// targets that would share a file are an error, before any request. One target keeps the path as is.
+fn report_paths(base: &Path, targets: &[&Target]) -> Result<Vec<PathBuf>, CliError> {
+    if targets.len() == 1 {
+        return Ok(vec![base.to_path_buf()]);
+    }
+    let mut taken: HashMap<String, &str> = HashMap::new();
+    let mut paths = Vec::with_capacity(targets.len());
+    for t in targets {
+        let slug = report_slug(&t.url, t.base_path.as_deref()).map_err(config_err)?;
+        if let Some(other) = taken.insert(slug.to_ascii_lowercase(), &t.url) {
+            return Err(CliError::new(
+                EXIT_CONFIG,
+                format!(
+                    "{} and {} would write the same report file ({slug}). Fix: scan them in separate runs",
+                    baseline::display_url(other),
+                    baseline::display_url(&t.url)
+                ),
+            ));
+        }
+        paths.push(batch_report_path(base, &slug));
+    }
+    Ok(paths)
+}
+
+/// Host, explicit port and `base_path` of a target, joined with `-` and cut down to `[A-Za-z0-9.-]`.
+fn report_slug(url: &str, base_path: Option<&str>) -> Result<String, config::ConfigError> {
+    let parsed = config::validate_target_url(url)?;
+    let mut raw = parsed.host_str().unwrap_or_default().to_owned();
+    if let Some(port) = parsed.port() {
+        raw.push_str(&format!("-{port}"));
+    }
+    if let Some(base) = base_path {
+        raw.push('-');
+        raw.push_str(base);
+    }
+    let mut slug = String::new();
+    for c in raw.chars() {
+        let c = if c.is_ascii_alphanumeric() || c == '.' {
+            c
+        } else {
+            '-'
+        };
+        if c != '-' || !slug.ends_with('-') {
+            slug.push(c);
+        }
+    }
+    let slug = slug.trim_matches('-');
+    // `[::]` has nothing left after the cut.
+    Ok(if slug.is_empty() { "target" } else { slug }.to_owned())
+}
+
+/// `dir/report.md` + `host` = `dir/report-host.md`.
+fn batch_report_path(base: &Path, slug: &str) -> PathBuf {
+    let mut name = base.file_stem().unwrap_or_default().to_os_string();
+    name.push("-");
+    name.push(slug);
+    if let Some(ext) = base.extension() {
+        name.push(".");
+        name.push(ext);
+    }
+    base.with_file_name(name)
+}
+
+/// Runs the targets one after another, in the order given. An error of the run itself (exit 1, 3 or 130) ends
+/// the batch there; the reports already written stay. When every target finishes, the exit is 5 if any is
+/// incomplete, otherwise 4 if any has findings, otherwise 0.
+fn run_batch(
+    args: &ScanArgs,
+    backend: Option<&Backend>,
+    planned: &[Planned],
+) -> Result<(), CliError> {
+    let n = planned.len();
+    // Per target that started: exit code and why, if it is not 0.
+    let mut done: Vec<(u8, String)> = Vec::with_capacity(n);
+    let mut stopped = None;
+    for (i, p) in planned.iter().enumerate() {
+        if is_interrupted() {
+            stopped = Some(CliError::new(
+                EXIT_INTERRUPTED as u8,
+                "Interrupted by Ctrl+C",
+            ));
+            break;
+        }
+        eprintln!(
+            "target {}/{n}: {}",
+            i + 1,
+            baseline::display_url(&p.target.url)
+        );
+        match run_target(args, backend, p, None) {
+            Ok(()) => done.push((0, String::new())),
+            Err(e) if matches!(e.code, EXIT_FINDINGS | EXIT_INCOMPLETE) => {
+                done.push((e.code, e.msg))
+            }
+            Err(e) => {
+                done.push((e.code, e.msg.clone()));
+                stopped = Some(e);
+                break;
+            }
+        }
+    }
+    eprintln!("Summary of {n} targets:");
+    for (i, p) in planned.iter().enumerate() {
+        let url = baseline::display_url(&p.target.url);
+        match done.get(i) {
+            // The report is written before the exit is decided for 0, 4 and 5 only.
+            Some((code @ (0 | EXIT_FINDINGS | EXIT_INCOMPLETE), why)) => {
+                let why = if why.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", strip_ansi(why))
+                };
+                eprintln!("  {url}  {}  exit {code}{why}", p.report_path.display());
+            }
+            Some((code, why)) => eprintln!("  {url}  no report  exit {code}: {}", strip_ansi(why)),
+            None => eprintln!("  {url}  not run"),
+        }
+    }
+    if let Some(e) = stopped {
+        return Err(e);
+    }
+    let failed = done.iter().filter(|(c, _)| *c != 0).count();
+    let worst = if done.iter().any(|(c, _)| *c == EXIT_INCOMPLETE) {
+        EXIT_INCOMPLETE
+    } else if done.iter().any(|(c, _)| *c == EXIT_FINDINGS) {
+        EXIT_FINDINGS
+    } else {
+        return Ok(());
+    };
+    Err(CliError::new(
+        worst,
+        format!("{failed} of {n} targets failed the --fail-on gate (5 if any is incomplete, otherwise 4)"),
+    ))
+}
+
+/// The run of one planned target: requests, triage, report and the `--fail-on` gate.
+fn run_target(
+    args: &ScanArgs,
+    backend: Option<&Backend>,
+    planned: &Planned,
+    baseline: Option<&Baseline>,
+) -> Result<(), CliError> {
+    let Planned {
+        target,
+        prepared,
+        report_path,
+    } = planned;
+    let fingerprint = config::target_fingerprint(target);
+    let catalog = &prepared.catalog;
 
     eprintln!("Running {} check(s)...", catalog.tests.len());
     let total = catalog.tests.len();
     let scan::Run {
         findings,
         generated_at: now,
-    } = scan::execute(&prepared, target, &mut |f| print_progress(f, total))
+    } = scan::execute(prepared, target, &mut |f| print_progress(f, total))
         .map_err(|e| CliError::new(EXIT_CONFIG, e))?;
     if is_interrupted() {
         return Err(CliError::new(
@@ -522,12 +785,9 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
             "Warning: LLM preset in text-only mode (no tools): the target's evidence cannot trigger actions."
         );
     }
-    let comparison = baseline
-        .as_ref()
-        .map(|b| b.compare(&findings, &fingerprint));
+    let comparison = baseline.map(|b| b.compare(&findings, &fingerprint));
     #[allow(unused_mut)] // only mutated in debug (test hook)
-    let (mut outcome, llm_failure) =
-        triage_findings(&findings, backend.as_ref(), &catalog.criteria());
+    let (mut outcome, llm_failure) = triage_findings(&findings, backend, &catalog.criteria());
     if is_interrupted() {
         return Err(CliError::new(
             EXIT_INTERRUPTED as u8,
@@ -552,7 +812,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         path: report_path.clone(),
     };
     // `--report -` (also via env or [paths]): the report goes to stdout and no file is created.
-    let to_stdout = report_path == Path::new("-");
+    let to_stdout = report_path.as_path() == Path::new("-");
     triage::publish(
         &findings,
         &outcome.verdicts,
@@ -858,7 +1118,7 @@ fn ask(prompt: &str) -> Result<bool, CliError> {
 }
 
 /// Without a TTY and without --yes, consent is not assumed.
-fn confirm(yes: bool) -> Result<(), CliError> {
+fn confirm(yes: bool, targets: usize) -> Result<(), CliError> {
     if yes {
         return Ok(());
     }
@@ -868,7 +1128,12 @@ fn confirm(yes: bool) -> Result<(), CliError> {
             "no interactive terminal and no --yes: no request is sent. Fix: run it in a terminal or add --yes",
         ));
     }
-    if ask("Send these checks to the target?")? {
+    let question = if targets > 1 {
+        format!("Send these checks to the {targets} targets above?")
+    } else {
+        "Send these checks to the target?".to_owned()
+    };
+    if ask(&question)? {
         Ok(())
     } else {
         Err(CliError::new(EXIT_DECLINED, "confirmation declined"))
@@ -884,6 +1149,15 @@ fn init_command(url: &str, targets_path: &Path) -> String {
     cmd
 }
 
+fn not_listed_msg(targets_path: &Path, url: &str) -> String {
+    format!(
+        "{} is not in {}. Ask the owner to run `{}` in a terminal.",
+        baseline::display_url(url),
+        targets_path.display(),
+        init_command(url, targets_path)
+    )
+}
+
 /// `url` is not in the allowlist. In a terminal the owner is asked and the target is appended to the file;
 /// otherwise nothing is written (`--yes` never adds a target). Returns Ok once the file lists it.
 fn offer_to_add(targets_path: &Path, url: &str) -> Result<(), CliError> {
@@ -891,11 +1165,7 @@ fn offer_to_add(targets_path: &Path, url: &str) -> Result<(), CliError> {
     if !interactive() {
         return Err(CliError::new(
             EXIT_CONFIG,
-            format!(
-                "{shown} is not in {}. Ask the owner to run `{}` in a terminal.",
-                targets_path.display(),
-                init_command(url, targets_path)
-            ),
+            not_listed_msg(targets_path, url),
         ));
     }
     eprintln!("{shown} is not in {}.", targets_path.display());
@@ -1092,6 +1362,100 @@ fn summary(findings: &[Finding], verdicts: &[Verdict]) -> String {
 mod tests {
     use super::*;
     use crate::types::Severity;
+
+    fn slug(url: &str, base: Option<&str>) -> String {
+        report_slug(url, base).unwrap()
+    }
+
+    #[test]
+    fn slug_is_host_explicit_port_and_base_path_in_a_safe_alphabet() {
+        assert_eq!(slug("http://127.0.0.1:3000", None), "127.0.0.1-3000");
+        // A default port is not explicit once the URL is parsed.
+        assert_eq!(slug("https://Example.COM:443/", None), "example.com");
+        assert_eq!(slug("http://h.test:8080", Some("/a/b")), "h.test-8080-a-b");
+        assert_eq!(slug("http://h.test", Some("/a-b")), "h.test-a-b");
+        // What is not `[A-Za-z0-9.-]` becomes `-`; runs and the edges collapse (IPv6 loses its brackets and colons).
+        assert_eq!(slug("http://[::1]:9000", None), "1-9000");
+        assert_eq!(
+            slug("http://h.test", Some("/A_b~c%C3%B1")),
+            "h.test-A-b-c-C3-B1"
+        );
+        assert_eq!(slug("http://[::]", None), "target");
+    }
+
+    #[test]
+    fn batch_report_path_keeps_the_directory_and_the_extension() {
+        let at = |base: &str| batch_report_path(Path::new(base), "h-1");
+        assert_eq!(
+            at("sentihelx-report.md"),
+            Path::new("sentihelx-report-h-1.md")
+        );
+        assert_eq!(at("out/r.sarif"), Path::new("out/r-h-1.sarif"));
+        assert_eq!(at("out/report"), Path::new("out/report-h-1"));
+        assert_eq!(at("a.b.json"), Path::new("a.b-h-1.json"));
+    }
+
+    fn listed(urls_and_base: &[(&str, Option<&str>)]) -> config::Targets {
+        let src: String = urls_and_base
+            .iter()
+            .map(|(u, b)| {
+                let base = b.map_or_else(String::new, |b| format!("base_path = \"{b}\"\n"));
+                format!("[[target]]\nurl = \"{u}\"\nowner = true\n{base}")
+            })
+            .collect();
+        config::load_targets(&src).unwrap()
+    }
+
+    /// The paths, or the exit code and message of the refusal.
+    fn paths_of(t: &config::Targets) -> Result<Vec<PathBuf>, (u8, String)> {
+        let all: Vec<&Target> = t.targets.iter().collect();
+        report_paths(Path::new("r.md"), &all).map_err(|e| (e.code, e.msg))
+    }
+
+    #[test]
+    fn one_target_keeps_the_report_path_and_several_get_one_each() {
+        let one = listed(&[("http://h.test", None)]);
+        assert_eq!(paths_of(&one).unwrap(), [PathBuf::from("r.md")]);
+        let two = listed(&[("http://h.test", None), ("http://h.test:81", None)]);
+        assert_eq!(
+            paths_of(&two).unwrap(),
+            [
+                PathBuf::from("r-h.test.md"),
+                PathBuf::from("r-h.test-81.md")
+            ]
+        );
+    }
+
+    #[test]
+    fn targets_that_share_a_slug_are_refused_whatever_makes_them_differ() {
+        for pair in [
+            // Same host, another scheme.
+            [("http://h.test", None), ("https://h.test", None)],
+            // A host that spells the port, and the same host with that port.
+            [("http://h.test:8080", None), ("http://h.test-8080", None)],
+            // A host that spells the base_path, and the host with that base_path.
+            [("http://h.test-a-b", None), ("http://h.test", Some("/a-b"))],
+            // `/a-b` and `/a/b` give the same slug.
+            [
+                ("http://h.test-a", Some("/b")),
+                ("http://h.test", Some("/a-b")),
+            ],
+        ] {
+            let e = paths_of(&listed(&pair))
+                .err()
+                .unwrap_or_else(|| panic!("{pair:?}"));
+            assert_eq!(e.0, EXIT_CONFIG);
+            assert!(e.1.contains("would write the same report file"), "{}", e.1);
+        }
+        // Letter case does not separate them either (a base_path keeps its case).
+        let e = paths_of(&listed(&[
+            ("http://h.test", Some("/A")),
+            ("http://h.test-a", None),
+        ]))
+        .err()
+        .unwrap();
+        assert!(e.1.contains("same report file"), "{}", e.1);
+    }
 
     fn f(n: usize, status: Status) -> Finding {
         Finding {

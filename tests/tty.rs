@@ -176,3 +176,65 @@ fn scan_asks_again_before_sending_even_after_the_ownership_yes() {
     assert_eq!(listed(dir.path()), [(url, true)]);
     assert_eq!(t.hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
+
+/// A directory whose targets.toml lists the two fixtures, and the fixtures.
+fn batch_dir() -> (tempfile::TempDir, common::Server, common::Server) {
+    let (a, b) = (
+        serve(|_| http("200 OK", "", "hello")),
+        serve(|_| http("200 OK", "", "hello")),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let entries: String = [&a, &b]
+        .iter()
+        .map(|s| {
+            format!(
+                "[[target]]\nurl = \"http://127.0.0.1:{}\"\nowner = true\nallow_private = true\nallowed_methods = [\"GET\", \"OPTIONS\"]\n",
+                s.port
+            )
+        })
+        .collect();
+    std::fs::write(dir.path().join("targets.toml"), entries).unwrap();
+    (dir, a, b)
+}
+
+#[test]
+fn a_batch_asks_one_question_for_all_the_targets_and_n_sends_nothing() {
+    let (dir, a, b) = batch_dir();
+    let mut s = spawn(dir.path(), &["scan", "--all"]);
+    // Both plans are printed first; then one question for the whole batch.
+    s.exp_string("target 2/2: ").unwrap();
+    s.exp_string("Send these checks to the 2 targets above? [y/N]")
+        .unwrap();
+    press(&mut s, "n");
+    let (code, rest) = finish(s);
+    assert_eq!(code, EXIT_DECLINED, "{rest}");
+    assert!(rest.contains("confirmation declined"), "{rest}");
+    for t in [&a, &b] {
+        assert_eq!(t.hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn a_batch_with_one_yes_scans_every_target_without_asking_again() {
+    let (dir, a, b) = batch_dir();
+    let mut s = spawn(dir.path(), &["scan", "--all"]);
+    s.exp_string("Send these checks to the 2 targets above? [y/N]")
+        .unwrap();
+    press(&mut s, "y");
+    // A second question would block here until the timeout and fail `finish`.
+    let (code, rest) = finish(s);
+    assert_eq!(code, 0, "{rest}");
+    assert!(!rest.contains("Send these checks"), "{rest}");
+    for t in [&a, &b] {
+        assert!(
+            t.hits.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "{rest}"
+        );
+        assert!(
+            dir.path()
+                .join(format!("sentihelx-report-127.0.0.1-{}.md", t.port))
+                .is_file(),
+            "{rest}"
+        );
+    }
+}

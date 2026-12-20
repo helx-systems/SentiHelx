@@ -91,6 +91,15 @@ value = "token-of-a-test-user"
 
 The two CSP checks, `cors-reflected-credentials`, `cookies-flags`, `cookies-samesite` and `headers-security-basic` send it. `auth-bypass-admin`, `exposed-files`, `methods-allow-dangerous`, `methods-trace-enabled` and `open-redirect-param` stay anonymous, and `idor-second-identity` uses its own `[target.auth]` identities. Their findings are marked `authenticated`, a 401 to the credential gives `degraded` and the body of those pages stays out of the report. Use a test account: [docs/cli.md](docs/cli.md#credential) lists what to know first.
 
+## Scan several targets
+
+```
+sentihelx scan https://a.example.com https://b.example.com
+sentihelx scan --all                  # every target in targets.toml
+```
+
+Every URL must already be in `targets.toml`: one that is not stops the run before any request. You confirm once for the whole batch, the targets run one after another, and each writes its own report (`sentihelx-report-<host>.md`). The exit code is 5 if any target is incomplete, otherwise 4 if any has findings under `--fail-on`, otherwise 0. `--report -` and `--baseline` work with one target only. [docs/cli.md](docs/cli.md#several-targets) has the details.
+
 ## Reports and CI
 
 ```

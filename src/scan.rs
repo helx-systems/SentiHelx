@@ -161,6 +161,9 @@ pub fn execute(
     target: &Target,
     on_finding: &mut dyn FnMut(&Finding),
 ) -> Result<Run, ScanError> {
+    // Checked again here: a confirmation prompt or earlier targets in a batch may outlast the credential.
+    config::check_credential_fresh(target, OffsetDateTime::now_utc())
+        .map_err(ScanError::CredentialExpired)?;
     let generated_at = OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .map_err(ScanError::Clock)?;
@@ -249,6 +252,25 @@ mod tests {
         assert!(matches!(e, ScanError::CredentialExpired(_)), "{e}");
         assert!(e.to_string().contains("2020-01-01T00:00:00Z"), "{e}");
         assert!(!e.to_string().contains("CANARY-expired-1"), "{e}");
+    }
+
+    #[test]
+    fn execute_refuses_a_credential_that_expired_after_prepare() {
+        let t = config::load_targets(
+            "[[target]]\nurl = \"http://127.0.0.1:9\"\nowner = true\n\
+             [target.credential]\ntype = \"bearer\"\nvalue = \"CANARY-expired-2\"\nexpires_at = \"2020-01-01T00:00:00Z\"\n",
+        )
+        .unwrap();
+        let prepared = Prepared {
+            catalog: config::load_catalog(config::DEFAULT_CATALOG).unwrap(),
+            addr: "127.0.0.1:9".parse().unwrap(),
+        };
+        let Err(e) = execute(&prepared, &t.targets[0], &mut |_| {
+            panic!("no check may run")
+        }) else {
+            panic!("an expired credential must not execute");
+        };
+        assert!(matches!(e, ScanError::CredentialExpired(_)), "{e}");
     }
 
     #[test]
