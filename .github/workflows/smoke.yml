@@ -180,8 +180,8 @@ jobs:
           # docs/cli.md: exit 0 for a scan with findings and no --fail-on.
           [ "$rc" = 0 ] || { echo "scan exited $rc, expected 0"; exit 1; }
           vuln=$(grep -c VULNERABLE scan.err || true)
-          # v0.1.0 ships 8 checks and no TRACE check; later releases ship 12.
-          want=10; [ "$TAG" = v0.1.0 ] && want=8
+          # With the targets.toml init writes (no second identity, no TRACE): v0.1.0 has 7 VULNERABLE of 8, later releases 10 of 12.
+          want=10; [ "$TAG" = v0.1.0 ] && want=7
           [ "$vuln" = "$want" ] || { echo "expected $want VULNERABLE lines, got $vuln"; exit 1; }
           grep -q 'idor-second-identity... NotRun' scan.err || { echo "idor-second-identity did not come out NotRun"; exit 1; }
           [ "$TAG" = v0.1.0 ] || grep -q 'methods-trace-enabled... NotRun' scan.err || { echo "methods-trace-enabled did not come out NotRun"; exit 1; }

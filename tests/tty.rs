@@ -224,7 +224,8 @@ fn a_batch_with_one_yes_scans_every_target_without_asking_again() {
     // A second question would block here until the timeout and fail `finish`.
     let (code, rest) = finish(s);
     assert_eq!(code, 0, "{rest}");
-    assert!(!rest.contains("Send these checks"), "{rest}");
+    // The answered prompt is redrawn as "...above? yes"; only an unanswered one shows "[y/N]".
+    assert!(!rest.contains("[y/N]"), "{rest}");
     for t in [&a, &b] {
         assert!(
             t.hits.load(std::sync::atomic::Ordering::SeqCst) > 0,
