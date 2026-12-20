@@ -3840,3 +3840,267 @@ fn several_targets_without_a_terminal_and_without_yes_ask_once_and_send_nothing(
     );
     assert_eq!(hits(&a) + hits(&b), 0);
 }
+
+/// Findings at medium or above (no CSP): `--fail-on medium` exits 4.
+fn no_csp_server() -> Server {
+    serve(|req| {
+        let line = req.lines().next().unwrap_or_default();
+        if line.starts_with("GET / ") {
+            http(
+                "200 OK",
+                "X-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nX-Frame-Options: DENY\r\n",
+                "no csp",
+            )
+        } else if line.starts_with("OPTIONS ") {
+            http("204 No Content", "", "")
+        } else if line.starts_with("GET /admin ") {
+            http("403 Forbidden", "", "no")
+        } else {
+            http("404 Not Found", "", "nothing")
+        }
+    })
+}
+
+/// Every `GET /` is rate limited: the scan is incomplete, `--fail-on medium` exits 5.
+fn rate_limited_server() -> Server {
+    serve(|req| {
+        let line = req.lines().next().unwrap_or_default();
+        if line.starts_with("GET / ") {
+            http("429 Too Many Requests", "", "rate limit")
+        } else if line.starts_with("OPTIONS ") {
+            http("204 No Content", "", "")
+        } else if line.starts_with("GET /admin ") {
+            http("403 Forbidden", "", "no")
+        } else {
+            http("404 Not Found", "", "nothing")
+        }
+    })
+}
+
+/// Clean for `--fail-on medium`.
+fn clean_server() -> Server {
+    serve(|req| {
+        let line = req.lines().next().unwrap_or_default();
+        if line.starts_with("GET / ") {
+            http(
+                "200 OK",
+                "Content-Security-Policy: default-src 'self'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nX-Frame-Options: DENY\r\n",
+                "ok",
+            )
+        } else if line.starts_with("OPTIONS ") {
+            http("204 No Content", "", "")
+        } else if line.starts_with("GET /admin ") {
+            http("403 Forbidden", "", "no")
+        } else {
+            http("404 Not Found", "", "nothing")
+        }
+    })
+}
+
+/// Name of the report that a batch writes for the fixture `s`, with the default stem and `--format json`.
+fn json_report_of(env: &Env, s: &Server) -> PathBuf {
+    env.dir
+        .path()
+        .join(format!("sentihelx-report-127.0.0.1-{}.json", s.port))
+}
+
+#[test]
+fn a_batch_scans_each_target_and_writes_one_report_per_target() {
+    let (a, b, reference) = (target_server(), target_server(), target_server());
+    let env = batch_env(&[&a, &b]);
+    let o = env.scan_all_of(
+        &[&url_of(&a), &url_of(&b)],
+        &["--yes", "--format", "json"],
+        &[],
+    );
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    // The same scan of one target is the number of requests that each target of the batch must get.
+    let solo = Env::new(reference.port, false);
+    assert_eq!(
+        code(&solo.scan(&solo.url(), &["--yes", "--format", "json"], &[])),
+        0
+    );
+    assert!(hits(&reference) > 0);
+    assert_eq!((hits(&a), hits(&b)), (hits(&reference), hits(&reference)));
+    // One file per target, named after it, and each one holds its own target.
+    assert_eq!(
+        reports_in(&env),
+        [
+            format!("sentihelx-report-127.0.0.1-{}.json", a.port),
+            format!("sentihelx-report-127.0.0.1-{}.json", b.port)
+        ]
+    );
+    for s in [&a, &b] {
+        let report = read_json(&json_report_of(&env, s));
+        assert_eq!(report["target"]["url"], url_of(s));
+    }
+    // Both plans, one confirmation (there is no terminal and --yes stands for it), then a summary line each.
+    let e = err(&o);
+    assert_eq!(e.matches("Running 13 check(s)...").count(), 2, "{e}");
+    assert!(e.contains("Summary of 2 targets:"), "{e}");
+    for s in [&a, &b] {
+        assert!(
+            e.contains(&format!(
+                "  {}  {}  exit 0\n",
+                url_of(s),
+                json_report_of(&env, s)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+            )),
+            "{e}"
+        );
+    }
+}
+
+#[test]
+fn all_runs_the_targets_in_file_order_one_at_a_time() {
+    let (a, b, c) = (target_server(), target_server(), target_server());
+    let env = batch_env(&[&c, &a, &b]);
+    let o = env.scan_all_of(&[], &["--all", "--yes"], &[]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    let e = err(&o);
+    let mut at = 0;
+    for (i, s) in [&c, &a, &b].iter().enumerate() {
+        let header = format!("target {}/3: {}\nRunning", i + 1, url_of(s));
+        // Each header comes after the progress of the one before: nothing runs in parallel or out of order.
+        let found = e[at..]
+            .find(&header)
+            .unwrap_or_else(|| panic!("{header}: {e}"));
+        at += found + header.len();
+        assert!(hits(s) > 0);
+    }
+    assert!(e[at..].contains("[13/13]"), "{e}");
+    assert_eq!(reports_in(&env).len(), 3);
+}
+
+#[test]
+fn all_with_a_single_listed_target_behaves_like_a_plain_scan() {
+    let a = target_server();
+    let env = batch_env(&[&a]);
+    let o = env.scan_all_of(&[], &["--all", "--yes"], &[]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    assert_eq!(reports_in(&env), ["sentihelx-report.md"]);
+    assert!(!err(&o).contains("Summary of"), "{}", err(&o));
+}
+
+#[test]
+fn the_batch_exit_is_5_if_any_target_is_incomplete_then_4_for_findings_then_0() {
+    let (limited, findings, clean) = (rate_limited_server(), no_csp_server(), clean_server());
+    let env = batch_env(&[&limited, &findings, &clean]);
+    let (ul, uf, uc) = (url_of(&limited), url_of(&findings), url_of(&clean));
+    let run = |urls: &[&str]| {
+        let o = env.scan_all_of(urls, &["--yes", "--fail-on", "medium"], &[]);
+        (code(&o), err(&o))
+    };
+    // 5 beats 4 whichever comes first, and every target still runs and writes its report.
+    for order in [[&ul, &uf, &uc], [&uc, &uf, &ul], [&uf, &ul, &uc]] {
+        let (c, e) = run(&order.map(String::as_str));
+        assert_eq!(c, 5, "{order:?}: {e}");
+        assert!(
+            e.contains("2 of 3 targets failed the --fail-on gate"),
+            "{e}"
+        );
+        assert!(
+            e.contains("exit 4: findings found with severity >= medium"),
+            "{e}"
+        );
+        assert!(e.contains("exit 5: scan incomplete"), "{e}");
+        assert!(e.contains("exit 0\n"), "{e}");
+    }
+    assert!(hits(&clean) > 0 && hits(&findings) > 0 && hits(&limited) > 0);
+    let (c, e) = run(&[&uf, &uc]);
+    assert_eq!(c, 4, "{e}");
+    assert!(e.contains("1 of 2 targets failed"), "{e}");
+    let (c, e) = run(&[&uc]);
+    assert_eq!(c, 0, "{e}");
+    // The same two targets without --fail-on do not fail.
+    let o = env.scan_all_of(&[&uf, &ul, &uc], &["--yes"], &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+}
+
+#[test]
+fn an_error_of_the_run_stops_the_batch_keeps_the_reports_written_and_names_the_rest() {
+    let (a, b, c) = (clean_server(), clean_server(), clean_server());
+    let env = batch_env(&[&a, &b, &c]);
+    // The report of the second target cannot be written: its name is taken by a directory.
+    let taken = json_report_of(&env, &b);
+    std::fs::create_dir(&taken).unwrap();
+    let o = env.scan_all_of(&[], &["--all", "--yes", "--format", "json"], &[]);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    let e = err(&o);
+    assert!(json_report_of(&env, &a).is_file());
+    assert!(!json_report_of(&env, &c).exists());
+    assert!(hits(&a) > 0 && hits(&b) > 0, "{e}");
+    assert_eq!(hits(&c), 0, "the batch went on after the error: {e}");
+    assert_eq!(e.matches("Running 13 check(s)...").count(), 2, "{e}");
+    assert!(
+        e.contains(&format!("  {}  no report  exit 1: ", url_of(&b))),
+        "{e}"
+    );
+    assert!(e.contains(&format!("  {}  not run\n", url_of(&c))), "{e}");
+    assert!(
+        e.contains(&format!(
+            "  {}  {}  exit 0\n",
+            url_of(&a),
+            json_report_of(&env, &a)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+        )),
+        "{e}"
+    );
+}
+
+#[test]
+fn targets_with_the_same_report_name_stop_the_batch_before_any_request() {
+    let live = target_server();
+    let env = batch_env(&[&live]);
+    let p = env.dir.path().join("targets.toml");
+    let s = std::fs::read_to_string(&p).unwrap();
+    // Same slug, three ways: the scheme, a host that spells the port, a host that spells the base_path.
+    for (first, second, base) in [
+        ("http://h.test", "https://h.test", ""),
+        ("http://h.test:8080", "http://h.test-8080", ""),
+        (
+            "http://h.test-a-b",
+            "http://h.test",
+            "base_path = \"/a-b\"\n",
+        ),
+    ] {
+        let both = format!(
+            "{s}[[target]]\nurl = \"{first}\"\nowner = true\n[[target]]\nurl = \"{second}\"\nowner = true\n{base}"
+        );
+        std::fs::write(&p, &both).unwrap();
+        // The live target comes first: it must not be scanned either.
+        let o = env.scan_all_of(&[], &["--all", "--yes"], &[]);
+        assert_eq!(code(&o), 1, "{first} {second}: {}", err(&o));
+        assert!(
+            err(&o).contains("would write the same report file"),
+            "{first} {second}: {}",
+            err(&o)
+        );
+        assert_eq!(hits(&live), 0, "{first} {second}");
+        assert!(reports_in(&env).is_empty());
+    }
+}
+
+#[test]
+fn a_custom_report_path_gets_the_slug_before_its_extension() {
+    let (a, b) = (target_server(), target_server());
+    let env = batch_env(&[&a, &b]);
+    std::fs::create_dir(env.dir.path().join("out")).unwrap();
+    let o = env.scan_all_of(&[], &["--all", "--yes", "--report", "out/r.md"], &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    for s in [&a, &b] {
+        assert!(
+            env.dir
+                .path()
+                .join(format!("out/r-127.0.0.1-{}.md", s.port))
+                .is_file(),
+            "{}",
+            err(&o)
+        );
+    }
+    assert!(reports_in(&env).is_empty());
+}

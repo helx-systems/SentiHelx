@@ -500,7 +500,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
             })
         })
         .collect::<Result<_, _>>()?;
-    let report_paths = vec![report_path.clone(); n];
+    let report_paths = report_paths(&report_path, &selected)?;
 
     // The baseline (one target only, see `check_batch`) is read and validated in full before resolving DNS or
     // sending anything (and before writing the report, which may be the same file).
@@ -582,10 +582,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     if n == 1 {
         return run_target(args, backend.as_ref(), &planned[0], baseline.as_ref());
     }
-    Err(CliError::new(
-        EXIT_CONFIG,
-        "running several targets is not available yet: --dry-run shows their plans, or scan them one at a time",
-    ))
+    run_batch(args, backend.as_ref(), &planned)
 }
 
 /// Checks that only make sense with several targets, before anything is sent: each URL once (compared as
@@ -617,6 +614,141 @@ fn check_batch(args: &ScanArgs, urls: &[String], report_path: &Path) -> Result<(
         ));
     }
     Ok(())
+}
+
+/// With several targets each report gets its own file: `<stem>-<slug>.<ext>` next to the resolved path. Two
+/// targets that would share a file are an error, before any request. One target keeps the path as is.
+fn report_paths(base: &Path, targets: &[&Target]) -> Result<Vec<PathBuf>, CliError> {
+    if targets.len() == 1 {
+        return Ok(vec![base.to_path_buf()]);
+    }
+    let mut taken: HashMap<String, &str> = HashMap::new();
+    let mut paths = Vec::with_capacity(targets.len());
+    for t in targets {
+        let slug = report_slug(&t.url, t.base_path.as_deref()).map_err(config_err)?;
+        if let Some(other) = taken.insert(slug.to_ascii_lowercase(), &t.url) {
+            return Err(CliError::new(
+                EXIT_CONFIG,
+                format!(
+                    "{} and {} would write the same report file ({slug}). Fix: scan them in separate runs",
+                    baseline::display_url(other),
+                    baseline::display_url(&t.url)
+                ),
+            ));
+        }
+        paths.push(batch_report_path(base, &slug));
+    }
+    Ok(paths)
+}
+
+/// Host, explicit port and `base_path` of a target, joined with `-` and cut down to `[A-Za-z0-9.-]`.
+fn report_slug(url: &str, base_path: Option<&str>) -> Result<String, config::ConfigError> {
+    let parsed = config::validate_target_url(url)?;
+    let mut raw = parsed.host_str().unwrap_or_default().to_owned();
+    if let Some(port) = parsed.port() {
+        raw.push_str(&format!("-{port}"));
+    }
+    if let Some(base) = base_path {
+        raw.push('-');
+        raw.push_str(base);
+    }
+    let mut slug = String::new();
+    for c in raw.chars() {
+        let c = if c.is_ascii_alphanumeric() || c == '.' {
+            c
+        } else {
+            '-'
+        };
+        if c != '-' || !slug.ends_with('-') {
+            slug.push(c);
+        }
+    }
+    let slug = slug.trim_matches('-');
+    // `[::]` has nothing left after the cut.
+    Ok(if slug.is_empty() { "target" } else { slug }.to_owned())
+}
+
+/// `dir/report.md` + `host` = `dir/report-host.md`.
+fn batch_report_path(base: &Path, slug: &str) -> PathBuf {
+    let mut name = base.file_stem().unwrap_or_default().to_os_string();
+    name.push("-");
+    name.push(slug);
+    if let Some(ext) = base.extension() {
+        name.push(".");
+        name.push(ext);
+    }
+    base.with_file_name(name)
+}
+
+/// Runs the targets one after another, in the order given. An error of the run itself (exit 1, 3 or 130) ends
+/// the batch there; the reports already written stay. When every target finishes, the exit is 5 if any is
+/// incomplete, otherwise 4 if any has findings, otherwise 0.
+fn run_batch(
+    args: &ScanArgs,
+    backend: Option<&Backend>,
+    planned: &[Planned],
+) -> Result<(), CliError> {
+    let n = planned.len();
+    // Per target that started: exit code and why, if it is not 0.
+    let mut done: Vec<(u8, String)> = Vec::with_capacity(n);
+    let mut stopped = None;
+    for (i, p) in planned.iter().enumerate() {
+        if is_interrupted() {
+            stopped = Some(CliError::new(
+                EXIT_INTERRUPTED as u8,
+                "Interrupted by Ctrl+C",
+            ));
+            break;
+        }
+        eprintln!(
+            "target {}/{n}: {}",
+            i + 1,
+            baseline::display_url(&p.target.url)
+        );
+        match run_target(args, backend, p, None) {
+            Ok(()) => done.push((0, String::new())),
+            Err(e) if matches!(e.code, EXIT_FINDINGS | EXIT_INCOMPLETE) => {
+                done.push((e.code, e.msg))
+            }
+            Err(e) => {
+                done.push((e.code, e.msg.clone()));
+                stopped = Some(e);
+                break;
+            }
+        }
+    }
+    eprintln!("Summary of {n} targets:");
+    for (i, p) in planned.iter().enumerate() {
+        let url = baseline::display_url(&p.target.url);
+        match done.get(i) {
+            // The report is written before the exit is decided for 0, 4 and 5 only.
+            Some((code @ (0 | EXIT_FINDINGS | EXIT_INCOMPLETE), why)) => {
+                let why = if why.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", strip_ansi(why))
+                };
+                eprintln!("  {url}  {}  exit {code}{why}", p.report_path.display());
+            }
+            Some((code, why)) => eprintln!("  {url}  no report  exit {code}: {}", strip_ansi(why)),
+            None => eprintln!("  {url}  not run"),
+        }
+    }
+    if let Some(e) = stopped {
+        return Err(e);
+    }
+    let failed = done.iter().filter(|(c, _)| *c != 0).count();
+    let worst = if done.iter().any(|(c, _)| *c == EXIT_INCOMPLETE) {
+        EXIT_INCOMPLETE
+    } else if done.iter().any(|(c, _)| *c == EXIT_FINDINGS) {
+        EXIT_FINDINGS
+    } else {
+        return Ok(());
+    };
+    Err(CliError::new(
+        worst,
+        format!("{failed} of {n} targets failed the --fail-on gate (5 if any is incomplete, otherwise 4)"),
+    ))
 }
 
 /// The run of one planned target: requests, triage, report and the `--fail-on` gate.
@@ -1230,6 +1362,100 @@ fn summary(findings: &[Finding], verdicts: &[Verdict]) -> String {
 mod tests {
     use super::*;
     use crate::types::Severity;
+
+    fn slug(url: &str, base: Option<&str>) -> String {
+        report_slug(url, base).unwrap()
+    }
+
+    #[test]
+    fn slug_is_host_explicit_port_and_base_path_in_a_safe_alphabet() {
+        assert_eq!(slug("http://127.0.0.1:3000", None), "127.0.0.1-3000");
+        // A default port is not explicit once the URL is parsed.
+        assert_eq!(slug("https://Example.COM:443/", None), "example.com");
+        assert_eq!(slug("http://h.test:8080", Some("/a/b")), "h.test-8080-a-b");
+        assert_eq!(slug("http://h.test", Some("/a-b")), "h.test-a-b");
+        // What is not `[A-Za-z0-9.-]` becomes `-`; runs and the edges collapse (IPv6 loses its brackets and colons).
+        assert_eq!(slug("http://[::1]:9000", None), "1-9000");
+        assert_eq!(
+            slug("http://h.test", Some("/A_b~c%C3%B1")),
+            "h.test-A-b-c-C3-B1"
+        );
+        assert_eq!(slug("http://[::]", None), "target");
+    }
+
+    #[test]
+    fn batch_report_path_keeps_the_directory_and_the_extension() {
+        let at = |base: &str| batch_report_path(Path::new(base), "h-1");
+        assert_eq!(
+            at("sentihelx-report.md"),
+            Path::new("sentihelx-report-h-1.md")
+        );
+        assert_eq!(at("out/r.sarif"), Path::new("out/r-h-1.sarif"));
+        assert_eq!(at("out/report"), Path::new("out/report-h-1"));
+        assert_eq!(at("a.b.json"), Path::new("a.b-h-1.json"));
+    }
+
+    fn listed(urls_and_base: &[(&str, Option<&str>)]) -> config::Targets {
+        let src: String = urls_and_base
+            .iter()
+            .map(|(u, b)| {
+                let base = b.map_or_else(String::new, |b| format!("base_path = \"{b}\"\n"));
+                format!("[[target]]\nurl = \"{u}\"\nowner = true\n{base}")
+            })
+            .collect();
+        config::load_targets(&src).unwrap()
+    }
+
+    /// The paths, or the exit code and message of the refusal.
+    fn paths_of(t: &config::Targets) -> Result<Vec<PathBuf>, (u8, String)> {
+        let all: Vec<&Target> = t.targets.iter().collect();
+        report_paths(Path::new("r.md"), &all).map_err(|e| (e.code, e.msg))
+    }
+
+    #[test]
+    fn one_target_keeps_the_report_path_and_several_get_one_each() {
+        let one = listed(&[("http://h.test", None)]);
+        assert_eq!(paths_of(&one).unwrap(), [PathBuf::from("r.md")]);
+        let two = listed(&[("http://h.test", None), ("http://h.test:81", None)]);
+        assert_eq!(
+            paths_of(&two).unwrap(),
+            [
+                PathBuf::from("r-h.test.md"),
+                PathBuf::from("r-h.test-81.md")
+            ]
+        );
+    }
+
+    #[test]
+    fn targets_that_share_a_slug_are_refused_whatever_makes_them_differ() {
+        for pair in [
+            // Same host, another scheme.
+            [("http://h.test", None), ("https://h.test", None)],
+            // A host that spells the port, and the same host with that port.
+            [("http://h.test:8080", None), ("http://h.test-8080", None)],
+            // A host that spells the base_path, and the host with that base_path.
+            [("http://h.test-a-b", None), ("http://h.test", Some("/a-b"))],
+            // `/a-b` and `/a/b` give the same slug.
+            [
+                ("http://h.test-a", Some("/b")),
+                ("http://h.test", Some("/a-b")),
+            ],
+        ] {
+            let e = paths_of(&listed(&pair))
+                .err()
+                .unwrap_or_else(|| panic!("{pair:?}"));
+            assert_eq!(e.0, EXIT_CONFIG);
+            assert!(e.1.contains("would write the same report file"), "{}", e.1);
+        }
+        // Letter case does not separate them either (a base_path keeps its case).
+        let e = paths_of(&listed(&[
+            ("http://h.test", Some("/A")),
+            ("http://h.test-a", None),
+        ]))
+        .err()
+        .unwrap();
+        assert!(e.1.contains("same report file"), "{}", e.1);
+    }
 
     fn f(n: usize, status: Status) -> Finding {
         Finding {
