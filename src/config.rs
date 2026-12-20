@@ -1164,6 +1164,11 @@ pub fn validate_path_overrides(target: &Target, catalog: &Catalog) -> Result<(),
             path: path.clone(),
             detail,
         };
+        if crate::runner::NO_QUERY_OVERRIDE.contains(&t.check.as_str()) && path.contains('?') {
+            return Err(invalid(
+                "this check adds its own query: the path cannot contain '?'".into(),
+            ));
+        }
         if !path.starts_with('/') {
             return Err(invalid("must start with '/'".into()));
         }
@@ -1389,7 +1394,7 @@ allowed_methods = ["GET", "HEAD", "OPTIONS"]
     #[test]
     fn config_real_catalog_loads() {
         let cat = load_catalog(CATALOG).expect("catalog.toml must be valid");
-        assert_eq!(cat.tests.len(), 11);
+        assert_eq!(cat.tests.len(), 12);
         // A published catalog carries no discarded checks: users would see them as NotRun.
         assert!(cat.tests.iter().all(|t| t.enabled));
         let idor = cat
@@ -1997,6 +2002,18 @@ idor-second-identity = \"/v1/orders/{id}\""
             ),
             Ok(())
         );
+    }
+
+    #[test]
+    fn config_paths_open_redirect_takes_a_path_without_a_query() {
+        assert_eq!(overrides("open-redirect-param = \"/signin\""), Ok(()));
+        // The check adds `?next=...` itself; a second query would corrupt the probe. Other checks keep theirs.
+        let r = overrides("open-redirect-param = \"/signin?next=/\"");
+        assert!(
+            matches!(&r, Err(ConfigError::InvalidPathOverride { detail, .. }) if detail.contains("its own query")),
+            "{r:?}"
+        );
+        assert_eq!(overrides("auth-bypass-admin = \"/panel?x=1\""), Ok(()));
     }
 
     #[test]

@@ -10,6 +10,7 @@ Usage:
 import argparse
 import http.server
 import sys
+import urllib.parse
 
 class DemoServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
@@ -140,7 +141,22 @@ def make_handler(fixed: bool):
                     )
                 return
 
-            # 4. Root: headers, cookies, CSP. Any other path (random baselines,
+            # 4. Open redirect (open-redirect-param). /login sends the visitor to next, redirect or return_to;
+            # --fixed only to local paths. /bounce redirects locally and only repeats the value in its query,
+            # which a check that looks for the host anywhere in Location would take for a finding.
+            if path in ("/login", "/bounce"):
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                dest = next((query[k][0] for k in ("next", "redirect", "return_to") if k in query), "/")
+                if path == "/bounce":
+                    dest = "/landing?from=" + dest
+                elif fixed and not (dest.startswith("/") and not dest.startswith("//") and "\\" not in dest):
+                    dest = "/"
+                self.send_response(302)
+                self.send_header("Location", dest)
+                self.end_headers()
+                return
+
+            # 5. Root: headers, cookies, CSP. Any other path (random baselines,
             # exposed-files probes) falls to the default 404.
             if path != "/":
                 self.send_response(404)

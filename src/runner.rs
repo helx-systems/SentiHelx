@@ -24,7 +24,7 @@ const MAX_BODY: u64 = 1024 * 1024;
 const SNIPPET_CHARS: usize = 2000;
 const EVIL_ORIGIN: &str = "https://evil.example";
 /// Checks that `dispatch` knows how to run; `config::load_catalog` rejects any other on enabled checks.
-pub const CHECKS: [&str; 11] = [
+pub const CHECKS: [&str; 12] = [
     "csp_script_unsafe_inline",
     "csp_style_unsafe_inline",
     "cors_matrix",
@@ -36,11 +36,15 @@ pub const CHECKS: [&str; 11] = [
     "exposed_files",
     "methods_allow_dangerous",
     "methods_trace_enabled",
+    "open_redirect_param",
 ];
 
 /// Checks that do not take their path from a single `path`/`path_template` (`exposed_files` uses `path` as the base of
 /// eleven probes plus a baseline): `[target.paths]` cannot replace them. A target's `base_path` does apply to them.
 pub const NO_PATH_OVERRIDE: [&str; 1] = ["exposed_files"];
+
+/// Checks that add their own query to the path: `[target.paths]` cannot give them one.
+pub const NO_QUERY_OVERRIDE: [&str; 1] = ["open_redirect_param"];
 
 /// Checks that read `path_template` (with `{id}`); all others read `path`. Single source of truth for which field
 /// of the test a check consumes: used by `with_path_override`, `config::validate_path_overrides` and the plan.
@@ -662,6 +666,7 @@ impl<'a> Ctx<'a> {
             "exposed_files" => self.exposed_files(t, log),
             "methods_allow_dangerous" => self.methods_allow_dangerous(t, log),
             "methods_trace_enabled" => self.methods_trace_enabled(t, log),
+            "open_redirect_param" => self.open_redirect_param(t, log),
             _ => Err(Stop::NotRun("unknown check".into())),
         }
     }
@@ -929,6 +934,68 @@ impl<'a> Ctx<'a> {
                 r.status
             )))
         }
+    }
+
+    /// Up to six anonymous GETs (3 parameters x 2 payloads) with a made-up host, reading `Location` without
+    /// following it. VULNERABLE only if the host of a single `Location` is exactly the made-up one. A first answer of
+    /// 404, 405 or 410 stops after one request; no 3xx at all (a login page, a single-page app, a WAF) cannot tell.
+    fn open_redirect_param(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
+        let path = path_of(t)?;
+        if path.contains('?') {
+            return Err(Stop::NotRun(
+                "the path has a query: the check adds its own".into(),
+            ));
+        }
+        let host = format!("{}.example.org", nonce().to_ascii_lowercase());
+        let payloads = [
+            ("an absolute URL", format!("https://{host}/")),
+            ("a protocol-relative URL", format!("//{host}/")),
+        ];
+        let mut redirects = 0;
+        let mut last = 0;
+        for (i, (param, (kind, payload))) in REDIRECT_PARAMS
+            .iter()
+            .flat_map(|p| payloads.iter().map(move |x| (p, x)))
+            .enumerate()
+        {
+            let r = self.exec_with(
+                log,
+                &t.method,
+                &format!("{path}?{param}={payload}"),
+                vec![],
+                false,
+            )?;
+            if i == 0 && matches!(r.status, 404 | 405 | 410) {
+                return Err(Stop::NotRun(format!(
+                    "{path} answered {}: there is no such route",
+                    r.status
+                )));
+            }
+            last = r.status;
+            // A single Location: with none or several a browser has nothing reliable to follow.
+            let mut locations = r.headers_named("location");
+            if let (true, Some(location), None) = (
+                (300..400).contains(&r.status),
+                locations.next(),
+                locations.next(),
+            ) {
+                redirects += 1;
+                if lands_on(&self.origin, location, &host) {
+                    return Ok(format!(
+                        "VULNERABLE: ?{param}= with {kind} redirects ({}) to the host it was given",
+                        r.status
+                    ));
+                }
+            }
+        }
+        if redirects == 0 {
+            return Err(Stop::NotRun(format!(
+                "no probe answered a redirect (last status {last}): {path} may need a login or redirect only after a POST"
+            )));
+        }
+        Ok(format!(
+            "OK: {redirects} redirect(s) from {path} and none went to the host it was given (a GET does not see a redirect that follows a login by POST)"
+        ))
     }
 
     /// `path` is the base (e.g. `/`). The body of the files does not enter the `Finding`: only marker and length.
@@ -1210,6 +1277,17 @@ fn version_disclosure(r: &Resp, secrets: &[String]) -> Option<String> {
         })
         .collect();
     (!leaks.is_empty()).then(|| format!("discloses version in {}", leaks.join(", ")))
+}
+
+/// Query parameters `open_redirect_param` fills in, in order.
+const REDIRECT_PARAMS: [&str; 3] = ["next", "redirect", "return_to"];
+
+/// Whether `location`, resolved against the target's origin as a browser does, has exactly `host` as its host
+/// (not a suffix, not a prefix, not the userinfo).
+fn lands_on(origin: &str, location: &str, host: &str) -> bool {
+    Url::parse(origin)
+        .and_then(|base| base.join(location))
+        .is_ok_and(|url| url.host_str().is_some_and(|h| h.eq_ignore_ascii_case(host)))
 }
 
 /// Methods `methods_allow_dangerous` looks for in `Allow` and `Public` (PATCH and CONNECT do not count).
@@ -1904,17 +1982,23 @@ mod tests {
         let findings = run(&cat, &t, fx.addr, NOW, &mut |_| {});
         let seen = seen.lock().unwrap();
         // 1 + 1 csp, 3 cors, 2 auth-bypass, 1 idor, 1 cookies, 1 samesite, 1 headers, 1 baseline + 11 probes of
-        // exposed-files, 1 allow-dangerous; TRACE is not in the allowed methods and sends nothing.
-        assert_eq!(seen.len(), 24, "{seen:?}");
-        assert_eq!(fx.hits(), 24);
+        // exposed-files, 1 allow-dangerous, 1 open-redirect (its first answer is a 404, which stops it); TRACE is not
+        // in the allowed methods and sends nothing.
+        assert_eq!(seen.len(), 25, "{seen:?}");
+        assert_eq!(fx.hits(), 25);
         assert!(seen.iter().all(|p| p.starts_with("/app/")), "{seen:?}");
-        assert!(seen.iter().all(|p| !p.contains("//")), "{seen:?}");
+        // Only the path: the open-redirect probe carries `https://` in its query on purpose.
+        assert!(
+            seen.iter()
+                .all(|p| !p.split('?').next().unwrap().contains("//")),
+            "{seen:?}"
+        );
         // Both baselines (auth-bypass and exposed-files) are random paths: the auth-bypass one is a literal in
         // the check, not in the TestDef, so a prefix applied only to the TestDef leaves it at the root.
         let random = |prefix: &str| seen.iter().filter(|p| p.starts_with(prefix)).count();
         assert_eq!(random("/app/sentihelx-"), 2, "{seen:?}");
         assert_eq!(random("/sentihelx-"), 0, "{seen:?}");
-        assert_eq!(findings.len(), 11);
+        assert_eq!(findings.len(), 12);
         for f in &findings {
             // The fixture sets no cookie and sends no Allow (the requests were still sent and counted above), and
             // TRACE is not allowed.
@@ -1922,6 +2006,7 @@ mod tests {
                 "cookies-samesite" => Some("no cookies set"),
                 "methods-allow-dangerous" => Some("no Allow or Public header"),
                 "methods-trace-enabled" => Some("method not allowed"),
+                "open-redirect-param" => Some("/login answered 404: there is no such route"),
                 _ => None,
             };
             if let Some(reason) = unrun {
@@ -2826,6 +2911,266 @@ mod tests {
 
     fn by_test<'a>(findings: &'a [Finding], id: &str) -> &'a Finding {
         findings.iter().find(|f| f.test_id == id).unwrap()
+    }
+
+    /// `/login?<param>=<value>` answers through `answer(param, value)`; anything else is a 404.
+    fn login_server(
+        answer: impl Fn(&str, &str) -> Option<Reply> + Send + Sync + 'static,
+    ) -> Fixture {
+        spawn(move |r| {
+            let Some(("/login", query)) = r.path.split_once('?') else {
+                return reply(404, &[], "nothing");
+            };
+            let (param, value) = query.split_once('=').unwrap_or((query, ""));
+            answer(param, value)
+        })
+    }
+
+    fn redirect_to(location: &str) -> Option<Reply> {
+        reply(302, &[("Location", location)], "")
+    }
+
+    fn open_redirect(fx: &Fixture) -> Finding {
+        run_one("open_redirect_param", "GET", "path = \"/login\"", fx, None)
+    }
+
+    #[test]
+    fn runner_open_redirect_to_the_given_host_is_vulnerable_and_stops_at_the_first_hit() {
+        let fx = login_server(|_, value| redirect_to(value));
+        let f = open_redirect(&fx);
+        assert_eq!(f.status, Status::Ran);
+        assert_eq!(
+            f.evidence.split(" | ").next().unwrap(),
+            "VULNERABLE: ?next= with an absolute URL redirects (302) to the host it was given"
+        );
+        assert_eq!(fx.hits(), 1);
+        // The request line shows what was sent, below the path.
+        assert!(f.request.contains("GET http://"), "{}", f.request);
+        assert!(f.request.contains("/login?next=https://"), "{}", f.request);
+    }
+
+    #[test]
+    fn runner_open_redirect_finds_the_parameter_and_payload_that_work() {
+        // Only return_to is wired, and only for protocol-relative URLs: the 6th probe is the one that hits.
+        let fx = login_server(|param, value| {
+            if param == "return_to" && value.starts_with("//") {
+                redirect_to(value)
+            } else {
+                redirect_to("/home")
+            }
+        });
+        let f = open_redirect(&fx);
+        assert!(
+            f.evidence
+                .starts_with("VULNERABLE: ?return_to= with a protocol-relative URL redirects"),
+            "{}",
+            f.evidence
+        );
+        assert_eq!(fx.hits(), 6);
+    }
+
+    #[test]
+    fn runner_open_redirect_needs_the_exact_host_not_a_lookalike() {
+        // Each of these carries the made-up host in the Location and none of them lands on it.
+        let lookalikes: [fn(&str) -> String; 7] = [
+            |h| format!("https://{h}.attacker.com/"),
+            |h| format!("//{h}.attacker.com/"),
+            |h| format!("https://evil{h}/"),
+            |h| format!("https://{h}@attacker.com/"),
+            |h| format!("https://attacker.com/?next=https://{h}/"),
+            |h| format!("https://attacker.com/#{h}"),
+            |h| format!("/landing?from={h}"),
+        ];
+        for lookalike in lookalikes {
+            let fx = login_server(move |_, value| {
+                let host = value.trim_start_matches("https:").trim_matches('/');
+                redirect_to(&lookalike(host))
+            });
+            let f = open_redirect(&fx);
+            assert!(
+                f.evidence.starts_with("OK: 6 redirect(s)"),
+                "{}",
+                f.evidence
+            );
+            assert_eq!(fx.hits(), 6);
+        }
+    }
+
+    #[test]
+    fn runner_open_redirect_reads_the_host_like_a_browser() {
+        // Case, a trailing path or port-less form and the backslash a browser treats as a slash all resolve to the host.
+        for shape in [
+            |h: &str| format!("HTTPS://{}/x", h.to_ascii_uppercase()),
+            |h: &str| format!("https://{h}"),
+            |h: &str| format!("https:\\\\{h}/"),
+        ] {
+            let fx = login_server(move |_, value| {
+                let host = value.trim_start_matches("https:").trim_matches('/');
+                redirect_to(&shape(host))
+            });
+            let f = open_redirect(&fx);
+            assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
+        }
+    }
+
+    #[test]
+    fn runner_open_redirect_to_local_paths_is_ok_after_six_requests_never_more() {
+        let fx = login_server(|_, _| redirect_to("/"));
+        let f = open_redirect(&fx);
+        assert!(
+            f.evidence.starts_with("OK: 6 redirect(s) from /login"),
+            "{}",
+            f.evidence
+        );
+        assert!(f
+            .evidence
+            .contains("does not see a redirect that follows a login by POST"));
+        assert_eq!(fx.hits(), 6);
+    }
+
+    #[test]
+    fn runner_open_redirect_stops_after_one_request_on_404_405_410() {
+        for status in [404, 405, 410] {
+            let fx = spawn(move |_| reply(status, &[], "no"));
+            let f = open_redirect(&fx);
+            assert_eq!(
+                f.status,
+                Status::NotRun(format!("/login answered {status}: there is no such route")),
+                "{status}"
+            );
+            assert_eq!(fx.hits(), 1, "{status}");
+        }
+        // Only the first probe cuts: a later 404 is just a probe that did not redirect.
+        let fx = login_server(|param, value| {
+            if param == "next" && value.starts_with("https") {
+                redirect_to("/home")
+            } else {
+                reply(404, &[], "no")
+            }
+        });
+        let f = open_redirect(&fx);
+        assert!(
+            f.evidence.starts_with("OK: 1 redirect(s)"),
+            "{}",
+            f.evidence
+        );
+        assert_eq!(fx.hits(), 6);
+    }
+
+    #[test]
+    fn runner_open_redirect_without_any_3xx_is_not_run_never_ok() {
+        // A single-page app answers 200 to everything, a WAF 403, a gateway 401, a server 500, a 304 has no Location.
+        for status in [200, 401, 403, 500, 304] {
+            let fx = login_server(move |_, _| reply(status, &[], "<html>app shell</html>"));
+            let f = open_redirect(&fx);
+            assert_eq!(
+                f.status,
+                Status::NotRun(format!(
+                    "no probe answered a redirect (last status {status}): /login may need a login or redirect only after a POST"
+                )),
+                "{status}"
+            );
+            assert!(!f.evidence.starts_with("OK"), "{status}: {}", f.evidence);
+            assert_eq!(fx.hits(), 6, "{status}");
+        }
+    }
+
+    #[test]
+    fn runner_open_redirect_ignores_a_3xx_with_two_locations_or_none() {
+        let fx =
+            login_server(|_, value| reply(302, &[("Location", value), ("Location", "/home")], ""));
+        let f = open_redirect(&fx);
+        assert!(matches!(f.status, Status::NotRun(_)), "{:?}", f.status);
+        let fx = login_server(|_, _| reply(302, &[], ""));
+        assert!(matches!(open_redirect(&fx).status, Status::NotRun(_)));
+    }
+
+    #[test]
+    fn runner_open_redirect_429_and_timeout_are_not_ok() {
+        let fx = login_server(|param, _| {
+            if param == "return_to" {
+                reply(429, &[], "slow")
+            } else {
+                redirect_to("/home")
+            }
+        });
+        let f = open_redirect(&fx);
+        assert!(matches!(f.status, Status::Degraded(_)), "{:?}", f.status);
+        assert!(!f.evidence.starts_with("OK"), "{}", f.evidence);
+        let hang = spawn(|_| None);
+        let t = target(format!("http://{}", hang.addr), None);
+        let out = run_with_timeout(
+            &catalog("open_redirect_param", "GET", "path = \"/login\""),
+            &t,
+            hang.addr,
+            NOW,
+            Duration::from_millis(300),
+            &mut |_| {},
+        );
+        assert!(
+            matches!(out[0].status, Status::TimedOut(_)),
+            "{:?}",
+            out[0].status
+        );
+    }
+
+    #[test]
+    fn runner_open_redirect_is_anonymous_below_the_base_path_and_follows_the_override() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let fx = spawn(move |r| {
+            log.lock()
+                .unwrap()
+                .push((r.path.clone(), r.headers.clone()));
+            reply(302, &[("Location", "/home")], "")
+        });
+        let mut t = based_target(&fx, "/app", None);
+        t.credential = Some(config::Credential {
+            type_: config::CredentialType::Bearer,
+            name: None,
+            value: "CANARY-redirect-cred".into(),
+            expires_at: None,
+        });
+        t.paths.insert("t".into(), "/signin".into());
+        let f = run(
+            &catalog("open_redirect_param", "GET", "path = \"/login\""),
+            &t,
+            fx.addr,
+            NOW,
+            &mut |_| {},
+        )
+        .remove(0);
+        assert!(!f.authenticated);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 6);
+        assert!(
+            seen.iter().all(|(p, _)| p.starts_with("/app/signin?")),
+            "{seen:?}"
+        );
+        assert!(seen
+            .iter()
+            .all(|(_, h)| h.iter().all(|(k, _)| k != "authorization")));
+        for param in ["next=", "redirect=", "return_to="] {
+            assert_eq!(
+                seen.iter().filter(|(p, _)| p.contains(param)).count(),
+                2,
+                "{param}"
+            );
+        }
+    }
+
+    #[test]
+    fn runner_open_redirect_refuses_a_path_that_already_has_a_query() {
+        let fx = login_server(|_, value| redirect_to(value));
+        let f = run_one(
+            "open_redirect_param",
+            "GET",
+            "path = \"/login?x=1\"",
+            &fx,
+            None,
+        );
+        assert!(matches!(f.status, Status::NotRun(_)), "{:?}", f.status);
+        assert_eq!(fx.hits(), 0);
     }
 
     #[test]
@@ -4105,12 +4450,12 @@ http_requests_total{user=\"u-secret\"} 7
         .unwrap();
         let t = target(format!("http://{}", fx.addr), None);
         let out = run(&cat, &t, fx.addr, NOW, &mut |_| {});
-        assert_eq!(out.len(), 12);
+        assert_eq!(out.len(), 13);
         for (i, f) in out.iter().enumerate() {
             assert_eq!(f.order, i);
             assert_eq!(f.id, format!("{}#1", f.test_id));
         }
-        assert!(matches!(out[11].status, Status::NotRun(_))); // disabled, appended last
+        assert!(matches!(out[12].status, Status::NotRun(_))); // disabled, appended last
         assert_eq!(
             out[4].status,
             Status::NotRun("second identity missing".into())
@@ -4416,16 +4761,20 @@ path_template = \"/r/{id}\"",
                 "auth_bypass_baseline",
                 "exposed_files",
                 "idor_cross_identity",
+                "methods_allow_dangerous",
+                "methods_trace_enabled",
+                "open_redirect_param",
             ] {
                 assert!(!CREDENTIAL_CHECKS.contains(&anonymous), "{anonymous}");
             }
         }
 
         #[test]
-        fn only_the_listed_checks_send_it_and_eight_of_twenty_three_requests_carry_it() {
+        fn only_the_listed_checks_send_it_and_eight_of_twenty_nine_requests_carry_it() {
             let (fx, seen) = gated("authorization", format!("Bearer {CANARY}"));
             let findings = scan(&fx, &target_with(&fx, Some(bearer())));
-            assert_eq!(seen.lock().unwrap().len(), 23);
+            // The wall answers 401 to the anonymous redirect probes: no 3xx, so all six are sent and none is OK.
+            assert_eq!(seen.lock().unwrap().len(), 29);
             assert_eq!(count(&seen, "authorization"), 8);
             // One header per request, never two.
             for (_, headers) in seen.lock().unwrap().iter() {
