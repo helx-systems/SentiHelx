@@ -55,7 +55,26 @@ def make_handler(fixed: bool):
                     self.send_header("Access-Control-Allow-Origin", origin)
                     self.send_header("Access-Control-Allow-Credentials", "true")
             self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+            # What the server announces (methods-allow-dangerous reads Allow, never the CORS header above)
+            if fixed:
+                self.send_header("Allow", "GET, HEAD, OPTIONS")
+            else:
+                self.send_header("Allow", "GET, TRACE, PUT")
             self.end_headers()
+
+        def do_TRACE(self):
+            # methods-trace-enabled: the vulnerable mode echoes the request like a server with TraceEnable on
+            if fixed:
+                self.send_response(405)
+                self.send_header("Allow", "GET, HEAD, OPTIONS")
+                self.end_headers()
+                self.wfile.write(b"Method Not Allowed")
+            else:
+                echo = f"{self.command} {self.path} {self.request_version}\r\n{self.headers}".encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "message/http")
+                self.end_headers()
+                self.wfile.write(echo)
 
         def do_GET(self):
             path = self.path.split("?")[0]

@@ -24,7 +24,7 @@ const MAX_BODY: u64 = 1024 * 1024;
 const SNIPPET_CHARS: usize = 2000;
 const EVIL_ORIGIN: &str = "https://evil.example";
 /// Checks that `dispatch` knows how to run; `config::load_catalog` rejects any other on enabled checks.
-pub const CHECKS: [&str; 9] = [
+pub const CHECKS: [&str; 11] = [
     "csp_script_unsafe_inline",
     "csp_style_unsafe_inline",
     "cors_matrix",
@@ -34,6 +34,8 @@ pub const CHECKS: [&str; 9] = [
     "cookie_samesite",
     "security_headers",
     "exposed_files",
+    "methods_allow_dangerous",
+    "methods_trace_enabled",
 ];
 
 /// Checks that do not take their path from a single `path`/`path_template` (`exposed_files` uses `path` as the base of
@@ -658,6 +660,8 @@ impl<'a> Ctx<'a> {
             "cookie_samesite" => self.cookie_samesite(t, log),
             "security_headers" => self.security_headers(t, log),
             "exposed_files" => self.exposed_files(t, log),
+            "methods_allow_dangerous" => self.methods_allow_dangerous(t, log),
+            "methods_trace_enabled" => self.methods_trace_enabled(t, log),
             _ => Err(Stop::NotRun("unknown check".into())),
         }
     }
@@ -862,6 +866,69 @@ impl<'a> Ctx<'a> {
         } else {
             format!("VULNERABLE: {}", issues.join("; "))
         })
+    }
+
+    /// One OPTIONS. Reads what the server announces in `Allow` and `Public`, never CORS's
+    /// `Access-Control-Allow-Methods`, and sends none of the announced methods.
+    fn methods_allow_dangerous(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
+        if !t.method.eq_ignore_ascii_case("OPTIONS") {
+            return Err(Stop::NotRun("the check sends OPTIONS only".into()));
+        }
+        let r = self.exec(log, &t.method, path_of(t)?, vec![])?;
+        if r.header("allow").is_none() && r.header("public").is_none() {
+            return Err(Stop::NotRun("no Allow or Public header".into()));
+        }
+        let announced: Vec<String> = ["allow", "public"]
+            .into_iter()
+            .flat_map(|h| r.headers_named(h))
+            .flat_map(|v| v.split(','))
+            .map(|m| m.trim().to_ascii_uppercase())
+            .collect();
+        let found: Vec<&str> = DANGEROUS_METHODS
+            .into_iter()
+            .filter(|m| announced.iter().any(|a| a == m))
+            .collect();
+        Ok(if found.is_empty() {
+            format!(
+                "OK: OPTIONS answered {} and Allow or Public does not announce {}",
+                r.status,
+                DANGEROUS_METHODS.join(", ")
+            )
+        } else {
+            format!(
+                "VULNERABLE: OPTIONS answered {} announcing {} in Allow or Public (announced, not confirmed: no such method is sent)",
+                r.status,
+                found.join(", ")
+            )
+        })
+    }
+
+    /// One anonymous TRACE with a random header value. Only a 2xx that repeats the value is a finding; only a 405 or
+    /// 501 is OK: a 403 may be a WAF, a 404 a router and a 200 a single-page app, none of which tells.
+    fn methods_trace_enabled(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
+        if !t.method.eq_ignore_ascii_case("TRACE") {
+            return Err(Stop::NotRun("the check sends TRACE only".into()));
+        }
+        let marker = nonce();
+        let r = self.exec(
+            log,
+            &t.method,
+            path_of(t)?,
+            vec![("X-Sentihelx-Trace".into(), marker.clone())],
+        )?;
+        if r.is_2xx() && r.body.contains(&marker) {
+            Ok(format!(
+                "VULNERABLE: TRACE answered {} and the body repeats the request header sent",
+                r.status
+            ))
+        } else if matches!(r.status, 405 | 501) {
+            Ok(format!("OK: TRACE is refused ({})", r.status))
+        } else {
+            Err(Stop::NotRun(format!(
+                "TRACE answered {}: it does not say whether TRACE is enabled",
+                r.status
+            )))
+        }
     }
 
     /// `path` is the base (e.g. `/`). The body of the files does not enter the `Finding`: only marker and length.
@@ -1145,6 +1212,9 @@ fn version_disclosure(r: &Resp, secrets: &[String]) -> Option<String> {
     (!leaks.is_empty()).then(|| format!("discloses version in {}", leaks.join(", ")))
 }
 
+/// Methods `methods_allow_dangerous` looks for in `Allow` and `Public` (PATCH and CONNECT do not count).
+const DANGEROUS_METHODS: [&str; 4] = ["TRACE", "TRACK", "PUT", "DELETE"];
+
 const GIT_HEAD: &str = "/.git/HEAD";
 const GIT_CONFIG: &str = "/.git/config";
 const DS_STORE: &str = "/.DS_Store";
@@ -1265,6 +1335,7 @@ mod tests {
     use std::thread;
 
     struct Req {
+        method: String,
         path: String,
         headers: Vec<(String, String)>,
     }
@@ -1339,6 +1410,7 @@ mod tests {
         if reader.read_line(&mut line).unwrap_or(0) == 0 {
             return;
         }
+        let method = line.split_whitespace().next().unwrap_or("").to_string();
         let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
         let mut headers = Vec::new();
         loop {
@@ -1351,7 +1423,11 @@ mod tests {
             }
         }
         counter.fetch_add(1, Ordering::SeqCst);
-        match handler(&Req { path, headers }) {
+        match handler(&Req {
+            method,
+            path,
+            headers,
+        }) {
             Some(r) => {
                 let mut out = format!("HTTP/1.1 {} X\r\n", r.status).into_bytes();
                 for (k, v) in &r.headers {
@@ -1827,9 +1903,10 @@ mod tests {
         let cat = load_catalog(crate::config::DEFAULT_CATALOG).unwrap();
         let findings = run(&cat, &t, fx.addr, NOW, &mut |_| {});
         let seen = seen.lock().unwrap();
-        // 1 + 1 csp, 3 cors, 2 auth-bypass, 1 idor, 1 cookies, 1 samesite, 1 headers, 1 baseline + 11 probes of exposed-files.
-        assert_eq!(seen.len(), 23, "{seen:?}");
-        assert_eq!(fx.hits(), 23);
+        // 1 + 1 csp, 3 cors, 2 auth-bypass, 1 idor, 1 cookies, 1 samesite, 1 headers, 1 baseline + 11 probes of
+        // exposed-files, 1 allow-dangerous; TRACE is not in the allowed methods and sends nothing.
+        assert_eq!(seen.len(), 24, "{seen:?}");
+        assert_eq!(fx.hits(), 24);
         assert!(seen.iter().all(|p| p.starts_with("/app/")), "{seen:?}");
         assert!(seen.iter().all(|p| !p.contains("//")), "{seen:?}");
         // Both baselines (auth-bypass and exposed-files) are random paths: the auth-bypass one is a literal in
@@ -1837,11 +1914,18 @@ mod tests {
         let random = |prefix: &str| seen.iter().filter(|p| p.starts_with(prefix)).count();
         assert_eq!(random("/app/sentihelx-"), 2, "{seen:?}");
         assert_eq!(random("/sentihelx-"), 0, "{seen:?}");
-        assert_eq!(findings.len(), 9);
+        assert_eq!(findings.len(), 11);
         for f in &findings {
-            if f.test_id == "cookies-samesite" {
-                // The fixture sets no cookie; the request was still sent and counted above.
-                assert_eq!(f.status, Status::NotRun("no cookies set".into()));
+            // The fixture sets no cookie and sends no Allow (the requests were still sent and counted above), and
+            // TRACE is not allowed.
+            let unrun = match f.test_id.as_str() {
+                "cookies-samesite" => Some("no cookies set"),
+                "methods-allow-dangerous" => Some("no Allow or Public header"),
+                "methods-trace-enabled" => Some("method not allowed"),
+                _ => None,
+            };
+            if let Some(reason) = unrun {
+                assert_eq!(f.status, Status::NotRun(reason.into()), "{}", f.test_id);
             } else {
                 assert_eq!(f.status, Status::Ran, "{}: {:?}", f.test_id, f.status);
             }
@@ -2444,6 +2528,304 @@ mod tests {
             "{:?}",
             out[0].status
         );
+    }
+
+    fn allow_of(headers: &'static [(&'static str, &'static str)]) -> (Finding, usize) {
+        let fx = spawn(move |_| reply(204, headers, ""));
+        let f = run_one(
+            "methods_allow_dangerous",
+            "OPTIONS",
+            "path = \"/\"",
+            &fx,
+            None,
+        );
+        (f, fx.hits())
+    }
+
+    #[test]
+    fn runner_allow_announcing_trace_put_or_delete_is_vulnerable_after_one_options() {
+        let methods = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let m = methods.clone();
+        let fx = spawn(move |r| {
+            m.lock().unwrap().push(r.method.clone());
+            reply(204, &[("Allow", "GET, TRACE, PUT")], "")
+        });
+        let f = run_one(
+            "methods_allow_dangerous",
+            "OPTIONS",
+            "path = \"/\"",
+            &fx,
+            None,
+        );
+        assert_eq!(f.status, Status::Ran);
+        assert!(
+            f.evidence
+                .starts_with("VULNERABLE: OPTIONS answered 204 announcing TRACE, PUT in Allow"),
+            "{}",
+            f.evidence
+        );
+        // Announced, never sent: the only request is the OPTIONS itself.
+        assert_eq!(*methods.lock().unwrap(), ["OPTIONS"]);
+        for (header, value) in [
+            ("Allow", "GET, HEAD, DELETE"),
+            ("allow", "get,put"),
+            ("Allow", "OPTIONS,   TRACK"),
+            ("Public", "OPTIONS, TRACE, GET"),
+        ] {
+            let fx = spawn(move |_| reply(200, &[(header, value)], ""));
+            let f = run_one(
+                "methods_allow_dangerous",
+                "OPTIONS",
+                "path = \"/\"",
+                &fx,
+                None,
+            );
+            assert!(
+                f.evidence.starts_with("VULNERABLE"),
+                "{header}: {value}: {}",
+                f.evidence
+            );
+        }
+    }
+
+    #[test]
+    fn runner_allow_without_a_dangerous_method_is_ok_and_patch_or_connect_do_not_count() {
+        for v in [
+            "GET, HEAD, OPTIONS",
+            "GET, POST, PATCH, CONNECT",
+            // Whole tokens only: a method that merely contains a dangerous name is not it.
+            "GET, PUTTY, DELETED, XTRACE",
+            "",
+        ] {
+            let fx = spawn(move |_| reply(200, &[("Allow", v)], ""));
+            let f = run_one(
+                "methods_allow_dangerous",
+                "OPTIONS",
+                "path = \"/\"",
+                &fx,
+                None,
+            );
+            assert!(
+                f.evidence.starts_with("OK: OPTIONS answered 200"),
+                "{v:?}: {}",
+                f.evidence
+            );
+        }
+    }
+
+    #[test]
+    fn runner_allow_ignores_cors_and_without_allow_or_public_is_not_run() {
+        // The demo target answers OPTIONS with Access-Control-Allow-Methods and no Allow.
+        let (f, hits) = allow_of(&[("Access-Control-Allow-Methods", "GET, PUT, DELETE, TRACE")]);
+        assert_eq!(f.status, Status::NotRun("no Allow or Public header".into()));
+        assert_eq!(hits, 1);
+        let (f, _) = allow_of(&[
+            ("Allow", "GET, OPTIONS"),
+            ("Access-Control-Allow-Methods", "PUT, DELETE"),
+        ]);
+        assert!(f.evidence.starts_with("OK"), "{}", f.evidence);
+        let (f, _) = allow_of(&[]);
+        assert!(matches!(f.status, Status::NotRun(_)), "{:?}", f.status);
+    }
+
+    #[test]
+    fn runner_allow_429_is_degraded_and_a_catalog_method_other_than_options_sends_nothing() {
+        let fx = spawn(|_| reply(429, &[("Allow", "GET")], ""));
+        let f = run_one(
+            "methods_allow_dangerous",
+            "OPTIONS",
+            "path = \"/\"",
+            &fx,
+            None,
+        );
+        assert!(matches!(f.status, Status::Degraded(_)), "{:?}", f.status);
+        // A custom catalog cannot turn the check into a PUT: the gate lets it pass, the check refuses.
+        let fx = spawn(|_| reply(200, &[("Allow", "GET, PUT")], ""));
+        let mut t = target(format!("http://{}", fx.addr), None);
+        t.allowed_methods.push("PUT".into());
+        let f = run(
+            &catalog("methods_allow_dangerous", "PUT", "path = \"/\""),
+            &t,
+            fx.addr,
+            NOW,
+            &mut |_| {},
+        )
+        .remove(0);
+        assert_eq!(
+            f.status,
+            Status::NotRun("the check sends OPTIONS only".into())
+        );
+        assert_eq!(fx.hits(), 0);
+    }
+
+    /// TRACE target: `echo` repeats the request headers in the body like a server with TraceEnable on.
+    fn trace_server(status: u16, echo: bool) -> Fixture {
+        spawn(move |r| {
+            let body = if echo {
+                r.headers
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {v}\r\n"))
+                    .collect::<String>()
+            } else {
+                "<html>app shell</html>".to_string()
+            };
+            reply(status, &[], &body)
+        })
+    }
+
+    fn run_trace(
+        fx: &Fixture,
+        allow_trace: bool,
+        credential: Option<config::Credential>,
+    ) -> Finding {
+        let mut t = target(format!("http://{}", fx.addr), None);
+        if allow_trace {
+            t.allowed_methods.push("TRACE".into());
+        }
+        t.credential = credential;
+        run(
+            &catalog("methods_trace_enabled", "TRACE", "path = \"/\""),
+            &t,
+            fx.addr,
+            NOW,
+            &mut |_| {},
+        )
+        .remove(0)
+    }
+
+    #[test]
+    fn runner_trace_that_echoes_the_nonce_is_vulnerable_with_one_request() {
+        let fx = trace_server(200, true);
+        let f = run_trace(&fx, true, None);
+        assert_eq!(f.status, Status::Ran);
+        assert!(
+            f.evidence
+                .starts_with("VULNERABLE: TRACE answered 200 and the body repeats"),
+            "{}",
+            f.evidence
+        );
+        assert!(f.request.starts_with("TRACE http://"), "{}", f.request);
+        assert_eq!(fx.hits(), 1);
+    }
+
+    #[test]
+    fn runner_trace_refused_with_405_or_501_is_ok_even_if_the_body_echoes() {
+        for status in [405, 501] {
+            // An error page that happens to repeat the header is not a TRACE echo.
+            for echo in [false, true] {
+                let f = run_trace(&trace_server(status, echo), true, None);
+                assert_eq!(
+                    f.evidence,
+                    format!("OK: TRACE is refused ({status})"),
+                    "{echo}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn runner_trace_that_does_not_say_is_not_run_never_ok() {
+        // A WAF's 403, a router's 404, a single-page app's 200 without the echo, a redirect: none tells.
+        for status in [200, 403, 404, 302, 500] {
+            let fx = trace_server(status, false);
+            let f = run_trace(&fx, true, None);
+            assert_eq!(
+                f.status,
+                Status::NotRun(format!(
+                    "TRACE answered {status}: it does not say whether TRACE is enabled"
+                )),
+                "{status}"
+            );
+            assert!(!f.evidence.starts_with("OK"), "{status}: {}", f.evidence);
+        }
+        let f = run_trace(&trace_server(429, true), true, None);
+        assert!(matches!(f.status, Status::Degraded(_)), "{:?}", f.status);
+    }
+
+    #[test]
+    fn runner_trace_runs_only_if_the_target_allows_the_method() {
+        let fx = trace_server(200, true);
+        let f = run_trace(&fx, false, None);
+        assert_eq!(f.status, Status::NotRun("method not allowed".into()));
+        assert_eq!(fx.hits(), 0);
+        // The default `init` allowlist (GET, OPTIONS) leaves it unrun too.
+        let t = crate::config::load_targets(&format!(
+            "[[target]]\nurl = \"http://{}\"\nowner = true\nallow_private = true\nallowed_methods = [\"GET\", \"OPTIONS\"]\n",
+            fx.addr
+        ))
+        .unwrap()
+        .targets
+        .remove(0);
+        assert!(!crate::config::method_allowed(&t, "TRACE"));
+    }
+
+    #[test]
+    fn runner_trace_is_anonymous_even_with_a_credential() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let fx = spawn(move |r| {
+            log.lock().unwrap().push(r.headers.clone());
+            reply(405, &[], "")
+        });
+        let credential = config::Credential {
+            type_: config::CredentialType::Bearer,
+            name: None,
+            value: "CANARY-trace-cred".into(),
+            expires_at: None,
+        };
+        let f = run_trace(&fx, true, Some(credential));
+        assert!(!f.authenticated);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(
+            seen[0].iter().all(|(k, _)| k != "authorization"),
+            "{seen:?}"
+        );
+        assert!(
+            seen[0].iter().any(|(k, _)| k == "x-sentihelx-trace"),
+            "{seen:?}"
+        );
+    }
+
+    #[test]
+    fn runner_the_full_catalog_never_sends_put_delete_or_patch_even_if_allowed() {
+        let methods = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let m = methods.clone();
+        let fx = spawn(move |r| {
+            m.lock().unwrap().push(r.method.clone());
+            // The most tempting answer: everything is allowed and every method works.
+            reply(200, &[("Allow", "GET, PUT, DELETE, PATCH, TRACE")], "ok")
+        });
+        let mut t = target(format!("http://{}", fx.addr), Some(auth(None)));
+        t.allowed_methods = [
+            "GET", "HEAD", "OPTIONS", "TRACE", "POST", "PUT", "DELETE", "PATCH",
+        ]
+        .map(String::from)
+        .to_vec();
+        let cat = load_catalog(crate::config::DEFAULT_CATALOG).unwrap();
+        let findings = run(&cat, &t, fx.addr, NOW, &mut |_| {});
+        let methods = methods.lock().unwrap();
+        for never in ["PUT", "DELETE", "PATCH", "POST"] {
+            assert!(
+                !methods.iter().any(|m| m == never),
+                "{never} in {methods:?}"
+            );
+        }
+        assert_eq!(
+            methods.iter().filter(|m| *m == "TRACE").count(),
+            1,
+            "{methods:?}"
+        );
+        assert!(
+            by_test(&findings, "methods-allow-dangerous")
+                .evidence
+                .starts_with("VULNERABLE"),
+            "the control: the Allow header did list them"
+        );
+    }
+
+    fn by_test<'a>(findings: &'a [Finding], id: &str) -> &'a Finding {
+        findings.iter().find(|f| f.test_id == id).unwrap()
     }
 
     #[test]
@@ -3723,12 +4105,12 @@ http_requests_total{user=\"u-secret\"} 7
         .unwrap();
         let t = target(format!("http://{}", fx.addr), None);
         let out = run(&cat, &t, fx.addr, NOW, &mut |_| {});
-        assert_eq!(out.len(), 10);
+        assert_eq!(out.len(), 12);
         for (i, f) in out.iter().enumerate() {
             assert_eq!(f.order, i);
             assert_eq!(f.id, format!("{}#1", f.test_id));
         }
-        assert!(matches!(out[9].status, Status::NotRun(_))); // disabled, appended last
+        assert!(matches!(out[11].status, Status::NotRun(_))); // disabled, appended last
         assert_eq!(
             out[4].status,
             Status::NotRun("second identity missing".into())
@@ -4040,10 +4422,10 @@ path_template = \"/r/{id}\"",
         }
 
         #[test]
-        fn only_the_listed_checks_send_it_and_eight_of_twenty_two_requests_carry_it() {
+        fn only_the_listed_checks_send_it_and_eight_of_twenty_three_requests_carry_it() {
             let (fx, seen) = gated("authorization", format!("Bearer {CANARY}"));
             let findings = scan(&fx, &target_with(&fx, Some(bearer())));
-            assert_eq!(seen.lock().unwrap().len(), 22);
+            assert_eq!(seen.lock().unwrap().len(), 23);
             assert_eq!(count(&seen, "authorization"), 8);
             // One header per request, never two.
             for (_, headers) in seen.lock().unwrap().iter() {

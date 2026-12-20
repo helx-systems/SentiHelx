@@ -774,6 +774,13 @@ fn print_plan(
             },
         };
         let path = strip_ansi(&path);
+        // The run answers not_run before the network: a plan that said nothing would promise a request.
+        let refused =
+            if refused.is_empty() && t.enabled && !config::method_allowed(target, &t.method) {
+                " [not run: method not allowed]".to_string()
+            } else {
+                refused
+            };
         let over = if target.paths.contains_key(&t.id) {
             format!(
                 " [path override; catalog: {}]",

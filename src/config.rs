@@ -1012,7 +1012,7 @@ impl Target {
     }
 }
 
-/// Methods the default catalog sends; `init` allows exactly these (a test keeps both lists in step).
+/// Methods the default catalog sends, except TRACE (opt-in); `init` allows exactly these (a test keeps both lists in step).
 pub(crate) const INIT_METHODS: [&str; 2] = ["GET", "OPTIONS"];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1389,7 +1389,7 @@ allowed_methods = ["GET", "HEAD", "OPTIONS"]
     #[test]
     fn config_real_catalog_loads() {
         let cat = load_catalog(CATALOG).expect("catalog.toml must be valid");
-        assert_eq!(cat.tests.len(), 9);
+        assert_eq!(cat.tests.len(), 11);
         // A published catalog carries no discarded checks: users would see them as NotRun.
         assert!(cat.tests.iter().all(|t| t.enabled));
         let idor = cat
@@ -2579,8 +2579,10 @@ resource_id = \"{b}\"
     fn init_methods_cover_every_enabled_check_of_the_default_catalog() {
         let catalog = load_catalog(DEFAULT_CATALOG).unwrap();
         for t in catalog.tests.iter().filter(|t| t.enabled) {
+            // TRACE is opt-in: `init` never allows it, and its check is not_run until the operator adds it.
+            assert!(!INIT_METHODS.contains(&"TRACE"));
             assert!(
-                INIT_METHODS.contains(&t.method.as_str()),
+                INIT_METHODS.contains(&t.method.as_str()) || t.method == "TRACE",
                 "{} needs {}",
                 t.id,
                 t.method

@@ -203,12 +203,13 @@ fn target_server() -> Server {
     })
 }
 
-/// Reflects the whole request (credentials included) in the response body, and sets a cookie so the cookie checks run.
+/// Reflects the whole request (credentials included) in the response body, and sets a cookie and an Allow header
+/// so the cookie and method checks run.
 fn echo_server() -> Server {
     serve(|req| {
         http(
             "200 OK",
-            "Set-Cookie: sid=1; HttpOnly; SameSite=Lax\r\n",
+            "Set-Cookie: sid=1; HttpOnly; SameSite=Lax\r\nAllow: GET, HEAD, OPTIONS\r\n",
             req,
         )
     })
@@ -459,8 +460,13 @@ fn a_scan_with_credentials_returns_the_report_and_never_prints_them() {
         .map(|f| f["test_id"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(ran, ids);
+    // The target allows GET and OPTIONS only: TRACE is the one check that stays unrun.
     for f in findings {
-        assert_eq!(f["status"], "ran", "{f}");
+        if f["test_id"] == "methods-trace-enabled" {
+            assert_eq!(f["status_reason"], "method not allowed", "{f}");
+        } else {
+            assert_eq!(f["status"], "ran", "{f}");
+        }
     }
     for f in findings.iter().filter(|f| f["status"] == "ran") {
         assert_eq!(f["label"], "needs_review", "{f}");
@@ -727,7 +733,14 @@ fn plan_lists_the_paths_below_the_prefix_and_marks_a_check_that_would_leave_it()
     let refused = row("auth-bypass-admin");
     assert!(refused["path"].is_null(), "{refused}");
     assert_eq!(refused["note"], "not run: path leaves base_path");
-    for c in checks.iter().filter(|c| c["id"] != "auth-bypass-admin") {
+    // TRACE is not in this target's allowed_methods: the plan says so instead of promising the request.
+    let trace = row("methods-trace-enabled");
+    assert_eq!(trace["note"], "not run: method not allowed");
+    assert_eq!(trace["path"], "/app/");
+    for c in checks
+        .iter()
+        .filter(|c| c["id"] != "auth-bypass-admin" && c["id"] != "methods-trace-enabled")
+    {
         assert!(c.get("note").is_none(), "{c}");
     }
     let listed = m.call(3, "list_targets", json!({}));
@@ -847,7 +860,7 @@ fn list_targets_and_plan_say_a_credential_exists_and_never_show_it() {
     let plan: Value = serde_json::from_str(&text(&r, 0)).unwrap();
     assert_eq!(
         plan["credential"],
-        json!({"type": "header", "name": "X-Api-Key", "sent_by": 6, "of": 9})
+        json!({"type": "header", "name": "X-Api-Key", "sent_by": 6, "of": 11})
     );
     let marked: Vec<&str> = plan["checks"]
         .as_array()

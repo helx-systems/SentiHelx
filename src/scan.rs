@@ -407,14 +407,14 @@ mod tests {
             e,
             ConfigError::UnknownCategory {
                 given: "foo".into(),
-                valid: ["auth", "cookies", "cors", "exposure", "headers", "idor"]
+                valid: ["auth", "cookies", "cors", "exposure", "headers", "idor", "methods"]
                     .map(String::from)
                     .to_vec(),
             }
         );
         assert!(e
             .to_string()
-            .contains("Valid categories: auth, cookies, cors, exposure, headers, idor"));
+            .contains("Valid categories: auth, cookies, cors, exposure, headers, idor, methods"));
     }
 
     #[test]
