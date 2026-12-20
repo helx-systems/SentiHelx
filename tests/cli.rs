@@ -3923,13 +3923,13 @@ fn a_batch_scans_each_target_and_writes_one_report_per_target() {
     assert!(hits(&reference) > 0);
     assert_eq!((hits(&a), hits(&b)), (hits(&reference), hits(&reference)));
     // One file per target, named after it, and each one holds its own target.
-    assert_eq!(
-        reports_in(&env),
-        [
-            format!("sentihelx-report-127.0.0.1-{}.json", a.port),
-            format!("sentihelx-report-127.0.0.1-{}.json", b.port)
-        ]
-    );
+    // reports_in sorts by name and the ports are not ordered: sort the expectation too.
+    let mut expected = [
+        format!("sentihelx-report-127.0.0.1-{}.json", a.port),
+        format!("sentihelx-report-127.0.0.1-{}.json", b.port),
+    ];
+    expected.sort();
+    assert_eq!(reports_in(&env), expected);
     for s in [&a, &b] {
         let report = read_json(&json_report_of(&env, s));
         assert_eq!(report["target"]["url"], url_of(s));
