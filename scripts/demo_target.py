@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reproducible demo HTTP server for sentihelx.
 
-Simulates a local target with the 8 vulnerabilities detected by the catalog,
+Simulates a local target with the 12 vulnerabilities detected by the catalog,
 or in fixed mode (--fixed) to verify a clean re-scan.
 
 Usage:
@@ -10,6 +10,7 @@ Usage:
 import argparse
 import http.server
 import sys
+import urllib.parse
 
 class DemoServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
@@ -55,7 +56,26 @@ def make_handler(fixed: bool):
                     self.send_header("Access-Control-Allow-Origin", origin)
                     self.send_header("Access-Control-Allow-Credentials", "true")
             self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+            # What the server announces (methods-allow-dangerous reads Allow, never the CORS header above)
+            if fixed:
+                self.send_header("Allow", "GET, HEAD, OPTIONS")
+            else:
+                self.send_header("Allow", "GET, TRACE, PUT")
             self.end_headers()
+
+        def do_TRACE(self):
+            # methods-trace-enabled: the vulnerable mode echoes the request like a server with TraceEnable on
+            if fixed:
+                self.send_response(405)
+                self.send_header("Allow", "GET, HEAD, OPTIONS")
+                self.end_headers()
+                self.wfile.write(b"Method Not Allowed")
+            else:
+                echo = f"{self.command} {self.path} {self.request_version}\r\n{self.headers}".encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "message/http")
+                self.end_headers()
+                self.wfile.write(echo)
 
         def do_GET(self):
             path = self.path.split("?")[0]
@@ -121,7 +141,22 @@ def make_handler(fixed: bool):
                     )
                 return
 
-            # 4. Root: headers, cookies, CSP. Any other path (random baselines,
+            # 4. Open redirect (open-redirect-param). /login sends the visitor to next, redirect or return_to;
+            # --fixed only to local paths. /bounce redirects locally and only repeats the value in its query,
+            # which a check that looks for the host anywhere in Location would take for a finding.
+            if path in ("/login", "/bounce"):
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                dest = next((query[k][0] for k in ("next", "redirect", "return_to") if k in query), "/")
+                if path == "/bounce":
+                    dest = "/landing?from=" + dest
+                elif fixed and not (dest.startswith("/") and not dest.startswith("//") and "\\" not in dest):
+                    dest = "/"
+                self.send_response(302)
+                self.send_header("Location", dest)
+                self.end_headers()
+                return
+
+            # 5. Root: headers, cookies, CSP. Any other path (random baselines,
             # exposed-files probes) falls to the default 404.
             if path != "/":
                 self.send_response(404)
@@ -135,9 +170,11 @@ def make_handler(fixed: bool):
 
             if fixed:
                 self.send_header("Set-Cookie", "session=safe_xyz; HttpOnly; Secure; SameSite=Lax")
+                # No SameSite on a harmless cookie is information, not a finding (cookies-samesite)
+                self.send_header("Set-Cookie", "theme=dark; HttpOnly; Secure")
             else:
-                # Cookie without HttpOnly or Secure
-                self.send_header("Set-Cookie", "session=unsafe_123; Path=/")
+                # Cookie without HttpOnly or Secure, and SameSite=None without Secure (cookies-samesite)
+                self.send_header("Set-Cookie", "session=unsafe_123; Path=/; SameSite=None")
 
             self.end_headers()
             self.wfile.write(b"<!doctype html><html><body><h1>Demo Target</h1></body></html>")

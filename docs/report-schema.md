@@ -64,7 +64,7 @@ A unit test in `src/report.rs` fixes the keys listed below. It fails if one is r
 |---|---|---|
 | `id` | string | `<test_id>#<n>`, unique inside the report. |
 | `test_id` | string | The check id, for example `cookies-flags`. |
-| `category` | string | `headers`, `cors`, `auth`, `idor`, `cookies` or `exposure`. |
+| `category` | string | `headers`, `cors`, `auth`, `idor`, `cookies`, `exposure`, `methods` or `redirect`. |
 | `severity` | string | `low`, `medium`, `high` or `critical`. Fixed by the catalog; the LLM never changes it. |
 | `status` | string | `ran`, `not_run`, `timed_out` or `degraded`. `degraded` means the target answered 429, or answered 401 to a request that carried `[target.credential]`. |
 | `status_reason` | string or null | Why the check did not complete. `null` when `status` is `ran`. |

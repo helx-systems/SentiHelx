@@ -203,9 +203,16 @@ fn target_server() -> Server {
     })
 }
 
-/// Reflects the whole request (credentials included) in the response body.
+/// Reflects the whole request (credentials included) in the response body, and sets a cookie and an Allow header
+/// so the cookie and method checks run.
 fn echo_server() -> Server {
-    serve(|req| http("200 OK", "", req))
+    serve(|req| {
+        http(
+            "200 OK",
+            "Set-Cookie: sid=1; HttpOnly; SameSite=Lax\r\nAllow: GET, HEAD, OPTIONS\r\n",
+            req,
+        )
+    })
 }
 
 /// A tempdir with a `targets.toml` that lists `port`, with distinctive credentials when `auth`.
@@ -453,8 +460,19 @@ fn a_scan_with_credentials_returns_the_report_and_never_prints_them() {
         .map(|f| f["test_id"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(ran, ids);
+    // The target allows GET and OPTIONS only, so TRACE stays unrun; it never redirects, so open-redirect-param cannot tell.
     for f in findings {
-        assert_eq!(f["status"], "ran", "{f}");
+        match f["test_id"].as_str().unwrap() {
+            "methods-trace-enabled" => assert_eq!(f["status_reason"], "method not allowed", "{f}"),
+            "open-redirect-param" => assert!(
+                f["status_reason"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("no probe answered a redirect"),
+                "{f}"
+            ),
+            _ => assert_eq!(f["status"], "ran", "{f}"),
+        }
     }
     for f in findings.iter().filter(|f| f["status"] == "ran") {
         assert_eq!(f["label"], "needs_review", "{f}");
@@ -721,7 +739,14 @@ fn plan_lists_the_paths_below_the_prefix_and_marks_a_check_that_would_leave_it()
     let refused = row("auth-bypass-admin");
     assert!(refused["path"].is_null(), "{refused}");
     assert_eq!(refused["note"], "not run: path leaves base_path");
-    for c in checks.iter().filter(|c| c["id"] != "auth-bypass-admin") {
+    // TRACE is not in this target's allowed_methods: the plan says so instead of promising the request.
+    let trace = row("methods-trace-enabled");
+    assert_eq!(trace["note"], "not run: method not allowed");
+    assert_eq!(trace["path"], "/app/");
+    for c in checks
+        .iter()
+        .filter(|c| c["id"] != "auth-bypass-admin" && c["id"] != "methods-trace-enabled")
+    {
         assert!(c.get("note").is_none(), "{c}");
     }
     let listed = m.call(3, "list_targets", json!({}));
@@ -841,7 +866,7 @@ fn list_targets_and_plan_say_a_credential_exists_and_never_show_it() {
     let plan: Value = serde_json::from_str(&text(&r, 0)).unwrap();
     assert_eq!(
         plan["credential"],
-        json!({"type": "header", "name": "X-Api-Key", "sent_by": 5, "of": 8})
+        json!({"type": "header", "name": "X-Api-Key", "sent_by": 6, "of": 12})
     );
     let marked: Vec<&str> = plan["checks"]
         .as_array()
@@ -857,6 +882,7 @@ fn list_targets_and_plan_say_a_credential_exists_and_never_show_it() {
             "headers-csp-style-unsafe",
             "cors-reflected-credentials",
             "cookies-flags",
+            "cookies-samesite",
             "headers-security-basic"
         ]
     );
@@ -897,7 +923,7 @@ fn a_scan_behind_a_login_marks_the_checks_that_saw_it_and_never_leaks_the_creden
         .iter()
         .filter(|f| f["authenticated"] == true)
         .count();
-    assert_eq!(authenticated, 5, "{report}");
+    assert_eq!(authenticated, 6, "{report}");
     let degraded = findings
         .iter()
         .filter(|f| f["status"] == "degraded")

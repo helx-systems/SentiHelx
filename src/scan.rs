@@ -352,14 +352,14 @@ mod tests {
             .filter(|t| t.category == "cookies" || t.category == "exposure")
             .map(|t| t.id.as_str())
             .collect();
-        assert_eq!(expected.len(), 2, "the embedded catalog changed shape");
+        assert_eq!(expected.len(), 3, "the embedded catalog changed shape");
 
         let mut progress = 0;
         let out = scan_core(&catalog, &target, &filter, &mut |_| progress += 1).unwrap();
 
         let ids: Vec<&str> = out.findings.iter().map(|f| f.test_id.as_str()).collect();
         assert_eq!(ids, expected);
-        assert_eq!(progress, 2);
+        assert_eq!(progress, 3);
         assert_eq!(out.verdicts.len(), out.findings.len());
         assert_eq!(out.fingerprint, config::target_fingerprint(&target));
         assert!(out.anomalies.is_empty());
@@ -407,14 +407,16 @@ mod tests {
             e,
             ConfigError::UnknownCategory {
                 given: "foo".into(),
-                valid: ["auth", "cookies", "cors", "exposure", "headers", "idor"]
-                    .map(String::from)
-                    .to_vec(),
+                valid: [
+                    "auth", "cookies", "cors", "exposure", "headers", "idor", "methods", "redirect"
+                ]
+                .map(String::from)
+                .to_vec(),
             }
         );
-        assert!(e
-            .to_string()
-            .contains("Valid categories: auth, cookies, cors, exposure, headers, idor"));
+        assert!(e.to_string().contains(
+            "Valid categories: auth, cookies, cors, exposure, headers, idor, methods, redirect"
+        ));
     }
 
     #[test]

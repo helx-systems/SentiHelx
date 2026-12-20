@@ -163,6 +163,8 @@ impl Sentihelx {
                     });
                     if let Some(Err(msg)) = path {
                         row["note"] = json!(format!("not run: {msg}"));
+                    } else if t.enabled && !config::method_allowed(&target, &t.method) {
+                        row["note"] = json!("not run: method not allowed");
                     }
                     if runner::sends_credential(&target, t) {
                         row["authenticated"] = json!(true);

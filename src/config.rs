@@ -1012,7 +1012,7 @@ impl Target {
     }
 }
 
-/// Methods the default catalog sends; `init` allows exactly these (a test keeps both lists in step).
+/// Methods the default catalog sends, except TRACE (opt-in); `init` allows exactly these (a test keeps both lists in step).
 pub(crate) const INIT_METHODS: [&str; 2] = ["GET", "OPTIONS"];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1164,6 +1164,11 @@ pub fn validate_path_overrides(target: &Target, catalog: &Catalog) -> Result<(),
             path: path.clone(),
             detail,
         };
+        if crate::runner::NO_QUERY_OVERRIDE.contains(&t.check.as_str()) && path.contains('?') {
+            return Err(invalid(
+                "this check adds its own query: the path cannot contain '?'".into(),
+            ));
+        }
         if !path.starts_with('/') {
             return Err(invalid("must start with '/'".into()));
         }
@@ -1389,7 +1394,7 @@ allowed_methods = ["GET", "HEAD", "OPTIONS"]
     #[test]
     fn config_real_catalog_loads() {
         let cat = load_catalog(CATALOG).expect("catalog.toml must be valid");
-        assert_eq!(cat.tests.len(), 8);
+        assert_eq!(cat.tests.len(), 12);
         // A published catalog carries no discarded checks: users would see them as NotRun.
         assert!(cat.tests.iter().all(|t| t.enabled));
         let idor = cat
@@ -2000,6 +2005,18 @@ idor-second-identity = \"/v1/orders/{id}\""
     }
 
     #[test]
+    fn config_paths_open_redirect_takes_a_path_without_a_query() {
+        assert_eq!(overrides("open-redirect-param = \"/signin\""), Ok(()));
+        // The check adds `?next=...` itself; a second query would corrupt the probe. Other checks keep theirs.
+        let r = overrides("open-redirect-param = \"/signin?next=/\"");
+        assert!(
+            matches!(&r, Err(ConfigError::InvalidPathOverride { detail, .. }) if detail.contains("its own query")),
+            "{r:?}"
+        );
+        assert_eq!(overrides("auth-bypass-admin = \"/panel?x=1\""), Ok(()));
+    }
+
+    #[test]
     fn config_without_paths_has_no_overrides_and_validates() {
         let t = load_targets(TARGETS_OK).unwrap().targets.remove(0);
         assert!(t.paths.is_empty());
@@ -2579,8 +2596,10 @@ resource_id = \"{b}\"
     fn init_methods_cover_every_enabled_check_of_the_default_catalog() {
         let catalog = load_catalog(DEFAULT_CATALOG).unwrap();
         for t in catalog.tests.iter().filter(|t| t.enabled) {
+            // TRACE is opt-in: `init` never allows it, and its check is not_run until the operator adds it.
+            assert!(!INIT_METHODS.contains(&"TRACE"));
             assert!(
-                INIT_METHODS.contains(&t.method.as_str()),
+                INIT_METHODS.contains(&t.method.as_str()) || t.method == "TRACE",
                 "{} needs {}",
                 t.id,
                 t.method

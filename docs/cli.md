@@ -36,7 +36,7 @@ Plan, progress and the summary go to stderr. The only things written to stdout a
 |---|---|
 | `<url>` | Target URL, for example `http://127.0.0.1:3000`. Must match a `[[target]]` in `targets.toml` (a trailing slash does not matter). |
 | `--profile quick\|full` | `full` (default) runs every enabled check. `quick` runs the `headers`, `cors`, `cookies` and `exposure` categories and needs no credentials. Cannot be combined with `--only`. |
-| `--only <a,b>` | Run only these categories, comma-separated. Valid names: `auth`, `cookies`, `cors`, `exposure`, `headers`, `idor`. An unknown name exits 1 and lists the valid ones. |
+| `--only <a,b>` | Run only these categories, comma-separated. Valid names: `auth`, `cookies`, `cors`, `exposure`, `headers`, `idor`, `methods`, `redirect`. An unknown name exits 1 and lists the valid ones. |
 | `--dry-run` | Print the plan and exit 0 without sending a request. |
 | `--yes` | Skip the confirmation before the requests. It never adds a target to `targets.toml`. |
 | `--format md\|json\|sarif` | Report format. Default `md`. |
@@ -68,10 +68,12 @@ These work on `scan` but do not show in `--help`.
 |---|---|---|
 | `headers` | `headers-csp-script-unsafe`, `headers-csp-style-unsafe`, `headers-security-basic` | yes |
 | `cors` | `cors-reflected-credentials` | yes |
-| `cookies` | `cookies-flags` | yes |
+| `cookies` | `cookies-flags`, `cookies-samesite` | yes |
 | `exposure` | `exposed-files` | yes |
 | `auth` | `auth-bypass-admin` | no |
 | `idor` | `idor-second-identity` (needs credentials) | no |
+| `methods` | `methods-allow-dangerous`, `methods-trace-enabled` (needs `TRACE` in `allowed_methods`) | no |
+| `redirect` | `open-redirect-param` | no |
 
 `sentihelx checks` prints the live list.
 
@@ -152,8 +154,12 @@ cors-reflected-credentials  cors      high      no
 auth-bypass-admin           auth      critical  no
 idor-second-identity        idor      critical  yes
 cookies-flags               cookies   medium    no
+cookies-samesite            cookies   low       no
 headers-security-basic      headers   low       no
 exposed-files               exposure  high      no
+methods-allow-dangerous     methods   low       no
+methods-trace-enabled       methods   medium    no
+open-redirect-param         redirect  medium    no
 ```
 
 Hidden flag: `--catalog <path>`.
@@ -250,11 +256,11 @@ expires_at = "2026-12-31T00:00:00Z"
 |---|---|
 | `url` | Required. `http` or `https` with a host. No `user:password@`. It is an origin: scheme, host and port. A path (other than `/`), a query or a fragment is rejected when the file loads; to scan an app mounted under a path prefix, use `base_path`. Two entries for the same origin are rejected, whatever their `base_path`. |
 | `owner` | Required, must be `true`. A missing or false value aborts the load, before any request. |
-| `allowed_methods` | HTTP methods SentiHelx may send to this target. A check whose method is missing is `not_run` with the reason `method not allowed`. The bundled checks use `GET` and `OPTIONS`. |
+| `allowed_methods` | HTTP methods SentiHelx may send to this target. A check whose method is missing is `not_run` with the reason `method not allowed`, and the plan says so (`[not run: method not allowed]`). The bundled checks use `GET` and `OPTIONS`, and `methods-trace-enabled` uses `TRACE`, which `init` does not write: add it to run that check. `PUT`, `DELETE` and `PATCH` are never sent, even if you list them. |
 | `allow_private` | Default `false`. Set `true` for a target that resolves to a loopback, private, link-local or other reserved address. `sentihelx init` sets it for you when the host is `localhost` or a private or loopback IP. |
 | `follow_redirects` | Accepted only as `false`. Redirects are never followed; the check evaluates the 3xx answer. |
 | `[target.auth.identity_a]`, `[target.auth.identity_b]` | Both or neither. Only `idor-second-identity` sends these credentials. `type` is `bearer` (sent as `Authorization: Bearer <value>`) or `cookie` (`value` is sent as the `Cookie` header). `resource_id` is a single path segment. `label` and `expires_at` are optional; `expires_at` is RFC 3339. |
-| `[target.credential]` | Optional. One credential that five checks send, for a target that answers only behind a login. See [Credential](#credential). It is not `[target.auth]`: that table holds the two identities of `idor-second-identity`. |
+| `[target.credential]` | Optional. One credential that six checks send, for a target that answers only behind a login. See [Credential](#credential). It is not `[target.auth]`: that table holds the two identities of `idor-second-identity`. |
 | `base_path` | Optional. The path prefix the app is mounted under, such as `/app`. Every request goes below it. See below. |
 | `[target.paths]` | Replace the path a check requests, by check id. See below. |
 
@@ -283,13 +289,13 @@ expires_at = "2026-12-31T00:00:00Z"   # optional, RFC 3339
 
 A bad value, a wrong `name` or an unknown key aborts the load with exit 1. No message repeats the `value` or the `name`.
 
-**Who sends it.** Only `headers-csp-script-unsafe`, `headers-csp-style-unsafe`, `cors-reflected-credentials`, `cookies-flags` and `headers-security-basic`. `auth-bypass-admin` stays anonymous: with a session it would report the admin page as an access-control bypass. `exposed-files` sends only probes and `idor-second-identity` uses its own two identities. A check that already sets a header of the same name keeps its own, so the credential is never sent twice. With `--dry-run` the plan shows `Credential: <type>[ <name>], sent by N of M checks` and marks each check that sends it with `[auth]`. Without `[target.auth]`, a full scan sends 21 requests and 7 of them carry the credential.
+**Who sends it.** Only `headers-csp-script-unsafe`, `headers-csp-style-unsafe`, `cors-reflected-credentials`, `cookies-flags`, `cookies-samesite` and `headers-security-basic`. `auth-bypass-admin` stays anonymous: with a session it would report the admin page as an access-control bypass. `exposed-files` sends only probes, `methods-allow-dangerous`, `methods-trace-enabled` and `open-redirect-param` stay anonymous (a TRACE echo with a credential would leak it) and `idor-second-identity` uses its own two identities. A check that already sets a header of the same name keeps its own, so the credential is never sent twice. With `--dry-run` the plan shows `Credential: <type>[ <name>], sent by N of M checks` and marks each check that sends it with `[auth]`. Without `[target.auth]` and with `TRACE` not allowed, a full scan sends 23 requests plus 1 to 6 of `open-redirect-param`, and 8 of them carry the credential.
 
 **What the report says.** A finding from a check that sent it has `"authenticated": true` in the JSON report, `[auth]` after its status in Markdown and `properties.authenticated` in SARIF. An `OK` without that mark was seen without the credential. A `401` to a request that carried the credential gives `degraded` with the reason `credential rejected (401)`, never a pass, so a dead session shows up instead of an empty result. A `403` is not treated that way, because it can be the finding. With `type = "cookie"`, if the page sets no cookie, `cookies-flags` says the session cookie came from `targets.toml` and its flags were not checked: the check never saw the server set it. With `--fail-on`, a degraded check at or above the threshold exits 5.
 
-**What is never shown.** The value, its percent-encoded and JSON-escaped forms, and the part after the scheme in `Basic <token>` (when it has 8 characters or more) are masked in the request, the response, the verdict, the notes and every error. The request line shows the header as `[REDACTED]` whatever its name. The body of a response to a request that carried the credential is left out of the report and of the LLM prompt (`body omitted, N bytes`): a page seen through a login can hold personal data and tokens SentiHelx does not know. The five checks read only headers.
+**What is never shown.** The value, its percent-encoded and JSON-escaped forms, and the part after the scheme in `Basic <token>` (when it has 8 characters or more) are masked in the request, the response, the verdict, the notes and every error. The request line shows the header as `[REDACTED]` whatever its name. The body of a response to a request that carried the credential is left out of the report and of the LLM prompt (`body omitted, N bytes`): a page seen through a login can hold personal data and tokens SentiHelx does not know. The six checks read only headers.
 
-**An expired credential** (`expires_at` in the past) is an error before any request: exit 1, or a tool error in the MCP server, with the date and what to change. It is not a `not_run`, which `--fail-on` would let through. `idor-second-identity` is different: an expired `identity_b` gives `not_run`. A credential that expires between the plan and the run is sent, and the target's 401 makes the five checks `degraded`.
+**An expired credential** (`expires_at` in the past) is an error before any request: exit 1, or a tool error in the MCP server, with the date and what to change. It is not a `not_run`, which `--fail-on` would let through. `idor-second-identity` is different: an expired `identity_b` gives `not_run`. A credential that expires between the plan and the run is sent, and the target's 401 makes the six checks `degraded`.
 
 Things to know:
 
@@ -316,7 +322,7 @@ An app mounted at `https://host/app/` cannot be scanned from its origin, because
 - It starts with `/`, contains no `//` and cannot change the origin. With a `base_path` it is relative to it: `/panel` is requested as `/app/panel`.
 - It is written the way it will be sent: non-ASCII characters and spaces percent-encoded, no `.` or `..` segments, no `\`, `#` or control characters. The error shows the form to copy.
 - It contains no text the redactor would mask, such as a token with a known prefix: the request line in the report would not show the path as sent. The error does not repeat the value.
-- The IDOR template must contain `{id}`. Other checks must not.
+- The IDOR template must contain `{id}`. Other checks must not. `open-redirect-param` takes a path without a query (`/signin`, not `/signin?x=1`): it adds `?next=...` itself. Its default is `/login`.
 - An id that does not exist in the catalog is an error, so typos show up. An override for a disabled check is accepted and ignored.
 
 The plan marks each overridden check with the path in use and the catalog path (without the `base_path`). Overrides are part of the allowlist fingerprint.

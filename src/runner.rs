@@ -24,20 +24,27 @@ const MAX_BODY: u64 = 1024 * 1024;
 const SNIPPET_CHARS: usize = 2000;
 const EVIL_ORIGIN: &str = "https://evil.example";
 /// Checks that `dispatch` knows how to run; `config::load_catalog` rejects any other on enabled checks.
-pub const CHECKS: [&str; 8] = [
+pub const CHECKS: [&str; 12] = [
     "csp_script_unsafe_inline",
     "csp_style_unsafe_inline",
     "cors_matrix",
     "auth_bypass_baseline",
     "idor_cross_identity",
     "cookie_flags",
+    "cookie_samesite",
     "security_headers",
     "exposed_files",
+    "methods_allow_dangerous",
+    "methods_trace_enabled",
+    "open_redirect_param",
 ];
 
 /// Checks that do not take their path from a single `path`/`path_template` (`exposed_files` uses `path` as the base of
 /// eleven probes plus a baseline): `[target.paths]` cannot replace them. A target's `base_path` does apply to them.
 pub const NO_PATH_OVERRIDE: [&str; 1] = ["exposed_files"];
+
+/// Checks that add their own query to the path: `[target.paths]` cannot give them one.
+pub const NO_QUERY_OVERRIDE: [&str; 1] = ["open_redirect_param"];
 
 /// Checks that read `path_template` (with `{id}`); all others read `path`. Single source of truth for which field
 /// of the test a check consumes: used by `with_path_override`, `config::validate_path_overrides` and the plan.
@@ -51,11 +58,12 @@ pub const NEEDS_AUTH: [&str; 1] = ["idor_cross_identity"];
 /// added later does not receive the credential by omission. `auth_bypass_baseline` stays anonymous (with a session
 /// its answer would be a false positive), `exposed_files` probes paths and `idor_cross_identity` brings its own two
 /// identities.
-pub const CREDENTIAL_CHECKS: [&str; 5] = [
+pub const CREDENTIAL_CHECKS: [&str; 6] = [
     "csp_script_unsafe_inline",
     "csp_style_unsafe_inline",
     "cors_matrix",
     "cookie_flags",
+    "cookie_samesite",
     "security_headers",
 ];
 
@@ -653,8 +661,12 @@ impl<'a> Ctx<'a> {
             "auth_bypass_baseline" => self.auth_bypass(t, log),
             "idor_cross_identity" => self.idor(t, now, log),
             "cookie_flags" => self.cookie_flags(t, log),
+            "cookie_samesite" => self.cookie_samesite(t, log),
             "security_headers" => self.security_headers(t, log),
             "exposed_files" => self.exposed_files(t, log),
+            "methods_allow_dangerous" => self.methods_allow_dangerous(t, log),
+            "methods_trace_enabled" => self.methods_trace_enabled(t, log),
+            "open_redirect_param" => self.open_redirect_param(t, log),
             _ => Err(Stop::NotRun("unknown check".into())),
         }
     }
@@ -813,6 +825,16 @@ impl<'a> Ctx<'a> {
         Ok(verdict)
     }
 
+    /// Only names and flags of each `Set-Cookie`, like `cookie_flags`. Its own request, as every check does.
+    fn cookie_samesite(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
+        let r = self.exec(log, &t.method, path_of(t)?, vec![])?;
+        let lines: Vec<&str> = r.headers_named("set-cookie").collect();
+        if lines.is_empty() {
+            return Err(Stop::NotRun("no cookies set".into()));
+        }
+        Ok(samesite_verdict(&lines))
+    }
+
     fn security_headers(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
         let r = self.exec(log, &t.method, path_of(t)?, vec![])?;
         let mut missing = Vec::new();
@@ -849,6 +871,133 @@ impl<'a> Ctx<'a> {
         } else {
             format!("VULNERABLE: {}", issues.join("; "))
         })
+    }
+
+    /// One OPTIONS. Reads what the server announces in `Allow` and `Public`, never CORS's
+    /// `Access-Control-Allow-Methods`, and sends none of the announced methods.
+    fn methods_allow_dangerous(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
+        if !t.method.eq_ignore_ascii_case("OPTIONS") {
+            return Err(Stop::NotRun("the check sends OPTIONS only".into()));
+        }
+        let r = self.exec(log, &t.method, path_of(t)?, vec![])?;
+        if r.header("allow").is_none() && r.header("public").is_none() {
+            return Err(Stop::NotRun("no Allow or Public header".into()));
+        }
+        let announced: Vec<String> = ["allow", "public"]
+            .into_iter()
+            .flat_map(|h| r.headers_named(h))
+            .flat_map(|v| v.split(','))
+            // Method tokens are case-sensitive: `put` is not PUT.
+            .map(|m| m.trim().to_string())
+            .collect();
+        let found: Vec<&str> = DANGEROUS_METHODS
+            .into_iter()
+            .filter(|m| announced.iter().any(|a| a == m))
+            .collect();
+        Ok(if found.is_empty() {
+            format!(
+                "OK: OPTIONS answered {} and Allow or Public does not announce {}",
+                r.status,
+                DANGEROUS_METHODS.join(", ")
+            )
+        } else {
+            format!(
+                "VULNERABLE: OPTIONS answered {} announcing {} in Allow or Public (announced, not confirmed: no such method is sent)",
+                r.status,
+                found.join(", ")
+            )
+        })
+    }
+
+    /// One anonymous TRACE with a random header value. Only a 2xx that repeats the value is a finding; only a 405 or
+    /// 501 is OK: a 403 may be a WAF, a 404 a router and a 200 a single-page app, none of which tells.
+    fn methods_trace_enabled(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
+        if !t.method.eq_ignore_ascii_case("TRACE") {
+            return Err(Stop::NotRun("the check sends TRACE only".into()));
+        }
+        let marker = nonce();
+        let r = self.exec(
+            log,
+            &t.method,
+            path_of(t)?,
+            vec![("X-Sentihelx-Trace".into(), marker.clone())],
+        )?;
+        if r.is_2xx() && r.body.contains(&marker) {
+            Ok(format!(
+                "VULNERABLE: TRACE answered {} and the body repeats the request header sent",
+                r.status
+            ))
+        } else if matches!(r.status, 405 | 501) {
+            Ok(format!("OK: TRACE is refused ({})", r.status))
+        } else {
+            Err(Stop::NotRun(format!(
+                "TRACE answered {}: it does not say whether TRACE is enabled",
+                r.status
+            )))
+        }
+    }
+
+    /// Up to six anonymous GETs (3 parameters x 2 payloads) with a made-up host, reading `Location` without
+    /// following it. VULNERABLE only if the host of a single `Location` is exactly the made-up one. A first answer of
+    /// 404, 405 or 410 stops after one request; no 3xx at all (a login page, a single-page app, a WAF) cannot tell.
+    fn open_redirect_param(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
+        let path = path_of(t)?;
+        if path.contains('?') {
+            return Err(Stop::NotRun(
+                "the path has a query: the check adds its own".into(),
+            ));
+        }
+        let host = format!("{}.example.org", nonce().to_ascii_lowercase());
+        let payloads = [
+            ("an absolute URL", format!("https://{host}/")),
+            ("a protocol-relative URL", format!("//{host}/")),
+        ];
+        let mut redirects = 0;
+        let mut last = 0;
+        for (i, (param, (kind, payload))) in REDIRECT_PARAMS
+            .iter()
+            .flat_map(|p| payloads.iter().map(move |x| (p, x)))
+            .enumerate()
+        {
+            let r = self.exec_with(
+                log,
+                &t.method,
+                &format!("{path}?{param}={payload}"),
+                vec![],
+                false,
+            )?;
+            if i == 0 && matches!(r.status, 404 | 405 | 410) {
+                return Err(Stop::NotRun(format!(
+                    "{path} answered {}: there is no such route",
+                    r.status
+                )));
+            }
+            last = r.status;
+            // A single Location: with none or several a browser has nothing reliable to follow.
+            let mut locations = r.headers_named("location");
+            if let (true, Some(location), None) = (
+                // The statuses a browser follows; a 304 with a Location is not a redirect.
+                matches!(r.status, 301 | 302 | 303 | 307 | 308),
+                locations.next(),
+                locations.next(),
+            ) {
+                redirects += 1;
+                if lands_on(&self.origin, location, &host) {
+                    return Ok(format!(
+                        "VULNERABLE: ?{param}= with {kind} redirects ({}) to the host it was given",
+                        r.status
+                    ));
+                }
+            }
+        }
+        if redirects == 0 {
+            return Err(Stop::NotRun(format!(
+                "no probe answered a redirect (last status {last}): {path} may need a login or redirect only after a POST"
+            )));
+        }
+        Ok(format!(
+            "OK: {redirects} redirect(s) from {path} and none went to the host it was given (a GET does not see a redirect that follows a login by POST)"
+        ))
     }
 
     /// `path` is the base (e.g. `/`). The body of the files does not enter the `Finding`: only marker and length.
@@ -962,6 +1111,26 @@ fn framing_protected(r: &Resp) -> bool {
 /// Cookies that Laravel/Django leave readable by JavaScript on purpose (CSRF double submit).
 const CSRF_COOKIES: [&str; 2] = ["XSRF-TOKEN", "csrftoken"];
 
+/// Name and lower-cased attributes of a `Set-Cookie` line. Without a valid `=` the first segment is the cookie's
+/// value: the name comes out as the mask and the value never reaches the evidence.
+fn cookie_parts(line: &str) -> (&str, Vec<String>) {
+    let mut parts = line.split(';');
+    let name = parts
+        .next()
+        .and_then(|c| c.split_once('='))
+        .map(|(n, _)| n.trim())
+        .filter(|n| redact::is_cookie_name(n))
+        .unwrap_or(redact::MASK);
+    (name, parts.map(|a| a.trim().to_ascii_lowercase()).collect())
+}
+
+/// RFC 6265 5.2: the attribute is recognized by its name; the value of `HttpOnly=x` is ignored.
+fn has_attr(attrs: &[String], flag: &str) -> bool {
+    attrs
+        .iter()
+        .any(|a| a.split('=').next().is_some_and(|k| k.trim() == flag))
+}
+
 /// `cookie_flags` verdict over the `Set-Cookie` lines. `Secure` is only required on https;
 /// `HttpOnly` is not required of the `CSRF_COOKIES` cookies (exact name).
 fn cookie_verdict(lines: &[&str], https: bool) -> String {
@@ -970,21 +1139,8 @@ fn cookie_verdict(lines: &[&str], https: bool) -> String {
     let mut csrf_exempt = Vec::new();
     let mut insecure_http = false;
     for line in lines {
-        let mut parts = line.split(';');
-        // Without a valid `=` the segment is the cookie's value: it never reaches the evidence.
-        let name = parts
-            .next()
-            .and_then(|c| c.split_once('='))
-            .map(|(n, _)| n.trim())
-            .filter(|n| redact::is_cookie_name(n))
-            .unwrap_or(redact::MASK);
-        let attrs: Vec<String> = parts.map(|a| a.trim().to_ascii_lowercase()).collect();
-        // RFC 6265 5.2: the attribute is recognized by its name; the value of `HttpOnly=x` is ignored.
-        let has = |flag: &str| {
-            attrs
-                .iter()
-                .any(|a| a.split('=').next().is_some_and(|k| k.trim() == flag))
-        };
+        let (name, attrs) = cookie_parts(line);
+        let has = |flag: &str| has_attr(&attrs, flag);
         let exempt = CSRF_COOKIES.iter().any(|c| name.eq_ignore_ascii_case(c));
         let mut missing = Vec::new();
         if !has("httponly") {
@@ -1039,6 +1195,47 @@ fn cookie_verdict(lines: &[&str], https: bool) -> String {
     }
 }
 
+/// `cookie_samesite` verdict over the `Set-Cookie` lines (never empty). A problem is `SameSite=None` without
+/// `Secure`, on any scheme, or a value other than Strict, Lax or None; the last `SameSite` of a cookie wins, as in a
+/// browser. No `SameSite` is information only, and the invalid value is not echoed: it is the target's text.
+fn samesite_verdict(lines: &[&str]) -> String {
+    let mut weak = Vec::new();
+    let mut absent = Vec::new();
+    for line in lines {
+        let (name, attrs) = cookie_parts(line);
+        let samesite = attrs
+            .iter()
+            .rev()
+            .map(|a| a.split_once('=').unwrap_or((a, "")))
+            .find(|(k, _)| k.trim() == "samesite")
+            .map(|(_, v)| v.trim());
+        match samesite {
+            None => absent.push(format!("'{name}'")),
+            Some("none") if !has_attr(&attrs, "secure") => {
+                weak.push(format!("'{name}' has SameSite=None without Secure"));
+            }
+            Some("none" | "lax" | "strict") => {}
+            Some(_) => weak.push(format!("'{name}' has an invalid SameSite value")),
+        }
+    }
+    let info = if absent.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " | SameSite absent (informational only): {}",
+            absent.join(", ")
+        )
+    };
+    if weak.is_empty() {
+        format!(
+            "OK: {} cookie(s) without SameSite=None lacking Secure or an invalid SameSite{info}",
+            lines.len()
+        )
+    } else {
+        format!("VULNERABLE: cookie {}{info}", weak.join("; "))
+    }
+}
+
 /// Minimum HSTS `max-age`: 180 days (15552000 s), the floor MDN Observatory and OWASP use for "sufficient".
 const HSTS_MIN_MAX_AGE: u64 = 15_552_000;
 
@@ -1083,6 +1280,20 @@ fn version_disclosure(r: &Resp, secrets: &[String]) -> Option<String> {
         .collect();
     (!leaks.is_empty()).then(|| format!("discloses version in {}", leaks.join(", ")))
 }
+
+/// Query parameters `open_redirect_param` fills in, in order.
+const REDIRECT_PARAMS: [&str; 3] = ["next", "redirect", "return_to"];
+
+/// Whether `location`, resolved against the target's origin as a browser does, has exactly `host` as its host
+/// (not a suffix, not a prefix, not the userinfo).
+fn lands_on(origin: &str, location: &str, host: &str) -> bool {
+    Url::parse(origin)
+        .and_then(|base| base.join(location))
+        .is_ok_and(|url| url.host_str().is_some_and(|h| h.eq_ignore_ascii_case(host)))
+}
+
+/// Methods `methods_allow_dangerous` looks for in `Allow` and `Public` (PATCH and CONNECT do not count).
+const DANGEROUS_METHODS: [&str; 4] = ["TRACE", "TRACK", "PUT", "DELETE"];
 
 const GIT_HEAD: &str = "/.git/HEAD";
 const GIT_CONFIG: &str = "/.git/config";
@@ -1204,6 +1415,7 @@ mod tests {
     use std::thread;
 
     struct Req {
+        method: String,
         path: String,
         headers: Vec<(String, String)>,
     }
@@ -1278,6 +1490,7 @@ mod tests {
         if reader.read_line(&mut line).unwrap_or(0) == 0 {
             return;
         }
+        let method = line.split_whitespace().next().unwrap_or("").to_string();
         let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
         let mut headers = Vec::new();
         loop {
@@ -1290,7 +1503,11 @@ mod tests {
             }
         }
         counter.fetch_add(1, Ordering::SeqCst);
-        match handler(&Req { path, headers }) {
+        match handler(&Req {
+            method,
+            path,
+            headers,
+        }) {
             Some(r) => {
                 let mut out = format!("HTTP/1.1 {} X\r\n", r.status).into_bytes();
                 for (k, v) in &r.headers {
@@ -1766,19 +1983,39 @@ mod tests {
         let cat = load_catalog(crate::config::DEFAULT_CATALOG).unwrap();
         let findings = run(&cat, &t, fx.addr, NOW, &mut |_| {});
         let seen = seen.lock().unwrap();
-        // 1 + 1 csp, 3 cors, 2 auth-bypass, 1 idor, 1 cookies, 1 headers, 1 baseline + 11 probes of exposed-files.
-        assert_eq!(seen.len(), 22, "{seen:?}");
-        assert_eq!(fx.hits(), 22);
+        // 1 + 1 csp, 3 cors, 2 auth-bypass, 1 idor, 1 cookies, 1 samesite, 1 headers, 1 baseline + 11 probes of
+        // exposed-files, 1 allow-dangerous, 1 open-redirect (its first answer is a 404, which stops it); TRACE is not
+        // in the allowed methods and sends nothing.
+        assert_eq!(seen.len(), 25, "{seen:?}");
+        assert_eq!(fx.hits(), 25);
         assert!(seen.iter().all(|p| p.starts_with("/app/")), "{seen:?}");
-        assert!(seen.iter().all(|p| !p.contains("//")), "{seen:?}");
+        // Only the path: the open-redirect probe carries `https://` in its query on purpose.
+        assert!(
+            seen.iter()
+                .all(|p| !p.split('?').next().unwrap().contains("//")),
+            "{seen:?}"
+        );
         // Both baselines (auth-bypass and exposed-files) are random paths: the auth-bypass one is a literal in
         // the check, not in the TestDef, so a prefix applied only to the TestDef leaves it at the root.
         let random = |prefix: &str| seen.iter().filter(|p| p.starts_with(prefix)).count();
         assert_eq!(random("/app/sentihelx-"), 2, "{seen:?}");
         assert_eq!(random("/sentihelx-"), 0, "{seen:?}");
-        assert_eq!(findings.len(), 8);
+        assert_eq!(findings.len(), 12);
         for f in &findings {
-            assert_eq!(f.status, Status::Ran, "{}: {:?}", f.test_id, f.status);
+            // The fixture sets no cookie and sends no Allow (the requests were still sent and counted above), and
+            // TRACE is not allowed.
+            let unrun = match f.test_id.as_str() {
+                "cookies-samesite" => Some("no cookies set"),
+                "methods-allow-dangerous" => Some("no Allow or Public header"),
+                "methods-trace-enabled" => Some("method not allowed"),
+                "open-redirect-param" => Some("/login answered 404: there is no such route"),
+                _ => None,
+            };
+            if let Some(reason) = unrun {
+                assert_eq!(f.status, Status::NotRun(reason.into()), "{}", f.test_id);
+            } else {
+                assert_eq!(f.status, Status::Ran, "{}: {:?}", f.test_id, f.status);
+            }
         }
     }
 
@@ -2243,6 +2480,715 @@ mod tests {
         let fx = spawn(|_| reply(429, &[], "x"));
         let f = run_one("cookie_flags", "GET", "path = \"/\"", &fx, None);
         assert!(matches!(f.status, Status::Degraded(_)), "{:?}", f.status);
+    }
+
+    /// One response with the given `Set-Cookie` lines; the finding of `cookie_samesite` and the requests it took.
+    fn samesite_of(lines: &[&str]) -> (Finding, usize) {
+        let lines: Vec<String> = lines.iter().map(|l| (*l).to_string()).collect();
+        let fx = spawn(move |_| {
+            let headers: Vec<(&str, &str)> =
+                lines.iter().map(|l| ("Set-Cookie", l.as_str())).collect();
+            reply(200, &headers, "ok")
+        });
+        let f = run_one("cookie_samesite", "GET", "path = \"/\"", &fx, None);
+        (f, fx.hits())
+    }
+
+    fn samesite_evidence(line: &str) -> String {
+        samesite_of(&[line]).0.evidence
+    }
+
+    #[test]
+    fn runner_samesite_none_without_secure_is_vulnerable_where_cookie_flags_says_ok() {
+        // Over http `cookie_flags` does not evaluate Secure, so this cookie passes it: the gap the new check closes.
+        let line: &'static str = "sid=SECRET-VALUE-1; HttpOnly; SameSite=None";
+        let fx = spawn(move |_| reply(200, &[("Set-Cookie", line)], "ok"));
+        let flags = run_one("cookie_flags", "GET", "path = \"/\"", &fx, None);
+        assert!(flags.evidence.starts_with("OK"), "{}", flags.evidence);
+        let (f, hits) = samesite_of(&["sid=SECRET-VALUE-1; HttpOnly; SameSite=None"]);
+        assert_eq!(f.status, Status::Ran);
+        assert!(
+            f.evidence
+                .starts_with("VULNERABLE: cookie 'sid' has SameSite=None without Secure"),
+            "{}",
+            f.evidence
+        );
+        assert_eq!(hits, 1);
+        assert!(!format!("{f:?}").contains("SECRET-VALUE"));
+        // The same cookie with Secure is what the spec asks for.
+        assert!(samesite_evidence("sid=1; HttpOnly; Secure; SameSite=None").starts_with("OK"));
+    }
+
+    #[test]
+    fn runner_samesite_accepts_lax_strict_and_none_in_any_case() {
+        for v in [
+            "a=1; SameSite=Lax",
+            "a=1; samesite=STRICT",
+            "a=1; SAMESITE=lAx",
+            "a=1; Secure; SameSite=None",
+            "a=1; SECURE; SameSite=NONE",
+        ] {
+            let e = samesite_evidence(v);
+            assert!(e.starts_with("OK"), "{v}: {e}");
+        }
+    }
+
+    #[test]
+    fn runner_samesite_invalid_values_are_vulnerable_without_echoing_them() {
+        for v in [
+            "a=1; SameSite=Bogus-TARGET-TEXT",
+            "a=1; SameSite",
+            "a=1; SameSite=",
+            "a=1; SameSite=\"Lax\"",
+            "a=1; SameSite=Lax None",
+        ] {
+            let e = samesite_evidence(v);
+            assert!(
+                e.starts_with("VULNERABLE: cookie 'a' has an invalid SameSite value"),
+                "{v}: {e}"
+            );
+            assert!(!e.contains("TARGET-TEXT"), "{e}");
+        }
+    }
+
+    #[test]
+    fn runner_samesite_absent_is_information_not_a_finding() {
+        let e = samesite_evidence("theme=dark; Secure; HttpOnly");
+        assert!(e.starts_with("OK: 1 cookie"), "{e}");
+        assert!(
+            e.contains("SameSite absent (informational only): 'theme'"),
+            "{e}"
+        );
+        // No guess from the cookie name: `sid`, `auth` and `token` are substrings of innocent names.
+        let e = samesite_evidence("session_id=1; HttpOnly");
+        assert!(e.starts_with("OK"), "{e}");
+    }
+
+    #[test]
+    fn runner_samesite_the_last_attribute_of_a_cookie_wins() {
+        assert!(samesite_evidence("a=1; SameSite=None; SameSite=Lax").starts_with("OK"));
+        assert!(samesite_evidence("a=1; SameSite=Lax; SameSite=None").starts_with("VULNERABLE"));
+    }
+
+    #[test]
+    fn runner_samesite_names_only_the_weak_cookies() {
+        let (f, _) = samesite_of(&[
+            "good=1; Secure; SameSite=Lax",
+            "bad=2; SameSite=None",
+            "plain=3",
+        ]);
+        assert!(
+            f.evidence
+                .starts_with("VULNERABLE: cookie 'bad' has SameSite=None without Secure |"),
+            "{}",
+            f.evidence
+        );
+        assert!(!f.evidence.contains("'good'"), "{}", f.evidence);
+        assert!(f.evidence.contains("absent (informational only): 'plain'"));
+    }
+
+    #[test]
+    fn runner_samesite_without_set_cookie_is_not_run_never_ok() {
+        let (f, hits) = samesite_of(&[]);
+        assert_eq!(f.status, Status::NotRun("no cookies set".into()));
+        assert!(!f.evidence.starts_with("OK"), "{}", f.evidence);
+        assert_eq!(hits, 1);
+    }
+
+    #[test]
+    fn runner_samesite_429_and_timeout_are_not_ok() {
+        let fx = spawn(|_| reply(429, &[("Set-Cookie", "a=1; SameSite=Lax")], "x"));
+        let f = run_one("cookie_samesite", "GET", "path = \"/\"", &fx, None);
+        assert!(matches!(f.status, Status::Degraded(_)), "{:?}", f.status);
+        let hang = spawn(|_| None);
+        let t = target(format!("http://{}", hang.addr), None);
+        let out = run_with_timeout(
+            &catalog("cookie_samesite", "GET", "path = \"/\""),
+            &t,
+            hang.addr,
+            NOW,
+            Duration::from_millis(300),
+            &mut |_| {},
+        );
+        assert!(
+            matches!(out[0].status, Status::TimedOut(_)),
+            "{:?}",
+            out[0].status
+        );
+    }
+
+    fn allow_of(headers: &'static [(&'static str, &'static str)]) -> (Finding, usize) {
+        let fx = spawn(move |_| reply(204, headers, ""));
+        let f = run_one(
+            "methods_allow_dangerous",
+            "OPTIONS",
+            "path = \"/\"",
+            &fx,
+            None,
+        );
+        (f, fx.hits())
+    }
+
+    #[test]
+    fn runner_allow_announcing_trace_put_or_delete_is_vulnerable_after_one_options() {
+        let methods = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let m = methods.clone();
+        let fx = spawn(move |r| {
+            m.lock().unwrap().push(r.method.clone());
+            reply(204, &[("Allow", "GET, TRACE, PUT")], "")
+        });
+        let f = run_one(
+            "methods_allow_dangerous",
+            "OPTIONS",
+            "path = \"/\"",
+            &fx,
+            None,
+        );
+        assert_eq!(f.status, Status::Ran);
+        assert!(
+            f.evidence
+                .starts_with("VULNERABLE: OPTIONS answered 204 announcing TRACE, PUT in Allow"),
+            "{}",
+            f.evidence
+        );
+        // Announced, never sent: the only request is the OPTIONS itself.
+        assert_eq!(*methods.lock().unwrap(), ["OPTIONS"]);
+        for (header, value) in [
+            ("Allow", "GET, HEAD, DELETE"),
+            ("allow", "GET,PUT"),
+            ("Allow", "OPTIONS,   TRACK"),
+            ("Public", "OPTIONS, TRACE, GET"),
+        ] {
+            let fx = spawn(move |_| reply(200, &[(header, value)], ""));
+            let f = run_one(
+                "methods_allow_dangerous",
+                "OPTIONS",
+                "path = \"/\"",
+                &fx,
+                None,
+            );
+            assert!(
+                f.evidence.starts_with("VULNERABLE"),
+                "{header}: {value}: {}",
+                f.evidence
+            );
+        }
+    }
+
+    #[test]
+    fn runner_allow_without_a_dangerous_method_is_ok_and_patch_or_connect_do_not_count() {
+        for v in [
+            "GET, HEAD, OPTIONS",
+            "GET, POST, PATCH, CONNECT",
+            // Whole tokens only: a method that merely contains a dangerous name is not it.
+            "GET, PUTTY, DELETED, XTRACE",
+            "",
+        ] {
+            let fx = spawn(move |_| reply(200, &[("Allow", v)], ""));
+            let f = run_one(
+                "methods_allow_dangerous",
+                "OPTIONS",
+                "path = \"/\"",
+                &fx,
+                None,
+            );
+            assert!(
+                f.evidence.starts_with("OK: OPTIONS answered 200"),
+                "{v:?}: {}",
+                f.evidence
+            );
+        }
+    }
+
+    #[test]
+    fn runner_allow_ignores_cors_and_without_allow_or_public_is_not_run() {
+        // The demo target answers OPTIONS with Access-Control-Allow-Methods and no Allow.
+        let (f, hits) = allow_of(&[("Access-Control-Allow-Methods", "GET, PUT, DELETE, TRACE")]);
+        assert_eq!(f.status, Status::NotRun("no Allow or Public header".into()));
+        assert_eq!(hits, 1);
+        let (f, _) = allow_of(&[
+            ("Allow", "GET, OPTIONS"),
+            ("Access-Control-Allow-Methods", "PUT, DELETE"),
+        ]);
+        assert!(f.evidence.starts_with("OK"), "{}", f.evidence);
+        let (f, _) = allow_of(&[]);
+        assert!(matches!(f.status, Status::NotRun(_)), "{:?}", f.status);
+    }
+
+    #[test]
+    fn runner_allow_429_is_degraded_and_a_catalog_method_other_than_options_sends_nothing() {
+        let fx = spawn(|_| reply(429, &[("Allow", "GET")], ""));
+        let f = run_one(
+            "methods_allow_dangerous",
+            "OPTIONS",
+            "path = \"/\"",
+            &fx,
+            None,
+        );
+        assert!(matches!(f.status, Status::Degraded(_)), "{:?}", f.status);
+        // A custom catalog cannot turn the check into a PUT: the gate lets it pass, the check refuses.
+        let fx = spawn(|_| reply(200, &[("Allow", "GET, PUT")], ""));
+        let mut t = target(format!("http://{}", fx.addr), None);
+        t.allowed_methods.push("PUT".into());
+        let f = run(
+            &catalog("methods_allow_dangerous", "PUT", "path = \"/\""),
+            &t,
+            fx.addr,
+            NOW,
+            &mut |_| {},
+        )
+        .remove(0);
+        assert_eq!(
+            f.status,
+            Status::NotRun("the check sends OPTIONS only".into())
+        );
+        assert_eq!(fx.hits(), 0);
+    }
+
+    /// TRACE target: `echo` repeats the request headers in the body like a server with TraceEnable on.
+    fn trace_server(status: u16, echo: bool) -> Fixture {
+        spawn(move |r| {
+            let body = if echo {
+                r.headers
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {v}\r\n"))
+                    .collect::<String>()
+            } else {
+                "<html>app shell</html>".to_string()
+            };
+            reply(status, &[], &body)
+        })
+    }
+
+    fn run_trace(
+        fx: &Fixture,
+        allow_trace: bool,
+        credential: Option<config::Credential>,
+    ) -> Finding {
+        let mut t = target(format!("http://{}", fx.addr), None);
+        if allow_trace {
+            t.allowed_methods.push("TRACE".into());
+        }
+        t.credential = credential;
+        run(
+            &catalog("methods_trace_enabled", "TRACE", "path = \"/\""),
+            &t,
+            fx.addr,
+            NOW,
+            &mut |_| {},
+        )
+        .remove(0)
+    }
+
+    #[test]
+    fn runner_trace_that_echoes_the_nonce_is_vulnerable_with_one_request() {
+        let fx = trace_server(200, true);
+        let f = run_trace(&fx, true, None);
+        assert_eq!(f.status, Status::Ran);
+        assert!(
+            f.evidence
+                .starts_with("VULNERABLE: TRACE answered 200 and the body repeats"),
+            "{}",
+            f.evidence
+        );
+        assert!(f.request.starts_with("TRACE http://"), "{}", f.request);
+        assert_eq!(fx.hits(), 1);
+    }
+
+    #[test]
+    fn runner_trace_refused_with_405_or_501_is_ok_even_if_the_body_echoes() {
+        for status in [405, 501] {
+            // An error page that happens to repeat the header is not a TRACE echo.
+            for echo in [false, true] {
+                let f = run_trace(&trace_server(status, echo), true, None);
+                assert_eq!(
+                    f.evidence,
+                    format!("OK: TRACE is refused ({status})"),
+                    "{echo}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn runner_trace_that_does_not_say_is_not_run_never_ok() {
+        // A WAF's 403, a router's 404, a single-page app's 200 without the echo, a redirect: none tells.
+        for status in [200, 403, 404, 302, 500] {
+            let fx = trace_server(status, false);
+            let f = run_trace(&fx, true, None);
+            assert_eq!(
+                f.status,
+                Status::NotRun(format!(
+                    "TRACE answered {status}: it does not say whether TRACE is enabled"
+                )),
+                "{status}"
+            );
+            assert!(!f.evidence.starts_with("OK"), "{status}: {}", f.evidence);
+        }
+        let f = run_trace(&trace_server(429, true), true, None);
+        assert!(matches!(f.status, Status::Degraded(_)), "{:?}", f.status);
+    }
+
+    #[test]
+    fn runner_trace_runs_only_if_the_target_allows_the_method() {
+        let fx = trace_server(200, true);
+        let f = run_trace(&fx, false, None);
+        assert_eq!(f.status, Status::NotRun("method not allowed".into()));
+        assert_eq!(fx.hits(), 0);
+        // The default `init` allowlist (GET, OPTIONS) leaves it unrun too.
+        let t = crate::config::load_targets(&format!(
+            "[[target]]\nurl = \"http://{}\"\nowner = true\nallow_private = true\nallowed_methods = [\"GET\", \"OPTIONS\"]\n",
+            fx.addr
+        ))
+        .unwrap()
+        .targets
+        .remove(0);
+        assert!(!crate::config::method_allowed(&t, "TRACE"));
+    }
+
+    #[test]
+    fn runner_trace_is_anonymous_even_with_a_credential() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let fx = spawn(move |r| {
+            log.lock().unwrap().push(r.headers.clone());
+            reply(405, &[], "")
+        });
+        let credential = config::Credential {
+            type_: config::CredentialType::Bearer,
+            name: None,
+            value: "CANARY-trace-cred".into(),
+            expires_at: None,
+        };
+        let f = run_trace(&fx, true, Some(credential));
+        assert!(!f.authenticated);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(
+            seen[0].iter().all(|(k, _)| k != "authorization"),
+            "{seen:?}"
+        );
+        assert!(
+            seen[0].iter().any(|(k, _)| k == "x-sentihelx-trace"),
+            "{seen:?}"
+        );
+    }
+
+    #[test]
+    fn runner_the_full_catalog_never_sends_put_delete_or_patch_even_if_allowed() {
+        let methods = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let m = methods.clone();
+        let fx = spawn(move |r| {
+            m.lock().unwrap().push(r.method.clone());
+            // The most tempting answer: everything is allowed and every method works.
+            reply(200, &[("Allow", "GET, PUT, DELETE, PATCH, TRACE")], "ok")
+        });
+        let mut t = target(format!("http://{}", fx.addr), Some(auth(None)));
+        t.allowed_methods = [
+            "GET", "HEAD", "OPTIONS", "TRACE", "POST", "PUT", "DELETE", "PATCH",
+        ]
+        .map(String::from)
+        .to_vec();
+        let cat = load_catalog(crate::config::DEFAULT_CATALOG).unwrap();
+        let findings = run(&cat, &t, fx.addr, NOW, &mut |_| {});
+        let methods = methods.lock().unwrap();
+        for never in ["PUT", "DELETE", "PATCH", "POST"] {
+            assert!(
+                !methods.iter().any(|m| m == never),
+                "{never} in {methods:?}"
+            );
+        }
+        assert_eq!(
+            methods.iter().filter(|m| *m == "TRACE").count(),
+            1,
+            "{methods:?}"
+        );
+        assert!(
+            by_test(&findings, "methods-allow-dangerous")
+                .evidence
+                .starts_with("VULNERABLE"),
+            "the control: the Allow header did list them"
+        );
+    }
+
+    fn by_test<'a>(findings: &'a [Finding], id: &str) -> &'a Finding {
+        findings.iter().find(|f| f.test_id == id).unwrap()
+    }
+
+    /// `/login?<param>=<value>` answers through `answer(param, value)`; anything else is a 404.
+    fn login_server(
+        answer: impl Fn(&str, &str) -> Option<Reply> + Send + Sync + 'static,
+    ) -> Fixture {
+        spawn(move |r| {
+            let Some(("/login", query)) = r.path.split_once('?') else {
+                return reply(404, &[], "nothing");
+            };
+            let (param, value) = query.split_once('=').unwrap_or((query, ""));
+            answer(param, value)
+        })
+    }
+
+    fn redirect_to(location: &str) -> Option<Reply> {
+        reply(302, &[("Location", location)], "")
+    }
+
+    fn open_redirect(fx: &Fixture) -> Finding {
+        run_one("open_redirect_param", "GET", "path = \"/login\"", fx, None)
+    }
+
+    #[test]
+    fn runner_open_redirect_to_the_given_host_is_vulnerable_and_stops_at_the_first_hit() {
+        let fx = login_server(|_, value| redirect_to(value));
+        let f = open_redirect(&fx);
+        assert_eq!(f.status, Status::Ran);
+        assert_eq!(
+            f.evidence.split(" | ").next().unwrap(),
+            "VULNERABLE: ?next= with an absolute URL redirects (302) to the host it was given"
+        );
+        assert_eq!(fx.hits(), 1);
+        // The request line shows what was sent, below the path.
+        assert!(f.request.contains("GET http://"), "{}", f.request);
+        assert!(f.request.contains("/login?next=https://"), "{}", f.request);
+    }
+
+    #[test]
+    fn runner_open_redirect_finds_the_parameter_and_payload_that_work() {
+        // Only return_to is wired, and only for protocol-relative URLs: the 6th probe is the one that hits.
+        let fx = login_server(|param, value| {
+            if param == "return_to" && value.starts_with("//") {
+                redirect_to(value)
+            } else {
+                redirect_to("/home")
+            }
+        });
+        let f = open_redirect(&fx);
+        assert!(
+            f.evidence
+                .starts_with("VULNERABLE: ?return_to= with a protocol-relative URL redirects"),
+            "{}",
+            f.evidence
+        );
+        assert_eq!(fx.hits(), 6);
+    }
+
+    #[test]
+    fn runner_open_redirect_needs_the_exact_host_not_a_lookalike() {
+        // Each of these carries the made-up host in the Location and none of them lands on it.
+        let lookalikes: [fn(&str) -> String; 7] = [
+            |h| format!("https://{h}.attacker.com/"),
+            |h| format!("//{h}.attacker.com/"),
+            |h| format!("https://evil{h}/"),
+            |h| format!("https://{h}@attacker.com/"),
+            |h| format!("https://attacker.com/?next=https://{h}/"),
+            |h| format!("https://attacker.com/#{h}"),
+            |h| format!("/landing?from={h}"),
+        ];
+        for lookalike in lookalikes {
+            let fx = login_server(move |_, value| {
+                let host = value.trim_start_matches("https:").trim_matches('/');
+                redirect_to(&lookalike(host))
+            });
+            let f = open_redirect(&fx);
+            assert!(
+                f.evidence.starts_with("OK: 6 redirect(s)"),
+                "{}",
+                f.evidence
+            );
+            assert_eq!(fx.hits(), 6);
+        }
+    }
+
+    #[test]
+    fn runner_open_redirect_reads_the_host_like_a_browser() {
+        // Case, a trailing path or port-less form and the backslash a browser treats as a slash all resolve to the host.
+        for shape in [
+            |h: &str| format!("HTTPS://{}/x", h.to_ascii_uppercase()),
+            |h: &str| format!("https://{h}"),
+            |h: &str| format!("https:\\\\{h}/"),
+        ] {
+            let fx = login_server(move |_, value| {
+                let host = value.trim_start_matches("https:").trim_matches('/');
+                redirect_to(&shape(host))
+            });
+            let f = open_redirect(&fx);
+            assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
+        }
+    }
+
+    #[test]
+    fn runner_open_redirect_to_local_paths_is_ok_after_six_requests_never_more() {
+        let fx = login_server(|_, _| redirect_to("/"));
+        let f = open_redirect(&fx);
+        assert!(
+            f.evidence.starts_with("OK: 6 redirect(s) from /login"),
+            "{}",
+            f.evidence
+        );
+        assert!(f
+            .evidence
+            .contains("does not see a redirect that follows a login by POST"));
+        assert_eq!(fx.hits(), 6);
+    }
+
+    #[test]
+    fn runner_open_redirect_stops_after_one_request_on_404_405_410() {
+        for status in [404, 405, 410] {
+            let fx = spawn(move |_| reply(status, &[], "no"));
+            let f = open_redirect(&fx);
+            assert_eq!(
+                f.status,
+                Status::NotRun(format!("/login answered {status}: there is no such route")),
+                "{status}"
+            );
+            assert_eq!(fx.hits(), 1, "{status}");
+        }
+        // Only the first probe cuts: a later 404 is just a probe that did not redirect.
+        let fx = login_server(|param, value| {
+            if param == "next" && value.starts_with("https") {
+                redirect_to("/home")
+            } else {
+                reply(404, &[], "no")
+            }
+        });
+        let f = open_redirect(&fx);
+        assert!(
+            f.evidence.starts_with("OK: 1 redirect(s)"),
+            "{}",
+            f.evidence
+        );
+        assert_eq!(fx.hits(), 6);
+    }
+
+    #[test]
+    fn runner_open_redirect_without_any_3xx_is_not_run_never_ok() {
+        // A single-page app answers 200 to everything, a WAF 403, a gateway 401, a server 500, a 304 has no Location.
+        for status in [200, 401, 403, 500, 304] {
+            let fx = login_server(move |_, _| reply(status, &[], "<html>app shell</html>"));
+            let f = open_redirect(&fx);
+            assert_eq!(
+                f.status,
+                Status::NotRun(format!(
+                    "no probe answered a redirect (last status {status}): /login may need a login or redirect only after a POST"
+                )),
+                "{status}"
+            );
+            assert!(!f.evidence.starts_with("OK"), "{status}: {}", f.evidence);
+            assert_eq!(fx.hits(), 6, "{status}");
+        }
+    }
+
+    #[test]
+    fn runner_open_redirect_ignores_a_3xx_with_two_locations_or_none() {
+        let fx =
+            login_server(|_, value| reply(302, &[("Location", value), ("Location", "/home")], ""));
+        let f = open_redirect(&fx);
+        assert!(matches!(f.status, Status::NotRun(_)), "{:?}", f.status);
+        let fx = login_server(|_, _| reply(302, &[], ""));
+        assert!(matches!(open_redirect(&fx).status, Status::NotRun(_)));
+        // A 304 is not followed by a browser, even with a Location to the nonce.
+        let fx = login_server(|_, value| reply(304, &[("Location", value)], ""));
+        assert!(matches!(open_redirect(&fx).status, Status::NotRun(_)));
+    }
+
+    #[test]
+    fn runner_allow_with_lowercase_methods_is_not_a_dangerous_announcement() {
+        let fx = spawn(|_| reply(200, &[("Allow", "get, put, trace, delete")], ""));
+        let f = run_one(
+            "methods_allow_dangerous",
+            "OPTIONS",
+            "path = \"/\"",
+            &fx,
+            None,
+        );
+        assert!(f.evidence.starts_with("OK"), "{}", f.evidence);
+    }
+
+    #[test]
+    fn runner_open_redirect_429_and_timeout_are_not_ok() {
+        let fx = login_server(|param, _| {
+            if param == "return_to" {
+                reply(429, &[], "slow")
+            } else {
+                redirect_to("/home")
+            }
+        });
+        let f = open_redirect(&fx);
+        assert!(matches!(f.status, Status::Degraded(_)), "{:?}", f.status);
+        assert!(!f.evidence.starts_with("OK"), "{}", f.evidence);
+        let hang = spawn(|_| None);
+        let t = target(format!("http://{}", hang.addr), None);
+        let out = run_with_timeout(
+            &catalog("open_redirect_param", "GET", "path = \"/login\""),
+            &t,
+            hang.addr,
+            NOW,
+            Duration::from_millis(300),
+            &mut |_| {},
+        );
+        assert!(
+            matches!(out[0].status, Status::TimedOut(_)),
+            "{:?}",
+            out[0].status
+        );
+    }
+
+    #[test]
+    fn runner_open_redirect_is_anonymous_below_the_base_path_and_follows_the_override() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let fx = spawn(move |r| {
+            log.lock()
+                .unwrap()
+                .push((r.path.clone(), r.headers.clone()));
+            reply(302, &[("Location", "/home")], "")
+        });
+        let mut t = based_target(&fx, "/app", None);
+        t.credential = Some(config::Credential {
+            type_: config::CredentialType::Bearer,
+            name: None,
+            value: "CANARY-redirect-cred".into(),
+            expires_at: None,
+        });
+        t.paths.insert("t".into(), "/signin".into());
+        let f = run(
+            &catalog("open_redirect_param", "GET", "path = \"/login\""),
+            &t,
+            fx.addr,
+            NOW,
+            &mut |_| {},
+        )
+        .remove(0);
+        assert!(!f.authenticated);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 6);
+        assert!(
+            seen.iter().all(|(p, _)| p.starts_with("/app/signin?")),
+            "{seen:?}"
+        );
+        assert!(seen
+            .iter()
+            .all(|(_, h)| h.iter().all(|(k, _)| k != "authorization")));
+        for param in ["next=", "redirect=", "return_to="] {
+            assert_eq!(
+                seen.iter().filter(|(p, _)| p.contains(param)).count(),
+                2,
+                "{param}"
+            );
+        }
+    }
+
+    #[test]
+    fn runner_open_redirect_refuses_a_path_that_already_has_a_query() {
+        let fx = login_server(|_, value| redirect_to(value));
+        let f = run_one(
+            "open_redirect_param",
+            "GET",
+            "path = \"/login?x=1\"",
+            &fx,
+            None,
+        );
+        assert!(matches!(f.status, Status::NotRun(_)), "{:?}", f.status);
+        assert_eq!(fx.hits(), 0);
     }
 
     #[test]
@@ -3522,12 +4468,12 @@ http_requests_total{user=\"u-secret\"} 7
         .unwrap();
         let t = target(format!("http://{}", fx.addr), None);
         let out = run(&cat, &t, fx.addr, NOW, &mut |_| {});
-        assert_eq!(out.len(), 9);
+        assert_eq!(out.len(), 13);
         for (i, f) in out.iter().enumerate() {
             assert_eq!(f.order, i);
             assert_eq!(f.id, format!("{}#1", f.test_id));
         }
-        assert!(matches!(out[8].status, Status::NotRun(_))); // disabled, appended last
+        assert!(matches!(out[12].status, Status::NotRun(_))); // disabled, appended last
         assert_eq!(
             out[4].status,
             Status::NotRun("second identity missing".into())
@@ -3814,11 +4760,12 @@ path_template = \"/r/{id}\"",
                 .count()
         }
 
-        const CREDENTIAL_TESTS: [&str; 5] = [
+        const CREDENTIAL_TESTS: [&str; 6] = [
             "headers-csp-script-unsafe",
             "headers-csp-style-unsafe",
             "cors-reflected-credentials",
             "cookies-flags",
+            "cookies-samesite",
             "headers-security-basic",
         ];
 
@@ -3832,17 +4779,21 @@ path_template = \"/r/{id}\"",
                 "auth_bypass_baseline",
                 "exposed_files",
                 "idor_cross_identity",
+                "methods_allow_dangerous",
+                "methods_trace_enabled",
+                "open_redirect_param",
             ] {
                 assert!(!CREDENTIAL_CHECKS.contains(&anonymous), "{anonymous}");
             }
         }
 
         #[test]
-        fn only_the_listed_checks_send_it_and_seven_of_twenty_one_requests_carry_it() {
+        fn only_the_listed_checks_send_it_and_eight_of_twenty_nine_requests_carry_it() {
             let (fx, seen) = gated("authorization", format!("Bearer {CANARY}"));
             let findings = scan(&fx, &target_with(&fx, Some(bearer())));
-            assert_eq!(seen.lock().unwrap().len(), 21);
-            assert_eq!(count(&seen, "authorization"), 7);
+            // The wall answers 401 to the anonymous redirect probes: no 3xx, so all six are sent and none is OK.
+            assert_eq!(seen.lock().unwrap().len(), 29);
+            assert_eq!(count(&seen, "authorization"), 8);
             // One header per request, never two.
             for (_, headers) in seen.lock().unwrap().iter() {
                 let n = headers.iter().filter(|(k, _)| k == "authorization").count();
@@ -3878,7 +4829,7 @@ path_template = \"/r/{id}\"",
             }
             let idor = by_id(&findings, "idor-second-identity");
             assert!(matches!(idor.status, Status::NotRun(_)) && !idor.authenticated);
-            // The five checks behind the login see the real answers, not the wall.
+            // The six checks behind the login see the real answers, not the wall.
             for id in CREDENTIAL_TESTS {
                 assert_eq!(by_id(&findings, id).status, Status::Ran, "{id}");
             }
@@ -3893,10 +4844,16 @@ path_template = \"/r/{id}\"",
             let findings = scan(&fx, &target_with(&fx, None));
             assert_eq!(count(&seen, "authorization"), 0);
             assert!(findings.iter().all(|f| !f.authenticated));
+            // The wall sets no cookie, so cookies-samesite has nothing to read; the other five answer.
             assert!(findings
                 .iter()
                 .filter(|f| CREDENTIAL_TESTS.contains(&f.test_id.as_str()))
+                .filter(|f| f.test_id != "cookies-samesite")
                 .all(|f| f.status == Status::Ran));
+            assert_eq!(
+                by_id(&findings, "cookies-samesite").status,
+                Status::NotRun("no cookies set".into())
+            );
         }
 
         #[test]
@@ -3985,8 +4942,9 @@ path_template = \"/r/{id}\"",
                     assert_ne!(origins[0].1, CANARY);
                 }
             }
-            // The other four checks do send it.
+            // The other five checks do send it.
             assert!(by_id(&findings, "cookies-flags").authenticated);
+            assert!(by_id(&findings, "cookies-samesite").authenticated);
         }
 
         /// Every output a finding can reach: the three report formats and the triage prompt.
@@ -4116,7 +5074,15 @@ path_template = \"/r/{id}\"",
             let fx = spawn(|_| reply(403, &[], "forbidden"));
             let findings = scan(&fx, &target_with(&fx, Some(bearer())));
             for id in CREDENTIAL_TESTS {
-                assert_eq!(by_id(&findings, id).status, Status::Ran, "{id}");
+                if id == "cookies-samesite" {
+                    // A 403 is not a 401, and it carries no cookie to read.
+                    assert_eq!(
+                        by_id(&findings, id).status,
+                        Status::NotRun("no cookies set".into())
+                    );
+                } else {
+                    assert_eq!(by_id(&findings, id).status, Status::Ran, "{id}");
+                }
             }
         }
 
@@ -4209,14 +5175,14 @@ path_template = \"/r/{id}\"",
             // Method not allowed: the run answers NotRun before the network.
             t.allowed_methods = vec!["GET".into()];
             assert!(!sent(&t).contains(&"cors-reflected-credentials".to_string()));
-            assert_eq!(sent(&t).len(), 4);
+            assert_eq!(sent(&t).len(), 5);
             // A path the base_path guard refuses is not requested.
             t.allowed_methods = vec!["GET".into(), "OPTIONS".into()];
             t.base_path = Some("/app".into());
             t.paths
                 .insert("headers-csp-script-unsafe".into(), "/..;/x".into());
             assert!(!sent(&t).contains(&"headers-csp-script-unsafe".to_string()));
-            assert_eq!(sent(&t).len(), 4);
+            assert_eq!(sent(&t).len(), 5);
             // A disabled check does not run.
             let mut off = cat.tests[0].clone();
             off.enabled = false;

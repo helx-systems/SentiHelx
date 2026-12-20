@@ -1,6 +1,6 @@
 # SentiHelx
 
-SentiHelx runs 8 low-impact security checks against a website or API that you own. It reads response headers, cookies, CORS behavior and a few well-known paths, and tells you what is misconfigured. It is not a full scanner: it does not crawl, fuzz or exploit anything, and a clean report does not mean your target is secure.
+SentiHelx runs 12 low-impact security checks against a website or API that you own. It reads response headers, cookies, CORS behavior, the methods the server announces, the redirect of a login page and a few well-known paths, and tells you what is misconfigured. It is not a full scanner: it does not crawl, fuzz or exploit anything, and a clean report does not mean your target is secure.
 
 You use it from the terminal, or an AI agent uses it through MCP. It only sends requests to URLs you list in a `targets.toml` file.
 
@@ -44,24 +44,28 @@ sentihelx scan http://127.0.0.1:3000
 `init` asks whether you own the target, then writes `targets.toml` in the current folder. `scan` prints its plan, asks you to confirm, runs the checks and writes `sentihelx-report.md`. This is the progress it prints:
 
 ```
-[1/8] headers-csp-script-unsafe... VULNERABLE
-[2/8] headers-csp-style-unsafe... VULNERABLE
-[3/8] cors-reflected-credentials... VULNERABLE
-[4/8] auth-bypass-admin... VULNERABLE
-[5/8] idor-second-identity... NotRun (second identity missing)
-[6/8] cookies-flags... VULNERABLE
-[7/8] headers-security-basic... VULNERABLE
-[8/8] exposed-files... VULNERABLE
+[1/12] headers-csp-script-unsafe... VULNERABLE
+[2/12] headers-csp-style-unsafe... VULNERABLE
+[3/12] cors-reflected-credentials... VULNERABLE
+[4/12] auth-bypass-admin... VULNERABLE
+[5/12] idor-second-identity... NotRun (second identity missing)
+[6/12] cookies-flags... VULNERABLE
+[7/12] cookies-samesite... VULNERABLE
+[8/12] headers-security-basic... VULNERABLE
+[9/12] exposed-files... VULNERABLE
+[10/12] methods-allow-dangerous... VULNERABLE
+[11/12] methods-trace-enabled... NotRun (method not allowed)
+[12/12] open-redirect-param... VULNERABLE
 ```
 
-Seven checks come out `VULNERABLE`. The eighth, `idor-second-identity`, did not run: it compares two users' access, and `init` writes no credentials. The file `targets.example.toml` in the repository has the demo's two identities. Copy it over your `targets.toml` and scan again, and all 8 come out `VULNERABLE`:
+Ten checks come out `VULNERABLE`. Two did not run. `idor-second-identity` compares two users' access, and `init` writes no credentials. `methods-trace-enabled` sends a TRACE request, and `init` allows only `GET` and `OPTIONS`; you add `TRACE` to `allowed_methods` if you want it. The file `targets.example.toml` in the repository has the demo's two identities and allows `TRACE`. Copy it over your `targets.toml` and scan again, and all 12 come out `VULNERABLE`:
 
 ```
 cp targets.example.toml targets.toml
 sentihelx scan http://127.0.0.1:3000
 ```
 
-To see a clean result, stop the demo with Ctrl+C, restart it with `--fixed` and scan again. With the example identities in place, all 8 checks report `OK`. Without them, 7 report `OK` and `idor-second-identity` is `NotRun`.
+To see a clean result, stop the demo with Ctrl+C, restart it with `--fixed` and scan again. With the example file in place, all 12 checks report `OK`. Without it, 10 report `OK` and `idor-second-identity` and `methods-trace-enabled` are `NotRun`.
 
 Use `127.0.0.1` here and not `localhost`. The demo listens on IPv4 only, and on some systems `localhost` resolves to IPv6 first, so every check fails with a network error.
 
@@ -73,7 +77,7 @@ sentihelx scan <url> --profile quick     # headers, cors, cookies, exposure; no 
 sentihelx scan <url> --only cors,headers # categories of your choice
 ```
 
-`--profile full` is the default and runs every check. The categories are `auth`, `cookies`, `cors`, `exposure`, `headers` and `idor`.
+`--profile full` is the default and runs every check. The categories are `auth`, `cookies`, `cors`, `exposure`, `headers`, `idor`, `methods` and `redirect`. `methods` and `redirect` run only in `full`.
 
 ## Scan a target behind a login
 
@@ -85,7 +89,7 @@ type = "bearer"            # or "cookie", or "header" with name = "X-Api-Key"
 value = "token-of-a-test-user"
 ```
 
-The two CSP checks, `cors-reflected-credentials`, `cookies-flags` and `headers-security-basic` send it. `auth-bypass-admin` and `exposed-files` stay anonymous, and `idor-second-identity` uses its own `[target.auth]` identities. Their findings are marked `authenticated`, a 401 to the credential gives `degraded` and the body of those pages stays out of the report. Use a test account: [docs/cli.md](docs/cli.md#credential) lists what to know first.
+The two CSP checks, `cors-reflected-credentials`, `cookies-flags`, `cookies-samesite` and `headers-security-basic` send it. `auth-bypass-admin`, `exposed-files`, `methods-allow-dangerous`, `methods-trace-enabled` and `open-redirect-param` stay anonymous, and `idor-second-identity` uses its own `[target.auth]` identities. Their findings are marked `authenticated`, a 401 to the credential gives `degraded` and the body of those pages stays out of the report. Use a test account: [docs/cli.md](docs/cli.md#credential) lists what to know first.
 
 ## Reports and CI
 
@@ -144,7 +148,7 @@ sentihelx scan <url> --llm ollama:llama3.1:8b
 
 The model sees the redacted evidence of each finding, which comes from the target. The presets run the model in text-only mode with no tools. `--llm claude` sends that evidence to Claude through the Claude Code CLI; `ollama` keeps it on your machine.
 
-## The 8 checks
+## The 12 checks
 
 | Check | Category | Severity | Flags |
 |---|---|---|---|
@@ -154,17 +158,22 @@ The model sees the redacted evidence of each finding, which comes from the targe
 | `auth-bypass-admin` | auth | critical | `/admin` answers 2xx with different content than a random nonexistent path |
 | `idor-second-identity` | idor | critical | A second identity can read the first one's resource. Needs two identities in `targets.toml` |
 | `cookies-flags` | cookies | medium | A cookie without `HttpOnly`, or on https without `Secure` |
+| `cookies-samesite` | cookies | low | `SameSite=None` without `Secure` (on http too), or a `SameSite` value other than `Strict`, `Lax` or `None`. A cookie with no `SameSite` is listed, not flagged |
 | `headers-security-basic` | headers | low | Missing `nosniff`, `Referrer-Policy` or anti-framing; weak or missing HSTS on https; version numbers in `Server` or `X-Powered-By` |
 | `exposed-files` | exposure | high | `/.git/HEAD`, `/.env`, `/backup.zip` and similar files, plus debug and docs endpoints like `/actuator/env` and `/openapi.json`, answering with real content |
+| `methods-allow-dangerous` | methods | low | One `OPTIONS /` whose `Allow` or `Public` header announces `TRACE`, `TRACK`, `PUT` or `DELETE`. Announced, not confirmed: none of them is sent |
+| `methods-trace-enabled` | methods | medium | A TRACE request with a random header value gets a 2xx whose body repeats it. Runs only if `TRACE` is in `allowed_methods` |
+| `open-redirect-param` | redirect | medium | `/login?next=`, `redirect=` or `return_to=` with a made-up `https://` or `//` host gets a 3xx whose `Location` host is exactly that host. Up to six GETs; the redirect is read, not followed |
 
 ## Known limits
 
-- Eight low-impact checks: a few GET and OPTIONS requests each, no exploitation or fuzzing. They look at what the server sends back; they do not test your application logic. A clean run covers only what each check probes.
+- Twelve low-impact checks: a few GET and OPTIONS requests each, one TRACE if you allow it, and up to six GETs to probe a redirect. No exploitation or fuzzing, and PUT, DELETE and PATCH are never sent, whatever `allowed_methods` says. They look at what the server sends back; they do not test your application logic. A clean run covers only what each check probes.
 - Reports mask common secret shapes, but not every one. An opaque token with no recognizable prefix, loose hex or base64, or a cookie reflected in HTML passes through. Read a report before you share it.
-- `cookies-flags` cannot judge `Secure` on an `http://` target and skips it. It exempts `XSRF-TOKEN` and `csrftoken` from `HttpOnly`, and no other cookie.
+- `cookies-flags` cannot judge `Secure` on an `http://` target and skips it (`cookies-samesite` does flag `SameSite=None` without `Secure` on http). It exempts `XSRF-TOKEN` and `csrftoken` from `HttpOnly`, and no other cookie.
 - `auth-bypass-admin` cannot tell a login page from an admin page. It flags any 2xx that differs from the random path, and says to verify by hand.
 - CSP analysis is best effort. `Content-Security-Policy-Report-Only` and `style-src-attr` are not evaluated.
-- Redirects are never followed. The check evaluates the 3xx answer.
+- Redirects are never followed. The check evaluates the 3xx answer. `open-redirect-param` therefore does not see a redirect that follows a login by POST, and with no 3xx on `/login` (a single-page app, a WAF's 403, a 404) it is `not_run`, never `OK`. Set another path with `[target.paths]`.
+- `methods-trace-enabled` is `OK` only on a 405 or 501. A 403, a 404 or a 200 without the echo cannot tell whether TRACE is on, so it is `not_run`.
 - Each request times out after 5 seconds and reads at most 1 MiB of the body.
 - One target per run.
 - `--baseline` matches checks by id. A renamed check shows as new.
