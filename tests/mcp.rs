@@ -473,7 +473,7 @@ fn a_scan_with_credentials_returns_the_report_and_never_prints_them() {
 }
 
 #[test]
-fn list_targets_has_the_three_fields_and_never_the_credentials() {
+fn list_targets_has_the_four_fields_and_never_the_credentials() {
     let t = target_server();
     let (dir, path) = env_for(t.port, true);
     let mut m = Mcp::start(dir.path(), &path);
@@ -484,7 +484,7 @@ fn list_targets_has_the_three_fields_and_never_the_credentials() {
     assert_eq!(rows.len(), 1);
     assert_eq!(
         rows[0],
-        json!({"url": url(&t), "allow_private": true, "has_auth": true})
+        json!({"url": url(&t), "allow_private": true, "has_auth": true, "has_credential": false})
     );
     let raw = serde_json::to_string(&r).unwrap();
     for secret in [SECRET_A, SECRET_B, "r1", "r2", "identity", "bearer"] {
@@ -733,7 +733,7 @@ fn plan_lists_the_paths_below_the_prefix_and_marks_a_check_that_would_leave_it()
             .keys()
             .cloned()
             .collect::<BTreeSet<_>>(),
-        BTreeSet::from(["allow_private", "has_auth", "url"].map(String::from))
+        BTreeSet::from(["allow_private", "has_auth", "has_credential", "url"].map(String::from))
     );
     m.finish();
     assert_eq!(t.hits.load(Ordering::SeqCst), 0);
@@ -783,6 +783,152 @@ fn plan_marks_an_idor_whose_resource_id_would_leave_the_prefix() {
         .unwrap();
     assert!(idor["path"].is_null(), "{idor}");
     assert_eq!(idor["note"], "not run: path leaves base_path");
+    m.finish();
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+}
+
+const CRED: &str = "tok-CREDENTIAL-9d2e51";
+const PRIVATE_BODY: &str = "PRIVATE-BODY-a40b6c";
+
+/// Answers only behind `Authorization: Bearer <CRED>` and reflects what it was sent when it gets it.
+fn login_wall_server() -> Server {
+    serve(|req| {
+        let logged_in = req
+            .lines()
+            .any(|l| l == format!("authorization: Bearer {CRED}"));
+        if !logged_in {
+            return http("401 Unauthorized", "", "login required");
+        }
+        http(
+            "200 OK",
+            &format!("Content-Security-Policy: default-src 'self'\r\nX-Reflect: {CRED}\r\n"),
+            &format!("{CRED} {PRIVATE_BODY}"),
+        )
+    })
+}
+
+/// A target with `[target.credential]` of the given table body (after the `[[target]]` keys).
+fn env_with_credential(port: u16, table: &str) -> (TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("targets.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "[[target]]\nurl = \"http://127.0.0.1:{port}\"\nowner = true\nallow_private = true\n\
+             allowed_methods = [\"GET\", \"OPTIONS\"]\n[target.credential]\n{table}\n"
+        ),
+    )
+    .unwrap();
+    (dir, path)
+}
+
+#[test]
+fn list_targets_and_plan_say_a_credential_exists_and_never_show_it() {
+    let t = login_wall_server();
+    let (dir, path) = env_with_credential(
+        t.port,
+        &format!("type = \"header\"\nname = \"X-Api-Key\"\nvalue = \"{CRED}\""),
+    );
+    let mut m = Mcp::start(dir.path(), &path);
+    m.handshake();
+    let listed = m.call(2, "list_targets", json!({}));
+    let rows: Vec<Value> = serde_json::from_str(&text(&listed, 0)).unwrap();
+    assert_eq!(rows[0]["has_credential"], true);
+    assert_eq!(rows[0]["has_auth"], false);
+
+    let r = m.call(3, "plan", json!({"target": url(&t), "profile": "full"}));
+    assert!(!is_error(&r), "{r}");
+    let plan: Value = serde_json::from_str(&text(&r, 0)).unwrap();
+    assert_eq!(
+        plan["credential"],
+        json!({"type": "header", "name": "X-Api-Key", "sent_by": 5, "of": 8})
+    );
+    let marked: Vec<&str> = plan["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["authenticated"] == true)
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        marked,
+        [
+            "headers-csp-script-unsafe",
+            "headers-csp-style-unsafe",
+            "cors-reflected-credentials",
+            "cookies-flags",
+            "headers-security-basic"
+        ]
+    );
+    // A target without one has no `credential` in its plan and no mark on any row.
+    let (dir2, path2) = env_for(t.port, false);
+    let mut plain = Mcp::start(dir2.path(), &path2);
+    plain.handshake();
+    let r = plain.call(2, "plan", json!({"target": url(&t)}));
+    let plan: Value = serde_json::from_str(&text(&r, 0)).unwrap();
+    assert!(plan.get("credential").is_none(), "{plan}");
+    assert!(plan["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| c.get("authenticated").is_none()));
+    plain.finish();
+    let (stdout, stderr) = m.finish();
+    assert_eq!(
+        t.hits.load(Ordering::SeqCst),
+        0,
+        "plan and list send nothing"
+    );
+    assert!(!stdout.join("\n").contains(CRED) && !stderr.contains(CRED));
+}
+
+#[test]
+fn a_scan_behind_a_login_marks_the_checks_that_saw_it_and_never_leaks_the_credential() {
+    let t = login_wall_server();
+    let (dir, path) =
+        env_with_credential(t.port, &format!("type = \"bearer\"\nvalue = \"{CRED}\""));
+    let mut m = Mcp::start(dir.path(), &path);
+    m.handshake();
+    let r = m.call(2, "scan", json!({"target": url(&t), "profile": "full"}));
+    assert!(!is_error(&r), "{r}");
+    let report: Value = serde_json::from_str(&text(&r, 1)).unwrap();
+    let findings = report["findings"].as_array().unwrap();
+    let authenticated = findings
+        .iter()
+        .filter(|f| f["authenticated"] == true)
+        .count();
+    assert_eq!(authenticated, 5, "{report}");
+    let degraded = findings
+        .iter()
+        .filter(|f| f["status"] == "degraded")
+        .count();
+    assert_eq!(degraded, 0, "{report}");
+    let (stdout, stderr) = m.finish();
+    for secret in [CRED, PRIVATE_BODY] {
+        assert!(!stdout.join("\n").contains(secret), "{secret} in stdout");
+        assert!(!stderr.contains(secret), "{secret} in stderr");
+    }
+}
+
+#[test]
+fn an_expired_credential_is_a_tool_error_for_scan_and_plan_with_no_request() {
+    let t = login_wall_server();
+    let (dir, path) = env_with_credential(
+        t.port,
+        &format!("type = \"bearer\"\nvalue = \"{CRED}\"\nexpires_at = \"2020-01-01T00:00:00Z\""),
+    );
+    let mut m = Mcp::start(dir.path(), &path);
+    m.handshake();
+    // list_targets still works: the target is listed, it just cannot be scanned until the operator renews it.
+    let listed = m.call(2, "list_targets", json!({}));
+    assert!(!is_error(&listed), "{listed}");
+    for (id, tool) in [(3, "scan"), (4, "plan")] {
+        let r = m.call(id, tool, json!({"target": url(&t)}));
+        assert!(is_error(&r), "{tool}: {r}");
+        let msg = text(&r, 0);
+        assert!(msg.contains("expired at 2020-01-01T00:00:00Z"), "{msg}");
+        assert!(!msg.contains(CRED), "{msg}");
+    }
     m.finish();
     assert_eq!(t.hits.load(Ordering::SeqCst), 0);
 }

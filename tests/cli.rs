@@ -3265,3 +3265,218 @@ fn dry_run_shows_the_composed_idor_path_when_the_resource_id_is_safe() {
         err(&o)
     );
 }
+
+const CRED_CANARY: &str = "CRED-CANARY-5c1e9a7b";
+
+/// Appends a `[target.credential]` table to the target's entry (after the auth tables, which end the file).
+fn set_credential(env: &Env, table: &str) {
+    let p = env.dir.path().join("targets.toml");
+    let mut s = std::fs::read_to_string(&p).unwrap();
+    s.push_str(&format!("[target.credential]\n{table}\n"));
+    std::fs::write(p, s).unwrap();
+}
+
+#[test]
+fn an_expired_credential_exits_1_before_any_request_with_the_date_and_without_the_value() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    set_credential(
+        &env,
+        &format!(
+            "type = \"bearer\"\nvalue = \"{CRED_CANARY}\"\nexpires_at = \"2020-01-01T00:00:00Z\""
+        ),
+    );
+    for extra in [&["--yes"][..], &["--dry-run"][..]] {
+        let o = env.scan(&env.url(), extra, &[]);
+        assert_eq!(code(&o), 1, "{extra:?}: {}{}", out(&o), err(&o));
+        assert!(err(&o).contains("2020-01-01T00:00:00Z"), "{}", err(&o));
+        assert!(err(&o).contains("expired"), "{}", err(&o));
+        assert!(!err(&o).contains(CRED_CANARY), "{}", err(&o));
+        assert!(!out(&o).contains(CRED_CANARY), "{}", out(&o));
+        assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+    }
+    assert!(!env.report().exists());
+}
+
+#[test]
+fn an_invalid_credential_exits_1_before_any_request_without_echoing_it() {
+    for table in [
+        format!("type = \"header\"\nvalue = \"{CRED_CANARY}\""),
+        format!("type = \"bearer\"\nname = \"{CRED_CANARY}\"\nvalue = \"{CRED_CANARY}\""),
+        format!("type = \"header\"\nname = \"Host\"\nvalue = \"{CRED_CANARY}\""),
+        "type = \"bearer\"\nvalue = \"short\"".to_string(),
+        format!("type = \"{CRED_CANARY}\"\nvalue = \"{CRED_CANARY}\""),
+    ] {
+        let t = target_server();
+        let env = Env::new(t.port, false);
+        set_credential(&env, &table);
+        let o = env.scan(&env.url(), &["--dry-run"], &[]);
+        assert_eq!(code(&o), 1, "{table}: {}{}", out(&o), err(&o));
+        assert!(!err(&o).contains(CRED_CANARY), "{table}: {}", err(&o));
+        assert_eq!(t.hits.load(Ordering::SeqCst), 0, "{table}");
+    }
+}
+
+const PRIVATE_BODY: &str = "PRIVATE-BODY-8d41c0";
+
+/// A target that answers only behind `Authorization: Bearer <CRED_CANARY>`, and reflects the credential in a
+/// header, a cookie name and the page body when it gets it.
+fn login_wall_server() -> Server {
+    serve(|req| {
+        let line = req.lines().next().unwrap_or_default();
+        let logged_in = req
+            .lines()
+            .any(|l| l == format!("authorization: Bearer {CRED_CANARY}"));
+        if !logged_in {
+            return http("401 Unauthorized", "", "login required");
+        }
+        let reflect =
+            format!("X-Reflect: {CRED_CANARY}\r\nSet-Cookie: {CRED_CANARY}=1; HttpOnly\r\n");
+        if line.starts_with("GET / ") {
+            http(
+                "200 OK",
+                &format!("Content-Security-Policy: default-src 'self'\r\n{reflect}"),
+                &format!("dashboard {CRED_CANARY} {PRIVATE_BODY}"),
+            )
+        } else if line.starts_with("OPTIONS ") {
+            http("204 No Content", &reflect, "")
+        } else {
+            http("404 Not Found", "", "nothing")
+        }
+    })
+}
+
+#[test]
+fn a_target_credential_reaches_only_its_checks_and_never_the_output() {
+    let t = login_wall_server();
+    let env = Env::new(t.port, false);
+    set_credential(
+        &env,
+        &format!("type = \"bearer\"\nvalue = \"{CRED_CANARY}\""),
+    );
+    let mut surfaces = Vec::new();
+    for fmt in ["json", "md", "sarif"] {
+        t.seen.lock().unwrap().clear();
+        let o = env.scan(
+            &env.url(),
+            &["--yes", "--profile", "full", "--format", fmt],
+            &[],
+        );
+        assert_eq!(code(&o), 0, "{fmt}: {}{}", out(&o), err(&o));
+        let seen = t.seen.lock().unwrap().clone();
+        let carried = seen
+            .iter()
+            .filter(|r| r.contains(&format!("authorization: Bearer {CRED_CANARY}")))
+            .count();
+        assert_eq!((seen.len(), carried), (21, 7), "{fmt}");
+        surfaces.push(out(&o));
+        surfaces.push(err(&o));
+        for entry in std::fs::read_dir(env.dir.path()).unwrap().flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("sentihelx-report")
+            {
+                surfaces.push(std::fs::read_to_string(entry.path()).unwrap());
+            }
+        }
+    }
+    for text in &surfaces {
+        assert!(!text.contains(CRED_CANARY), "{text}");
+        assert!(!text.contains(PRIVATE_BODY), "{text}");
+    }
+    let report = read_json(&env.dir.path().join("sentihelx-report.json"));
+    let authenticated: Vec<&str> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["authenticated"] == true)
+        .map(|f| f["test_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        authenticated,
+        [
+            "headers-csp-script-unsafe",
+            "headers-csp-style-unsafe",
+            "cors-reflected-credentials",
+            "cookies-flags",
+            "headers-security-basic"
+        ]
+    );
+    let md = std::fs::read_to_string(env.report()).unwrap();
+    assert_eq!(md.matches("[auth]").count(), 5, "{md}");
+}
+
+#[test]
+fn dry_run_shows_the_credential_kind_and_which_checks_send_it_and_never_the_value() {
+    for (table, shown) in [
+        (
+            format!("type = \"bearer\"\nvalue = \"{CRED_CANARY}\""),
+            "Credential: bearer, sent by 5 of 9 checks\n",
+        ),
+        (
+            format!("type = \"header\"\nname = \"X-Api-Key\"\nvalue = \"{CRED_CANARY}\""),
+            "Credential: header X-Api-Key, sent by 5 of 9 checks\n",
+        ),
+        (
+            format!("type = \"cookie\"\nvalue = \"sid={CRED_CANARY}\""),
+            "Credential: cookie, sent by 5 of 9 checks\n",
+        ),
+    ] {
+        let t = target_server();
+        let env = Env::new(t.port, false);
+        set_credential(&env, &table);
+        let o = env.scan(&env.url(), &["--dry-run", "--profile", "full"], &[]);
+        assert_eq!(code(&o), 0, "{table}: {}", err(&o));
+        assert!(err(&o).contains(shown), "{table}: {}", err(&o));
+        assert!(!err(&o).contains(CRED_CANARY), "{table}: {}", err(&o));
+        assert!(!out(&o).contains(CRED_CANARY), "{table}: {}", out(&o));
+        let stderr = err(&o);
+        let marked: Vec<&str> = plan_checks(&stderr)
+            .lines()
+            .filter(|l| l.ends_with(" [auth]"))
+            .map(|l| l.split_whitespace().nth(1).unwrap())
+            .collect();
+        assert_eq!(
+            marked,
+            [
+                "headers-csp-script-unsafe",
+                "headers-csp-style-unsafe",
+                "cors-reflected-credentials",
+                "cookies-flags",
+                "headers-security-basic"
+            ],
+            "{}",
+            err(&o)
+        );
+        assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn dry_run_counts_only_the_checks_that_pass_the_filter_and_has_no_credential_line_without_one() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    set_credential(
+        &env,
+        &format!("type = \"bearer\"\nvalue = \"{CRED_CANARY}\""),
+    );
+    let o = env.scan(&env.url(), &["--dry-run", "--only", "cors"], &[]);
+    assert!(
+        err(&o).contains("Credential: bearer, sent by 1 of 1 checks\n"),
+        "{}",
+        err(&o)
+    );
+    let o = env.scan(&env.url(), &["--dry-run", "--only", "auth"], &[]);
+    assert!(
+        err(&o).contains("Credential: bearer, sent by 0 of 1 checks"),
+        "{}",
+        err(&o)
+    );
+    assert!(!err(&o).contains(" [auth]"), "{}", err(&o));
+
+    let env = Env::new(t.port, false);
+    let o = env.scan(&env.url(), &["--dry-run", "--profile", "full"], &[]);
+    assert!(!err(&o).contains("Credential:"), "{}", err(&o));
+    assert!(!err(&o).contains("[auth]"), "{}", err(&o));
+}

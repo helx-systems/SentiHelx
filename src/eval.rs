@@ -174,6 +174,7 @@ fn synthetic_finding(e: &Entry, order: usize) -> Finding {
         evidence: e.evidence.clone(),
         fix: None,
         reference: None,
+        authenticated: false,
     }
 }
 
@@ -522,6 +523,7 @@ mod tests {
             evidence: String::new(),
             fix: None,
             reference: None,
+            authenticated: false,
         };
         let rows = [row("a"), row("a"), row("b"), row("no-criterion")];
         let crit = |ca: &str| {

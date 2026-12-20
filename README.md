@@ -75,6 +75,18 @@ sentihelx scan <url> --only cors,headers # categories of your choice
 
 `--profile full` is the default and runs every check. The categories are `auth`, `cookies`, `cors`, `exposure`, `headers` and `idor`.
 
+## Scan a target behind a login
+
+If the app answers only to a logged-in session, the checks see its login page or a 401. Add one credential to the target in `targets.toml`:
+
+```toml
+[target.credential]
+type = "bearer"            # or "cookie", or "header" with name = "X-Api-Key"
+value = "token-of-a-test-user"
+```
+
+The two CSP checks, `cors-reflected-credentials`, `cookies-flags` and `headers-security-basic` send it. `auth-bypass-admin` and `exposed-files` stay anonymous, and `idor-second-identity` uses its own `[target.auth]` identities. Their findings are marked `authenticated`, a 401 to the credential gives `degraded` and the body of those pages stays out of the report. Use a test account: [docs/cli.md](docs/cli.md#credential) lists what to know first.
+
 ## Reports and CI
 
 ```

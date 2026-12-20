@@ -103,6 +103,8 @@ pub fn authorize<'a>(targets: &'a Targets, url: &str) -> Result<&'a Target, Auth
 pub enum ScanError {
     /// `[target.paths]` names a test that the catalog does not have (or an invalid path).
     PathOverrides(ConfigError),
+    /// `[target.credential]` expired: nothing was sent.
+    CredentialExpired(ConfigError),
     /// DNS or IP policy rejected the target; no request was sent.
     Resolve(RunnerError),
     Clock(time::error::Format),
@@ -113,7 +115,7 @@ pub enum ScanError {
 impl fmt::Display for ScanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::PathOverrides(e) => write!(f, "{e}"),
+            Self::PathOverrides(e) | Self::CredentialExpired(e) => write!(f, "{e}"),
             Self::Resolve(e) => write!(f, "{e}"),
             Self::Clock(e) => write!(f, "could not format the current time: {e}"),
             Self::Triage(e) => write!(f, "{e}"),
@@ -129,14 +131,16 @@ pub struct Prepared {
     pub addr: SocketAddr,
 }
 
-/// Everything that can fail before the first request: path overrides (against the full catalog), the
-/// category filter, and the single DNS resolution.
+/// Everything that can fail before the first request: path overrides (against the full catalog), an expired
+/// `[target.credential]`, the category filter, and the single DNS resolution.
 pub fn prepare(
     catalog: &Catalog,
     target: &Target,
     filter: &CategoryFilter,
 ) -> Result<Prepared, ScanError> {
     config::validate_path_overrides(target, catalog).map_err(ScanError::PathOverrides)?;
+    config::check_credential_fresh(target, OffsetDateTime::now_utc())
+        .map_err(ScanError::CredentialExpired)?;
     let mut catalog = catalog.clone();
     if let Some(categories) = filter {
         catalog.tests.retain(|t| categories.contains(&t.category));
@@ -228,6 +232,23 @@ mod tests {
             .map(|u| format!("[[target]]\nurl = \"{u}\"\nowner = true\n"))
             .collect();
         config::load_targets(&src).unwrap()
+    }
+
+    #[test]
+    fn prepare_refuses_an_expired_credential_before_resolving_the_host() {
+        // A host that cannot resolve: if DNS ran first, the error would be `Resolve`.
+        let t = config::load_targets(
+            "[[target]]\nurl = \"https://no-such-host.invalid\"\nowner = true\n\
+             [target.credential]\ntype = \"bearer\"\nvalue = \"CANARY-expired-1\"\nexpires_at = \"2020-01-01T00:00:00Z\"\n",
+        )
+        .unwrap();
+        let catalog = config::load_catalog(config::DEFAULT_CATALOG).unwrap();
+        let Err(e) = prepare(&catalog, &t.targets[0], &None) else {
+            panic!("an expired credential must not prepare");
+        };
+        assert!(matches!(e, ScanError::CredentialExpired(_)), "{e}");
+        assert!(e.to_string().contains("2020-01-01T00:00:00Z"), "{e}");
+        assert!(!e.to_string().contains("CANARY-expired-1"), "{e}");
     }
 
     #[test]

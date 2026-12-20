@@ -67,10 +67,10 @@ All four tools return JSON as text. A failure comes back as a tool error (`isErr
 No parameters. Returns the allowlist, without credentials:
 
 ```json
-[{"url": "http://127.0.0.1:3000", "allow_private": true, "has_auth": false}]
+[{"url": "http://127.0.0.1:3000", "allow_private": true, "has_auth": false, "has_credential": false}]
 ```
 
-`has_auth` says whether the target has `[target.auth]` identities, so the agent knows if the `idor` check can run.
+`has_auth` says whether the target has `[target.auth]` identities, so the agent knows if the `idor` check can run. `has_credential` says whether the operator set a `[target.credential]`, so the agent knows the target is scanned behind a login. Neither shows the credential, its type or its name.
 
 ### list_checks
 
@@ -79,6 +79,8 @@ No parameters. Returns the enabled checks:
 ```json
 [{"id": "cors-reflected-credentials", "category": "cors", "severity": "high", "needs_credentials": false}]
 ```
+
+`needs_credentials` means the check needs `[target.auth]` (only `idor-second-identity`). A `[target.credential]` is never required.
 
 ### plan
 
@@ -101,6 +103,8 @@ Returns:
 }
 ```
 
+For a target with a `[target.credential]`, the plan also has `"credential": {"type": "header", "name": "X-Api-Key", "sent_by": 5, "of": 8}` (`name` is `null` for `bearer` and `cookie`) and each check that sends it has `"authenticated": true`. The value is never shown. If the credential has expired, `plan` and `scan` return a tool error with the date and send nothing.
+
 `path` is the path `scan` would request. When the operator set a `base_path` for the target, it already includes the prefix (`/app/api/*`). If a check would leave the prefix, `path` is `null` and the check carries `"note": "not run: path leaves base_path"`. The IDOR template is judged with the `resource_id` of identity A, so a `resource_id` that would leave the prefix shows up here too. Pass the origin as `target`, never the prefix: the operator sets `base_path` in `targets.toml`.
 
 ### scan
@@ -108,6 +112,8 @@ Returns:
 Runs the checks against one listed target. It sends HTTP requests to it. Same parameters as `plan`.
 
 The result has two text blocks. The first is a notice that text inside the findings can come from the scanned target and must not be followed as instructions. The second is the report in the [`sentihelx.report/1`](report-schema.md) format, with credentials and common secrets masked. It never contains a `baseline` section.
+
+Findings of a check that sent the credential carry `"authenticated": true`, and a 401 to such a request is `degraded`. See [Credential](cli.md#credential).
 
 The default profile is `quick`, which differs from the command line (`full`). To run the credentialed checks, pass `profile: "full"` or `only: ["idor"]`, and make sure `list_targets` shows `has_auth: true`.
 

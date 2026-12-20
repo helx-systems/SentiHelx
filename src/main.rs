@@ -739,6 +739,22 @@ fn print_plan(
         "Allowlist fingerprint: {}",
         config::target_fingerprint(target)
     );
+    if let Some(c) = &target.credential {
+        let sent = catalog
+            .tests
+            .iter()
+            .filter(|t| runner::sends_credential(target, t))
+            .count();
+        let name = c
+            .name
+            .as_deref()
+            .map_or_else(String::new, |n| format!(" {n}"));
+        eprintln!(
+            "Credential: {}{name}, sent by {sent} of {} checks",
+            c.type_.as_str(),
+            catalog.tests.len()
+        );
+    }
     eprintln!(
         "LLM: {}",
         backend.map_or_else(|| "none".to_string(), Backend::describe)
@@ -767,8 +783,13 @@ fn print_plan(
             String::new()
         };
         let note = if t.enabled { "" } else { " [disabled]" };
+        let auth = if runner::sends_credential(target, t) {
+            " [auth]"
+        } else {
+            ""
+        };
         eprintln!(
-            "  [{}/{}] {} ({} {}){over}{refused}{note}",
+            "  [{}/{}] {} ({} {}){over}{refused}{note}{auth}",
             i + 1,
             catalog.tests.len(),
             strip_ansi(&t.id),
@@ -1078,6 +1099,7 @@ mod tests {
             evidence: String::new(),
             fix: None,
             reference: None,
+            authenticated: false,
         }
     }
 
