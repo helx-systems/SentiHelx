@@ -15,7 +15,7 @@ CRITIQUE  1) Dark + amber is "second generation": teal tells it apart, amber onl
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-q3xcszowoYE751jteTMr0vu3/7GCaixVM8nHQDn1Du4='; style-src 'sha256-NZD5mBIr5F6IMARx6F/s9EiX4eXHglv7+WdoOR2RwyA='; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-umcET8SiRZa/+bXuoxx1qsge4IQnIlhPJcw/lfJxdMc='; style-src 'sha256-NZD5mBIr5F6IMARx6F/s9EiX4eXHglv7+WdoOR2RwyA='; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
 <!-- CSP: script and stylesheet are pinned by hash. After editing the script or the stylesheet, cargo test --test viewer prints the expected hash; put it in script-src or style-src. No unsafe-inline: there are no style attributes or script-written styles, and no report data reaches HTML. .gitattributes forces LF so the hash does not change with CRLF. -->
 <meta name="color-scheme" content="dark light">
 <title>sentihelx, report viewer</title>
@@ -523,6 +523,10 @@ function runSelfTest() {
     assert(validate(ok) === null, 'valid');
     assert(validate(Object.assign({}, ok, { findings: [withOpts({ severity: 'meh' })] })).includes('severity'), 'severity');
   });
+  testCase('authNote: only authenticated === true marks the finding', () => {
+    assert(authNote(withOpts({ authenticated: true })) === 'Sent with the target credential', 'true');
+    for (const v of [undefined, false, 'true', 1]) assert(authNote(withOpts({ authenticated: v })) === null, String(v));
+  });
   testCase('validate: cwe is optional and only text or null', () => {
     const ok = { schema: SCHEMA, generated_at: 'x', target: { url: 'u', fingerprint: 'f' } };
     for (const v of [undefined, null, 'CWE-200']) assert(validate(Object.assign({}, ok, { findings: [withOpts({ cwe: v })] })) === null, 'cwe ' + v);
@@ -555,6 +559,9 @@ function runSelfTest() {
   return failures === 0;
 }
 
+/* Only a strict true: the field is additive to report/1 and absent on anonymous checks. */
+function authNote(f) { return f.authenticated === true ? 'Sent with the target credential' : null; }
+
 /* ---------- DOM ---------- */
 function el(tag, cls, ...children) {
   const e = document.createElement(tag);
@@ -581,7 +588,7 @@ function row(x) {
   let why = null;
   if (e.group === 'noverdict') why = STATUS_WORD[f.status] + (f.status_reason ? ': ' + f.status_reason : '');
   else if (e.group === 'review') why = reviewReason(f);
-  const checkName = el('span', 'checkName', f.test_id, why ? el('span', 'why', why) : null);
+  const checkName = el('span', 'checkName', f.test_id, why ? el('span', 'why', why) : null, authNote(f) ? el('span', 'why', authNote(f)) : null);
   const sum = el('summary', null, sevEl, checkName, baseClass ? el('span', 'base', BASELINE_WORD[baseClass]) : el('span', 'base'));
 
   const dl = el('dl');
@@ -635,7 +642,7 @@ function cleanGroup(list) {
   for (const x of list) {
     ul.append(el('li', null,
       el('div', 'l1', el('span', 'checkName', x.f.test_id), x.baseClass ? el('span', 'base', BASELINE_WORD[x.baseClass]) : null),
-      el('p', 'vv', SEV[x.f.severity].txt + ' · ' + (x.f.verdict || 'No runner verdict.'))));
+      el('p', 'vv', SEV[x.f.severity].txt + ' · ' + (x.f.verdict || 'No runner verdict.') + (authNote(x.f) ? ' · ' + authNote(x.f) : ''))));
   }
   det.append(ul);
   s.append(det);
