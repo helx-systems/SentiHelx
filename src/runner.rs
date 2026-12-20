@@ -887,7 +887,8 @@ impl<'a> Ctx<'a> {
             .into_iter()
             .flat_map(|h| r.headers_named(h))
             .flat_map(|v| v.split(','))
-            .map(|m| m.trim().to_ascii_uppercase())
+            // Method tokens are case-sensitive: `put` is not PUT.
+            .map(|m| m.trim().to_string())
             .collect();
         let found: Vec<&str> = DANGEROUS_METHODS
             .into_iter()
@@ -975,7 +976,8 @@ impl<'a> Ctx<'a> {
             // A single Location: with none or several a browser has nothing reliable to follow.
             let mut locations = r.headers_named("location");
             if let (true, Some(location), None) = (
-                (300..400).contains(&r.status),
+                // The statuses a browser follows; a 304 with a Location is not a redirect.
+                matches!(r.status, 301 | 302 | 303 | 307 | 308),
                 locations.next(),
                 locations.next(),
             ) {
@@ -2653,7 +2655,7 @@ mod tests {
         assert_eq!(*methods.lock().unwrap(), ["OPTIONS"]);
         for (header, value) in [
             ("Allow", "GET, HEAD, DELETE"),
-            ("allow", "get,put"),
+            ("allow", "GET,PUT"),
             ("Allow", "OPTIONS,   TRACK"),
             ("Public", "OPTIONS, TRACE, GET"),
         ] {
@@ -3083,6 +3085,22 @@ mod tests {
         assert!(matches!(f.status, Status::NotRun(_)), "{:?}", f.status);
         let fx = login_server(|_, _| reply(302, &[], ""));
         assert!(matches!(open_redirect(&fx).status, Status::NotRun(_)));
+        // A 304 is not followed by a browser, even with a Location to the nonce.
+        let fx = login_server(|_, value| reply(304, &[("Location", value)], ""));
+        assert!(matches!(open_redirect(&fx).status, Status::NotRun(_)));
+    }
+
+    #[test]
+    fn runner_allow_with_lowercase_methods_is_not_a_dangerous_announcement() {
+        let fx = spawn(|_| reply(200, &[("Allow", "get, put, trace, delete")], ""));
+        let f = run_one(
+            "methods_allow_dangerous",
+            "OPTIONS",
+            "path = \"/\"",
+            &fx,
+            None,
+        );
+        assert!(f.evidence.starts_with("OK"), "{}", f.evidence);
     }
 
     #[test]

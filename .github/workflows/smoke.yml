@@ -180,9 +180,11 @@ jobs:
           # docs/cli.md: exit 0 for a scan with findings and no --fail-on.
           [ "$rc" = 0 ] || { echo "scan exited $rc, expected 0"; exit 1; }
           vuln=$(grep -c VULNERABLE scan.err || true)
-          [ "$vuln" = 10 ] || { echo "expected 10 VULNERABLE lines, got $vuln"; exit 1; }
+          # v0.1.0 ships 8 checks and no TRACE check; later releases ship 12.
+          want=10; [ "$TAG" = v0.1.0 ] && want=8
+          [ "$vuln" = "$want" ] || { echo "expected $want VULNERABLE lines, got $vuln"; exit 1; }
           grep -q 'idor-second-identity... NotRun' scan.err || { echo "idor-second-identity did not come out NotRun"; exit 1; }
-          grep -q 'methods-trace-enabled... NotRun' scan.err || { echo "methods-trace-enabled did not come out NotRun"; exit 1; }
+          [ "$TAG" = v0.1.0 ] || grep -q 'methods-trace-enabled... NotRun' scan.err || { echo "methods-trace-enabled did not come out NotRun"; exit 1; }
           test -s sentihelx-report.md || { echo "sentihelx-report.md was not written"; exit 1; }
           after=$(reqs)
           echo "demo requests: $((after - before))"
