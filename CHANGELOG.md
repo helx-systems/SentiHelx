@@ -4,9 +4,17 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-20
+
+### Upgrading from 0.1.0
+
+- **A target `url` with a path, query or fragment no longer loads.** Set `url` to the origin (`https://host`), move a path prefix to `base_path = "/app"`, delete any duplicate that results, and save new baselines: a baseline saved with the old url gives `TargetMismatch`.
+- **Custom catalogs** (`--catalog`, `SENTIHELX_CATALOG`, `[paths]`): a `method` other than `GET`, `HEAD`, `OPTIONS` or `TRACE`, or an id or path that holds text the redactor masks, no longer loads. The embedded catalog is not affected.
+- **Four new checks run by default.** In `--baseline` they show as new, and with `--fail-on low` or `--fail-on medium` their findings can now give exit 4. `methods-trace-enabled` stays `not_run` until you add `TRACE` to `allowed_methods`, and a `not_run` never gives exit 5.
+- Nothing else in `targets.toml`, `sentihelx.toml` or the JSON and SARIF report formats changed. The triage prompt hash is the same as in 0.1.0.
+
 ### Added
 - `eval/holdout.toml`: a shareable synthetic holdout of 20 hand-labeled findings, and a Results section in the README with the LLM and baseline figures and their intervals (#3).
-
 - `sentihelx scan <url> <url>...` and `sentihelx scan --all` scan several targets in one run (issue #1). Before the first request every URL is validated, must be given once and must already be listed in `targets.toml`: one that is not stops the whole run with exit 1 and no request, and nothing is offered to add. The credential, path-override and DNS checks of every target also run first. The plan prints once per target and one question covers the batch (`--yes` skips it, `--dry-run` prints every plan). The targets run one after another and each writes its own report, `<stem>-<slug>.<ext>` beside the resolved report path, with the host, an explicit port and the `base_path` in the slug; two targets with the same slug exit 1 before any request. `--report -` and `--baseline` exit 1 with several targets. An error of the run ends the batch and keeps the reports already written; when every target finishes the exit code is 5 if any is incomplete, otherwise 4 if any has findings under `--fail-on`, otherwise 0, and a summary lists url, report and exit per target. One target behaves as before, and the MCP `scan` tool still takes one.
 - Four checks, so the catalog has 12 (issue #2). `cookies-samesite` (cookies, low, quick): `SameSite=None` without `Secure`, on http too where `cookies-flags` does not evaluate `Secure`, or a `SameSite` value other than Strict, Lax or None; a cookie without `SameSite` is listed, not flagged, and a response without `Set-Cookie` is `not_run`. `methods-allow-dangerous` (methods, low, full): one `OPTIONS /` whose `Allow` or `Public` header announces TRACE, TRACK, PUT or DELETE; announced, never sent, and `Access-Control-Allow-Methods` is not read. `methods-trace-enabled` (methods, medium, full): one anonymous TRACE with a random header value, `VULNERABLE` on a 2xx that repeats it, `OK` only on a 405 or 501, otherwise `not_run`; it runs only if `TRACE` is in `allowed_methods`. `open-redirect-param` (redirect, medium, full): up to six GETs to `/login` (`[target.paths]` can change it, without a query) with a made-up `example.org` host in `next`, `redirect` and `return_to`, `VULNERABLE` only if a single `Location` resolves to exactly that host; a 404, 405 or 410 first answer stops after one request, and no 3xx at all is `not_run`. PUT, DELETE and PATCH are never sent. `--only` accepts the new categories `methods` and `redirect`, and the report schema lists them (an addition within `sentihelx.report/1`).
 - The demo target has the matching flaws (`SameSite=None` without `Secure`, `Allow: GET, TRACE, PUT`, a TRACE echo, an open redirect on `/login`), and `--fixed` the matching fixes.
@@ -48,4 +56,5 @@ First public release.
 - `scripts/demo_target.py`, a local server with deliberate flaws for trying the tool.
 - Binaries for Linux x86_64, macOS (arm64 and x86_64) and Windows x86_64 on the GitHub Releases page.
 
+[0.2.0]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.2.0
 [0.1.0]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.1.0
