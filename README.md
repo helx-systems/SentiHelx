@@ -157,6 +157,23 @@ sentihelx scan <url> --llm ollama:llama3.1:8b
 
 The model sees the redacted evidence of each finding, which comes from the target. The presets run the model in text-only mode with no tools. `--llm claude` sends that evidence to Claude through the Claude Code CLI; `ollama` keeps it on your machine.
 
+## Results: how often the LLM label is right
+
+Measured on 2026-12-19 with `sentihelx eval --llm claude --expected eval/holdout.toml` (Claude Code CLI 2.1.351, its default model, one run). The holdout is [`eval/holdout.toml`](eval/holdout.toml): 20 synthetic findings with the shapes the checks print, labeled by hand, 10 `confirmed` and 10 `likely_fp`. Positive class: `confirmed`. A `needs_review` counts as not confirmed. Prompt SHA-256 `9d10ef0c47bf0853ec59ab87274e3b59ff8d0da1795d12456e06e260f427873b`.
+
+| | Precision | 95% CI | Recall | 95% CI |
+|---|---|---|---|---|
+| LLM triage | 0.78 (7/9) | 0.40 to 0.97 | 0.70 (7/10) | 0.35 to 0.93 |
+| Baseline: every `VULNERABLE` is confirmed | 0.67 (8/12) | 0.35 to 0.90 | 0.80 (8/10) | 0.44 to 0.97 |
+
+Intervals are Clopper-Pearson. With 20 cases they overlap almost entirely, so this does not show that the LLM beats the baseline. Read it as: the LLM drops some false positives (2 kept, against 4 for the baseline) and misses about as many real issues. It left 1 finding as `needs_review`. The holdout is built so the baseline is wrong on 6 of 20; it is not a sample of real scans. A model or prompt change can move every figure, so compare only runs with the same prompt hash.
+
+### What SentiHelx does not do, next to related tools
+
+- [OWASP ZAP](https://www.zaproxy.org/)'s baseline scan crawls the site with its spider and reports what passive rules see on every page it found. SentiHelx does not crawl: it requests a fixed set of paths per check.
+- [nuclei](https://github.com/projectdiscovery/nuclei) runs YAML templates, with a community library that covers known CVEs, technologies and misconfigurations. SentiHelx has 12 built-in checks and no CVE or version-specific detection.
+- Neither replaces a pentest, and SentiHelx does not exploit, fuzz or test your application logic. What it adds is narrow: it scans only targets you declared as yours, pins the IP for the run, masks secrets in reports, can compare two runs, and can ask an LLM to label each finding.
+
 ## The 12 checks
 
 | Check | Category | Severity | Flags |
@@ -184,7 +201,7 @@ The model sees the redacted evidence of each finding, which comes from the targe
 - Redirects are never followed. The check evaluates the 3xx answer. `open-redirect-param` therefore does not see a redirect that follows a login by POST, and with no 3xx on `/login` (a single-page app, a WAF's 403, a 404) it is `not_run`, never `OK`. Set another path with `[target.paths]`.
 - `methods-trace-enabled` is `OK` only on a 405 or 501. A 403, a 404 or a 200 without the echo cannot tell whether TRACE is on, so it is `not_run`.
 - Each request times out after 5 seconds and reads at most 1 MiB of the body.
-- One target per run.
+- Several targets run one after another, never in parallel.
 - `--baseline` matches checks by id. A renamed check shows as new.
 - SARIF output is valid SARIF 2.1.0, but uploading it to GitHub Code Scanning has not been tested.
 
