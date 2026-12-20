@@ -583,7 +583,6 @@ impl<'a> Ctx<'a> {
                 shown.push('\n');
             }
             shown.push_str(&format!("{name}: {MASK}"));
-            log.authenticated = true;
         }
         log.request.push_str(&format!(
             "{} {}\n{}\n\n",
@@ -592,6 +591,8 @@ impl<'a> Ctx<'a> {
             shown
         ));
         let resp = fetch(&self.client, method, &url, &headers, credential.as_ref())?;
+        // Marked only once the target answered: a refused connection carried nothing.
+        log.authenticated |= credential.is_some();
         // The body of a page seen through a login can hold personal data and tokens nobody declared; the
         // checks that send the credential read only headers.
         let show_body = show_body && credential.is_none();
@@ -798,7 +799,18 @@ impl<'a> Ctx<'a> {
     fn cookie_flags(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
         let r = self.exec(log, &t.method, path_of(t)?, vec![])?;
         let lines: Vec<&str> = r.headers_named("set-cookie").collect();
-        Ok(cookie_verdict(&lines, self.origin.starts_with("https://")))
+        let mut verdict = cookie_verdict(&lines, self.origin.starts_with("https://"));
+        let cookie_credential = self
+            .target
+            .credential
+            .as_ref()
+            .is_some_and(|c| c.type_ == config::CredentialType::Cookie);
+        if lines.is_empty() && cookie_credential {
+            // The session cookie came from targets.toml: its flags were never seen being set.
+            verdict +=
+                " (the session cookie was supplied in targets.toml, so its flags were not checked)";
+        }
+        Ok(verdict)
     }
 
     fn security_headers(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
@@ -3888,6 +3900,30 @@ path_template = \"/r/{id}\"",
         }
 
         #[test]
+        fn a_cookie_credential_without_set_cookie_says_its_flags_were_not_checked() {
+            let value = format!("sid={CANARY}");
+            let (fx, _) = gated("cookie", value.clone());
+            let mut t = target_with(&fx, Some(credential(CredentialType::Cookie, None, &value)));
+            // `/admin` answers without Set-Cookie.
+            t.paths.insert("cookies-flags".into(), "/admin".into());
+            let f = scan(&fx, &t);
+            let cookies = by_id(&f, "cookies-flags");
+            assert!(cookies.authenticated);
+            assert!(
+                cookies.evidence.contains("its flags were not checked"),
+                "{}",
+                cookies.evidence
+            );
+            let (fx, _) = gated("authorization", format!("Bearer {CANARY}"));
+            let mut t = target_with(&fx, Some(bearer()));
+            t.paths.insert("cookies-flags".into(), "/admin".into());
+            let bearer_run = scan(&fx, &t);
+            assert!(!by_id(&bearer_run, "cookies-flags")
+                .evidence
+                .contains("its flags were not checked"));
+        }
+
+        #[test]
         fn each_type_travels_in_its_header_once() {
             for (c, header, expected) in [
                 (bearer(), "authorization", format!("Bearer {CANARY}")),
@@ -4186,6 +4222,20 @@ path_template = \"/r/{id}\"",
             off.enabled = false;
             t.paths.clear();
             assert!(!sends_credential(&t, &off));
+        }
+
+        #[test]
+        fn a_refused_connection_is_not_authenticated() {
+            let addr = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap();
+            let cat = catalog("security_headers", "GET", "path = \"/\"");
+            let mut t = target(format!("http://{addr}"), None);
+            t.credential = Some(bearer());
+            let f = run(&cat, &t, addr, NOW, &mut |_| {}).remove(0);
+            assert_ne!(f.status, Status::Ran);
+            assert!(!f.authenticated);
         }
 
         #[test]
