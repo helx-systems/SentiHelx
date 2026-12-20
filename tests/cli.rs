@@ -104,9 +104,15 @@ impl Env {
     }
 
     fn scan(&self, target: &str, extra: &[&str], envs: &[(&str, &str)]) -> Output {
+        self.scan_all_of(&[target], extra, envs)
+    }
+
+    /// `scan` with any number of positional URLs (none: `--all` goes in `extra`).
+    fn scan_all_of(&self, targets: &[&str], extra: &[&str], envs: &[(&str, &str)]) -> Output {
         let mut c = Command::new(env!("CARGO_BIN_EXE_sentihelx"));
         c.current_dir(self.dir.path())
-            .args(["scan", target])
+            .arg("scan")
+            .args(targets)
             .args(extra)
             .env_remove("SENTIHELX_LLM_CMD")
             .env_remove("SENTIHELX_LLM_KEY")
@@ -321,13 +327,13 @@ fn successful_run_with_cmd_llm() {
     );
     let stderr = err(&o);
     assert!(
-        stderr.contains("[1/9] headers-csp-script-unsafe... OK"),
+        stderr.contains("[1/13] headers-csp-script-unsafe... OK"),
         "{stderr}"
     );
     assert!(!stderr.contains("Warning: triage degraded"));
     assert_eq!(
         summary_line(&stderr),
-        "3 confirmed, 1 needs_review, 3 likely_fp, 2 NotRun"
+        "3 confirmed, 1 needs_review, 3 likely_fp, 6 NotRun"
     );
     // NotRun findings do not go to the LLM: their verdict is that of `not_sent_verdict` (needs_review, llm_unavailable).
     let report = std::fs::read_to_string(env.report()).unwrap();
@@ -339,8 +345,12 @@ fn successful_run_with_cmd_llm() {
         ("idor-second-identity", "needs_review"),
         ("legacy-probe-disabled", "needs_review"),
         ("cookies-flags", "likely_fp"),
+        ("cookies-samesite", "needs_review"),
         ("headers-security-basic", "confirmed"),
         ("exposed-files", "likely_fp"),
+        ("methods-allow-dangerous", "needs_review"),
+        ("methods-trace-enabled", "needs_review"),
+        ("open-redirect-param", "needs_review"),
     ] {
         let sec = section(&report, test_id);
         assert!(sec.contains(&format!("- ID: {test_id}#1\n")), "{sec}");
@@ -405,7 +415,7 @@ fn all_not_run_scan_never_invokes_the_llm() {
     );
     assert_eq!(
         summary_line(&err(&o)),
-        "0 confirmed, 0 needs_review, 0 likely_fp, 9 NotRun"
+        "0 confirmed, 0 needs_review, 0 likely_fp, 13 NotRun"
     );
 }
 
@@ -437,7 +447,7 @@ fn summary_counts_one_degraded_finding() {
     // cors-reflected-credentials is the Degraded one: it does not enter needs_review or likely_fp.
     assert_eq!(
         summary_line(&err(&o)),
-        "3 confirmed, 1 needs_review, 2 likely_fp, 2 NotRun, 1 Degraded"
+        "3 confirmed, 1 needs_review, 2 likely_fp, 6 NotRun, 1 Degraded"
     );
 }
 
@@ -450,7 +460,7 @@ fn summary_omits_zero_timed_out_and_degraded() {
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     let stderr = err(&o);
     let line = summary_line(&stderr);
-    assert_eq!(line, "0 confirmed, 7 needs_review, 0 likely_fp, 2 NotRun");
+    assert_eq!(line, "0 confirmed, 7 needs_review, 0 likely_fp, 6 NotRun");
     assert!(!line.contains("0 TimedOut"), "{line}");
     assert!(!line.contains("0 Degraded"), "{line}");
 }
@@ -463,10 +473,10 @@ fn scan_progress_line_ends_in_vulnerable_for_missing_csp() {
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     let line = err(&o)
         .lines()
-        .find(|l| l.starts_with("[1/9] headers-csp-script-unsafe..."))
+        .find(|l| l.starts_with("[1/13] headers-csp-script-unsafe..."))
         .map(str::to_owned)
         .expect("progress line missing");
-    assert_eq!(line, "[1/9] headers-csp-script-unsafe... VULNERABLE");
+    assert_eq!(line, "[1/13] headers-csp-script-unsafe... VULNERABLE");
 }
 
 /// Severity comes from the catalog: the LLM only labels, even if it answers confirmed or likely_fp to everything.
@@ -718,7 +728,7 @@ fn config_file_selects_llm_and_report_path() {
     );
     let o = env.scan(&env.url(), &["--yes", "--config", "sentihelx.toml"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
-    assert!(err(&o).contains("3 confirmed, 1 needs_review, 3 likely_fp, 2 NotRun"));
+    assert!(err(&o).contains("3 confirmed, 1 needs_review, 3 likely_fp, 6 NotRun"));
     let report = std::fs::read_to_string(env.dir.path().join("from-file.md")).unwrap();
     assert!(report.contains("llm"));
     assert!(!env.report().exists());
@@ -1389,7 +1399,7 @@ fn read_json(path: &Path) -> serde_json::Value {
     serde_json::from_str(&raw).unwrap_or_else(|e| panic!("invalid JSON ({e}): {raw}"))
 }
 
-const CATALOG_IDS: [&str; 9] = [
+const CATALOG_IDS: [&str; 13] = [
     "headers-csp-script-unsafe",
     "headers-csp-style-unsafe",
     "cors-reflected-credentials",
@@ -1397,8 +1407,12 @@ const CATALOG_IDS: [&str; 9] = [
     "idor-second-identity",
     "legacy-probe-disabled",
     "cookies-flags",
+    "cookies-samesite",
     "headers-security-basic",
     "exposed-files",
+    "methods-allow-dangerous",
+    "methods-trace-enabled",
+    "open-redirect-param",
 ];
 
 #[test]
@@ -1454,7 +1468,7 @@ fn report_dash_writes_the_json_report_to_stdout_and_creates_no_file() {
     assert_eq!(v["findings"].as_array().unwrap().len(), CATALOG_IDS.len());
     // Progress and summary still go out, on stderr.
     assert!(
-        err(&o).contains("[1/9] headers-csp-script-unsafe"),
+        err(&o).contains("[1/13] headers-csp-script-unsafe"),
         "{}",
         err(&o)
     );
@@ -1487,7 +1501,8 @@ fn scan_from_a_dir_without_catalog_toml_runs_the_embedded_catalog() {
         .filter(|id| *id != "legacy-probe-disabled")
         .collect();
     assert_eq!(ids, embedded);
-    // The shipped catalog has 8 checks and none disabled: with identities, all 8 run.
+    // The shipped catalog has 9 checks and none disabled. With identities all run but cookies-samesite: this
+    // target sets no cookie, so that one answers not_run.
     let ran = findings.iter().filter(|f| f["status"] == "ran").count();
     assert_eq!(ran, 8, "{}", err(&o));
 }
@@ -1529,7 +1544,17 @@ fn format_sarif_writes_report_sarif_with_only_vulnerable_results() {
         .iter()
         .map(|n| n["descriptor"]["id"].as_str().unwrap())
         .collect();
-    assert_eq!(notified, ["idor-second-identity", "legacy-probe-disabled"]);
+    assert_eq!(
+        notified,
+        [
+            "idor-second-identity",
+            "legacy-probe-disabled",
+            "cookies-samesite",
+            "methods-allow-dangerous",
+            "methods-trace-enabled",
+            "open-redirect-param"
+        ]
+    );
 }
 
 #[test]
@@ -1597,11 +1622,21 @@ fn explicit_format_md_equals_default() {
                 "
 ",
             );
-        s.split("/sentihelx-")
+        let s = s
+            .split("/sentihelx-")
             .enumerate()
             .map(|(i, p)| if i == 0 { p } else { &p[16..] })
             .collect::<Vec<_>>()
-            .join("/sentihelx-X")
+            .join("/sentihelx-X");
+        // The made-up host of open-redirect-param (16 characters before `.example.org`) is random too.
+        let parts: Vec<&str> = s.split(".example.org").collect();
+        let last = parts.len() - 1;
+        parts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| if i == last { p } else { &p[..p.len() - 16] })
+            .collect::<Vec<_>>()
+            .join("X.example.org")
     };
     let default = canon(std::fs::read_to_string(env.report()).unwrap());
     let o = env.scan(&env.url(), &["--yes", "--format", "md"], &[]);
@@ -1861,7 +1896,7 @@ fn baseline_fixed_is_classified_in_all_three_formats() {
 
     let o = bl_scan(&env, "json", "now.json", &["--baseline", base]);
     bl_ok(&o);
-    assert!(err(&o).contains("Baseline comparison: 2 fixed, 0 new, 0 persisting, 0 not comparable, 5 clean, 2 without a verdict in both runs"), "{}", err(&o));
+    assert!(err(&o).contains("Baseline comparison: 2 fixed, 0 new, 0 persisting, 0 not comparable, 5 clean, 6 without a verdict in both runs"), "{}", err(&o));
     let v = read_json(&env.dir.path().join("now.json"));
     assert_eq!(
         bl_classes(&v),
@@ -1874,7 +1909,7 @@ fn baseline_fixed_is_classified_in_all_three_formats() {
     assert_eq!(v["baseline"]["fingerprint"], v["target"]["fingerprint"]);
     assert_eq!(
         v["baseline"]["counts"],
-        serde_json::json!({"fixed": 2, "new": 0, "persisting": 0, "not_comparable": 0, "no_verdict": 2, "clean": 5})
+        serde_json::json!({"fixed": 2, "new": 0, "persisting": 0, "not_comparable": 0, "no_verdict": 6, "clean": 5})
     );
 
     bl_ok(&bl_scan(&env, "md", "now.md", &["--baseline", base]));
@@ -1883,7 +1918,7 @@ fn baseline_fixed_is_classified_in_all_three_formats() {
     let fixed = &cmp[cmp.find("### Fixed").expect(cmp)..];
     assert!(!cmp.contains("### Not comparable"), "{cmp}");
     assert!(
-        cmp.contains("- No verdict in either run (not listed): 2\n"),
+        cmp.contains("- No verdict in either run (not listed): 6\n"),
         "{cmp}"
     );
     assert!(
@@ -2208,7 +2243,7 @@ fn a_report_written_with_baseline_is_a_valid_baseline_for_a_third_run() {
     assert_eq!(v["baseline"]["counts"]["fixed"], 0, "{v}");
     assert_eq!(v["baseline"]["counts"]["new"], 0);
     assert_eq!(v["baseline"]["counts"]["clean"], 7);
-    assert_eq!(v["baseline"]["counts"]["no_verdict"], 2);
+    assert_eq!(v["baseline"]["counts"]["no_verdict"], 6);
 }
 
 #[test]
@@ -2915,9 +2950,73 @@ fn only_runs_exactly_the_named_categories() {
     assert_eq!(code(&o), 0, "{}", err(&o));
     assert_eq!(
         finding_ids(&env.dir.path().join("sentihelx-report.json")),
-        ["cors-reflected-credentials", "cookies-flags"]
+        [
+            "cors-reflected-credentials",
+            "cookies-flags",
+            "cookies-samesite"
+        ]
     );
     assert!(err(&o).contains("Scope: only cors, cookies"), "{}", err(&o));
+}
+
+/// A server that announces and echoes TRACE, and records the methods it received.
+fn trace_echo_server() -> (Server, Arc<std::sync::Mutex<Vec<String>>>) {
+    let methods = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = methods.clone();
+    let server = serve(move |req| {
+        let line = req.lines().next().unwrap_or_default();
+        log.lock()
+            .unwrap()
+            .push(line.split(' ').next().unwrap_or_default().to_string());
+        if line.starts_with("TRACE ") {
+            http("200 OK", "", req)
+        } else if line.starts_with("OPTIONS ") {
+            http(
+                "204 No Content",
+                "Allow: GET, HEAD, OPTIONS, TRACE, PUT\r\n",
+                "",
+            )
+        } else {
+            http("404 Not Found", "", "nothing")
+        }
+    });
+    (server, methods)
+}
+
+#[test]
+fn the_methods_category_sends_trace_only_when_the_target_allows_it_and_never_put() {
+    let (t, methods) = trace_echo_server();
+    let env = Env::new(t.port, false);
+    // Default `init`-style allowlist: the plan says TRACE will not run, and nothing but OPTIONS is sent.
+    let o = env.scan(&env.url(), &["--yes", "--only", "methods"], &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    let stderr = err(&o);
+    assert!(
+        stderr.contains("methods-trace-enabled (TRACE /) [not run: method not allowed]"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("[1/2] methods-allow-dangerous... VULNERABLE"),
+        "{stderr}"
+    );
+    assert_eq!(*methods.lock().unwrap(), ["OPTIONS"]);
+    // The owner opts in: one TRACE is sent, found echoing, and PUT (announced by Allow) is still never sent.
+    let p = env.dir.path().join("targets.toml");
+    let s = std::fs::read_to_string(&p).unwrap();
+    std::fs::write(
+        &p,
+        s.replace("\"OPTIONS\"]", "\"OPTIONS\", \"TRACE\", \"PUT\"]"),
+    )
+    .unwrap();
+    methods.lock().unwrap().clear();
+    let o = env.scan(&env.url(), &["--yes", "--only", "methods"], &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(
+        err(&o).contains("[2/2] methods-trace-enabled... VULNERABLE"),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(*methods.lock().unwrap(), ["OPTIONS", "TRACE"]);
 }
 
 #[test]
@@ -2950,8 +3049,12 @@ fn checks_lists_the_enabled_checks_on_stdout_with_their_categories() {
             ("auth-bypass-admin", "auth", "no"),
             ("idor-second-identity", "idor", "yes"),
             ("cookies-flags", "cookies", "no"),
+            ("cookies-samesite", "cookies", "no"),
             ("headers-security-basic", "headers", "no"),
             ("exposed-files", "exposure", "no"),
+            ("methods-allow-dangerous", "methods", "no"),
+            ("methods-trace-enabled", "methods", "no"),
+            ("open-redirect-param", "redirect", "no"),
         ]
     );
     assert!(!table.contains("legacy-probe-disabled"), "{table}");
@@ -3103,15 +3206,19 @@ fn dry_run_without_base_path_prints_the_plan_exactly_as_before() {
     assert_eq!(
         plan_checks(&err(&o)).replace("\r\n", "\n"),
         "Checks:\n\
-         \x20 [1/9] headers-csp-script-unsafe (GET /)\n\
-         \x20 [2/9] headers-csp-style-unsafe (GET /)\n\
-         \x20 [3/9] cors-reflected-credentials (OPTIONS /api/*)\n\
-         \x20 [4/9] auth-bypass-admin (GET /admin)\n\
-         \x20 [5/9] idor-second-identity (GET /api/resource/{id})\n\
-         \x20 [6/9] legacy-probe-disabled (GET /) [disabled]\n\
-         \x20 [7/9] cookies-flags (GET /)\n\
-         \x20 [8/9] headers-security-basic (GET /)\n\
-         \x20 [9/9] exposed-files (GET /)\n\
+         \x20 [1/13] headers-csp-script-unsafe (GET /)\n\
+         \x20 [2/13] headers-csp-style-unsafe (GET /)\n\
+         \x20 [3/13] cors-reflected-credentials (OPTIONS /api/*)\n\
+         \x20 [4/13] auth-bypass-admin (GET /admin)\n\
+         \x20 [5/13] idor-second-identity (GET /api/resource/{id})\n\
+         \x20 [6/13] legacy-probe-disabled (GET /) [disabled]\n\
+         \x20 [7/13] cookies-flags (GET /)\n\
+         \x20 [8/13] cookies-samesite (GET /)\n\
+         \x20 [9/13] headers-security-basic (GET /)\n\
+         \x20 [10/13] exposed-files (GET /)\n\
+         \x20 [11/13] methods-allow-dangerous (OPTIONS /)\n\
+         \x20 [12/13] methods-trace-enabled (TRACE /) [not run: method not allowed]\n\
+         \x20 [13/13] open-redirect-param (GET /login)\n\
          --dry-run: no request was sent.\n"
     );
 }
@@ -3127,13 +3234,13 @@ fn dry_run_with_base_path_prints_the_composed_paths_and_the_prefix() {
     let e = err(&o);
     assert!(e.contains("\nBase path: /app\n"), "{e}");
     for line in [
-        "[1/9] headers-csp-script-unsafe (GET /app/)",
-        "[3/9] cors-reflected-credentials (OPTIONS /app/api/*)",
-        "[4/9] auth-bypass-admin (GET /app/admin)",
-        "[5/9] idor-second-identity (GET /app/api/resource/{id})",
+        "[1/13] headers-csp-script-unsafe (GET /app/)",
+        "[3/13] cors-reflected-credentials (OPTIONS /app/api/*)",
+        "[4/13] auth-bypass-admin (GET /app/admin)",
+        "[5/13] idor-second-identity (GET /app/api/resource/{id})",
         // The override is shown below the prefix; the note keeps the catalog's own path.
-        "[7/9] cookies-flags (GET /app/c) [path override; catalog: /]",
-        "[9/9] exposed-files (GET /app/)",
+        "[7/13] cookies-flags (GET /app/c) [path override; catalog: /]",
+        "[10/13] exposed-files (GET /app/)",
     ] {
         assert!(e.contains(line), "{line}\n{e}");
     }
@@ -3186,14 +3293,25 @@ fn scan_with_base_path_sends_every_request_below_the_prefix() {
     let o = env.scan(&env.url(), &["--yes"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     let lines = request_lines(&t);
-    assert_eq!(lines.len(), 21, "{lines:?}");
+    assert_eq!(lines.len(), 24, "{lines:?}");
     assert!(
         lines
             .iter()
             .all(|l| l.split(' ').nth(1).is_some_and(|p| p.starts_with("/app/"))),
         "{lines:?}"
     );
-    assert!(lines.iter().all(|l| !l.contains("//")), "{lines:?}");
+    // Only the path: the open-redirect probe carries `https://` in its query on purpose.
+    assert!(
+        lines.iter().all(|l| !l
+            .split(' ')
+            .nth(1)
+            .unwrap()
+            .split('?')
+            .next()
+            .unwrap()
+            .contains("//")),
+        "{lines:?}"
+    );
 }
 
 #[test]
@@ -3264,4 +3382,725 @@ fn dry_run_shows_the_composed_idor_path_when_the_resource_id_is_safe() {
         "{}",
         err(&o)
     );
+}
+
+const CRED_CANARY: &str = "CRED-CANARY-5c1e9a7b";
+
+/// Appends a `[target.credential]` table to the target's entry (after the auth tables, which end the file).
+fn set_credential(env: &Env, table: &str) {
+    let p = env.dir.path().join("targets.toml");
+    let mut s = std::fs::read_to_string(&p).unwrap();
+    s.push_str(&format!("[target.credential]\n{table}\n"));
+    std::fs::write(p, s).unwrap();
+}
+
+#[test]
+fn an_expired_credential_exits_1_before_any_request_with_the_date_and_without_the_value() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    set_credential(
+        &env,
+        &format!(
+            "type = \"bearer\"\nvalue = \"{CRED_CANARY}\"\nexpires_at = \"2020-01-01T00:00:00Z\""
+        ),
+    );
+    for extra in [&["--yes"][..], &["--dry-run"][..]] {
+        let o = env.scan(&env.url(), extra, &[]);
+        assert_eq!(code(&o), 1, "{extra:?}: {}{}", out(&o), err(&o));
+        assert!(err(&o).contains("2020-01-01T00:00:00Z"), "{}", err(&o));
+        assert!(err(&o).contains("expired"), "{}", err(&o));
+        assert!(!err(&o).contains(CRED_CANARY), "{}", err(&o));
+        assert!(!out(&o).contains(CRED_CANARY), "{}", out(&o));
+        assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+    }
+    assert!(!env.report().exists());
+}
+
+#[test]
+fn an_invalid_credential_exits_1_before_any_request_without_echoing_it() {
+    for table in [
+        format!("type = \"header\"\nvalue = \"{CRED_CANARY}\""),
+        format!("type = \"bearer\"\nname = \"{CRED_CANARY}\"\nvalue = \"{CRED_CANARY}\""),
+        format!("type = \"header\"\nname = \"Host\"\nvalue = \"{CRED_CANARY}\""),
+        "type = \"bearer\"\nvalue = \"short\"".to_string(),
+        format!("type = \"{CRED_CANARY}\"\nvalue = \"{CRED_CANARY}\""),
+    ] {
+        let t = target_server();
+        let env = Env::new(t.port, false);
+        set_credential(&env, &table);
+        let o = env.scan(&env.url(), &["--dry-run"], &[]);
+        assert_eq!(code(&o), 1, "{table}: {}{}", out(&o), err(&o));
+        assert!(!err(&o).contains(CRED_CANARY), "{table}: {}", err(&o));
+        assert_eq!(t.hits.load(Ordering::SeqCst), 0, "{table}");
+    }
+}
+
+const PRIVATE_BODY: &str = "PRIVATE-BODY-8d41c0";
+
+/// A target that answers only behind `Authorization: Bearer <CRED_CANARY>`, and reflects the credential in a
+/// header, a cookie name and the page body when it gets it.
+fn login_wall_server() -> Server {
+    serve(|req| {
+        let line = req.lines().next().unwrap_or_default();
+        let logged_in = req
+            .lines()
+            .any(|l| l == format!("authorization: Bearer {CRED_CANARY}"));
+        if !logged_in {
+            return http("401 Unauthorized", "", "login required");
+        }
+        let reflect =
+            format!("X-Reflect: {CRED_CANARY}\r\nSet-Cookie: {CRED_CANARY}=1; HttpOnly\r\n");
+        if line.starts_with("GET / ") {
+            http(
+                "200 OK",
+                &format!("Content-Security-Policy: default-src 'self'\r\n{reflect}"),
+                &format!("dashboard {CRED_CANARY} {PRIVATE_BODY}"),
+            )
+        } else if line.starts_with("OPTIONS ") {
+            http("204 No Content", &reflect, "")
+        } else {
+            http("404 Not Found", "", "nothing")
+        }
+    })
+}
+
+#[test]
+fn a_target_credential_reaches_only_its_checks_and_never_the_output() {
+    let t = login_wall_server();
+    let env = Env::new(t.port, false);
+    set_credential(
+        &env,
+        &format!("type = \"bearer\"\nvalue = \"{CRED_CANARY}\""),
+    );
+    let mut surfaces = Vec::new();
+    for fmt in ["json", "md", "sarif"] {
+        t.seen.lock().unwrap().clear();
+        let o = env.scan(
+            &env.url(),
+            &["--yes", "--profile", "full", "--format", fmt],
+            &[],
+        );
+        assert_eq!(code(&o), 0, "{fmt}: {}{}", out(&o), err(&o));
+        let seen = t.seen.lock().unwrap().clone();
+        let carried = seen
+            .iter()
+            .filter(|r| r.contains(&format!("authorization: Bearer {CRED_CANARY}")))
+            .count();
+        assert_eq!((seen.len(), carried), (29, 8), "{fmt}");
+        surfaces.push(out(&o));
+        surfaces.push(err(&o));
+        for entry in std::fs::read_dir(env.dir.path()).unwrap().flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("sentihelx-report")
+            {
+                surfaces.push(std::fs::read_to_string(entry.path()).unwrap());
+            }
+        }
+    }
+    for text in &surfaces {
+        assert!(!text.contains(CRED_CANARY), "{text}");
+        assert!(!text.contains(PRIVATE_BODY), "{text}");
+    }
+    let report = read_json(&env.dir.path().join("sentihelx-report.json"));
+    let authenticated: Vec<&str> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["authenticated"] == true)
+        .map(|f| f["test_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        authenticated,
+        [
+            "headers-csp-script-unsafe",
+            "headers-csp-style-unsafe",
+            "cors-reflected-credentials",
+            "cookies-flags",
+            "cookies-samesite",
+            "headers-security-basic"
+        ]
+    );
+    let md = std::fs::read_to_string(env.report()).unwrap();
+    assert_eq!(md.matches("[auth]").count(), 6, "{md}");
+}
+
+#[test]
+fn dry_run_shows_the_credential_kind_and_which_checks_send_it_and_never_the_value() {
+    for (table, shown) in [
+        (
+            format!("type = \"bearer\"\nvalue = \"{CRED_CANARY}\""),
+            "Credential: bearer, sent by 6 of 13 checks\n",
+        ),
+        (
+            format!("type = \"header\"\nname = \"X-Api-Key\"\nvalue = \"{CRED_CANARY}\""),
+            "Credential: header X-Api-Key, sent by 6 of 13 checks\n",
+        ),
+        (
+            format!("type = \"cookie\"\nvalue = \"sid={CRED_CANARY}\""),
+            "Credential: cookie, sent by 6 of 13 checks\n",
+        ),
+    ] {
+        let t = target_server();
+        let env = Env::new(t.port, false);
+        set_credential(&env, &table);
+        let o = env.scan(&env.url(), &["--dry-run", "--profile", "full"], &[]);
+        assert_eq!(code(&o), 0, "{table}: {}", err(&o));
+        assert!(err(&o).contains(shown), "{table}: {}", err(&o));
+        assert!(!err(&o).contains(CRED_CANARY), "{table}: {}", err(&o));
+        assert!(!out(&o).contains(CRED_CANARY), "{table}: {}", out(&o));
+        let stderr = err(&o);
+        let marked: Vec<&str> = plan_checks(&stderr)
+            .lines()
+            .filter(|l| l.ends_with(" [auth]"))
+            .map(|l| l.split_whitespace().nth(1).unwrap())
+            .collect();
+        assert_eq!(
+            marked,
+            [
+                "headers-csp-script-unsafe",
+                "headers-csp-style-unsafe",
+                "cors-reflected-credentials",
+                "cookies-flags",
+                "cookies-samesite",
+                "headers-security-basic"
+            ],
+            "{}",
+            err(&o)
+        );
+        assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn dry_run_counts_only_the_checks_that_pass_the_filter_and_has_no_credential_line_without_one() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    set_credential(
+        &env,
+        &format!("type = \"bearer\"\nvalue = \"{CRED_CANARY}\""),
+    );
+    let o = env.scan(&env.url(), &["--dry-run", "--only", "cors"], &[]);
+    assert!(
+        err(&o).contains("Credential: bearer, sent by 1 of 1 checks\n"),
+        "{}",
+        err(&o)
+    );
+    let o = env.scan(&env.url(), &["--dry-run", "--only", "auth"], &[]);
+    assert!(
+        err(&o).contains("Credential: bearer, sent by 0 of 1 checks"),
+        "{}",
+        err(&o)
+    );
+    assert!(!err(&o).contains(" [auth]"), "{}", err(&o));
+
+    let env = Env::new(t.port, false);
+    let o = env.scan(&env.url(), &["--dry-run", "--profile", "full"], &[]);
+    assert!(!err(&o).contains("Credential:"), "{}", err(&o));
+    assert!(!err(&o).contains("[auth]"), "{}", err(&o));
+}
+
+// Several targets in one run (issue #1).
+
+fn url_of(s: &Server) -> String {
+    format!("http://127.0.0.1:{}", s.port)
+}
+
+fn hits(s: &Server) -> usize {
+    s.hits.load(Ordering::SeqCst)
+}
+
+fn entry(s: &Server) -> String {
+    format!(
+        "[[target]]\nurl = \"{}\"\nowner = true\nallow_private = true\nallowed_methods = [\"GET\", \"OPTIONS\"]\n",
+        url_of(s)
+    )
+}
+
+/// An `Env` whose targets.toml lists every server, in the order given.
+fn batch_env(servers: &[&Server]) -> Env {
+    let env = Env::new(servers[0].port, false);
+    let body: String = servers.iter().map(|s| entry(s)).collect();
+    std::fs::write(env.dir.path().join("targets.toml"), body).unwrap();
+    env
+}
+
+/// File names in the working directory that a scan wrote (reports start with `sentihelx-report`).
+fn reports_in(env: &Env) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(env.dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with("sentihelx-report"))
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_dry_run_of_several_urls_prints_one_plan_per_target_in_order_and_sends_nothing() {
+    let (a, b) = (target_server(), target_server());
+    let env = batch_env(&[&a, &b]);
+    // Given in the reverse of the file order: the order of the command line wins.
+    let o = env.scan_all_of(&[&url_of(&b), &url_of(&a)], &["--dry-run"], &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    let e = err(&o);
+    let first = e
+        .find(&format!("target 1/2: {}\n", url_of(&b)))
+        .unwrap_or_else(|| panic!("{e}"));
+    let second = e
+        .find(&format!("target 2/2: {}\n", url_of(&a)))
+        .unwrap_or_else(|| panic!("{e}"));
+    assert!(first < second, "{e}");
+    assert_eq!(e.matches("\nTarget: ").count(), 2, "{e}");
+    assert_eq!(
+        e.matches("--dry-run: no request was sent.").count(),
+        1,
+        "{e}"
+    );
+    assert_eq!(hits(&a) + hits(&b), 0);
+    assert!(reports_in(&env).is_empty());
+}
+
+#[test]
+fn an_unlisted_url_anywhere_in_the_batch_stops_everything_before_any_request() {
+    let (a, b, u) = (target_server(), target_server(), target_server());
+    let env = batch_env(&[&a, &b]);
+    let before = std::fs::read_to_string(env.dir.path().join("targets.toml")).unwrap();
+    let (ua, ub, uu) = (url_of(&a), url_of(&b), url_of(&u));
+    for order in [[&uu, &ua, &ub], [&ua, &uu, &ub], [&ua, &ub, &uu]] {
+        let o = env.scan_all_of(&order.map(String::as_str), &["--yes"], &[]);
+        assert_eq!(code(&o), 1, "{order:?}: {}", err(&o));
+        assert!(
+            err(&o).contains(&format!("{uu} is not in targets.toml.")),
+            "{}",
+            err(&o)
+        );
+        assert!(err(&o).contains("No request was sent"), "{}", err(&o));
+        assert_eq!(hits(&a) + hits(&b) + hits(&u), 0, "{order:?}");
+        assert!(reports_in(&env).is_empty(), "{order:?}");
+        // Several targets never offer to add one, and `--yes` never edits the allowlist.
+        assert_eq!(
+            std::fs::read_to_string(env.dir.path().join("targets.toml")).unwrap(),
+            before
+        );
+    }
+}
+
+#[test]
+fn a_url_given_twice_exits_1_without_requests_even_if_spelled_differently() {
+    let (a, b) = (target_server(), target_server());
+    let env = batch_env(&[&a, &b]);
+    let spelled = format!("HTTP://127.0.0.1:{}/", a.port);
+    let o = env.scan_all_of(&[&url_of(&a), &url_of(&b), &spelled], &["--yes"], &[]);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(err(&o).contains("is given more than once"), "{}", err(&o));
+    assert_eq!(hits(&a) + hits(&b), 0);
+    assert!(reports_in(&env).is_empty());
+}
+
+#[test]
+fn report_dash_and_baseline_are_refused_with_several_targets_but_not_with_one() {
+    let (a, b) = (target_server(), target_server());
+    let env = batch_env(&[&a, &b]);
+    let two = [url_of(&a), url_of(&b)];
+    let two = [two[0].as_str(), two[1].as_str()];
+    let o = env.scan_all_of(&two, &["--yes", "--report", "-"], &[]);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(
+        err(&o).contains("--report - cannot hold several reports"),
+        "{}",
+        err(&o)
+    );
+    // The same through the environment, and with --dry-run: the refusal comes first.
+    let o = env.scan_all_of(&two, &["--dry-run"], &[("SENTIHELX_REPORT", "-")]);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(
+        err(&o).contains("--report - cannot hold several reports"),
+        "{}",
+        err(&o)
+    );
+    let base = env.dir.path().join("before.json");
+    let o = env.scan_all_of(&two, &["--yes", "--baseline", base.to_str().unwrap()], &[]);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(
+        err(&o).contains("--baseline compares one target"),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(hits(&a) + hits(&b), 0);
+    assert!(reports_in(&env).is_empty());
+    // One target: both still work (the baseline is the report of the first run).
+    let o = env.scan(
+        &url_of(&a),
+        &["--yes", "--report", "-", "--format", "json"],
+        &[],
+    );
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(out(&o).contains("sentihelx.report/1"), "{}", out(&o));
+    std::fs::write(&base, out(&o)).unwrap();
+    let o = env.scan(
+        &url_of(&a),
+        &["--yes", "--baseline", base.to_str().unwrap()],
+        &[],
+    );
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(err(&o).contains("Baseline: "), "{}", err(&o));
+}
+
+#[test]
+fn all_plans_every_listed_target_in_file_order() {
+    let (a, b, c) = (target_server(), target_server(), target_server());
+    let env = batch_env(&[&b, &c, &a]);
+    let o = env.scan_all_of(&[], &["--all", "--dry-run"], &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    let e = err(&o);
+    let at = |n: usize, s: &Server| {
+        e.find(&format!("target {n}/3: {}\n", url_of(s)))
+            .unwrap_or_else(|| panic!("{e}"))
+    };
+    assert!(at(1, &b) < at(2, &c) && at(2, &c) < at(3, &a), "{e}");
+    assert_eq!(hits(&a) + hits(&b) + hits(&c), 0);
+}
+
+#[test]
+fn all_with_an_empty_or_missing_targets_file_exits_1() {
+    let env = Env::new(1, false);
+    std::fs::write(env.dir.path().join("targets.toml"), "").unwrap();
+    let o = env.scan_all_of(&[], &["--all", "--yes"], &[]);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(
+        err(&o).contains("--all: targets.toml lists no targets"),
+        "{}",
+        err(&o)
+    );
+    std::fs::remove_file(env.dir.path().join("targets.toml")).unwrap();
+    let o = env.scan_all_of(&[], &["--all", "--yes"], &[]);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(
+        err(&o).contains("--all: targets.toml lists no targets"),
+        "{}",
+        err(&o)
+    );
+}
+
+#[test]
+fn all_conflicts_with_a_url_and_with_target() {
+    let a = target_server();
+    let env = batch_env(&[&a]);
+    for (urls, extra) in [
+        (vec![url_of(&a)], vec!["--all"]),
+        (vec![], vec!["--all", "--target", "http://127.0.0.1:1"]),
+    ] {
+        let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
+        let o = env.scan_all_of(&urls, &extra, &[]);
+        assert_eq!(code(&o), 2, "{extra:?}: {}", err(&o));
+        assert!(err(&o).contains("cannot be used with"), "{}", err(&o));
+    }
+    assert_eq!(hits(&a), 0);
+}
+
+#[test]
+fn an_expired_credential_in_one_target_stops_the_batch_before_any_request() {
+    let (a, b) = (target_server(), target_server());
+    let env = batch_env(&[&a, &b]);
+    // `[target.credential]` belongs to the last `[[target]]`: b.
+    let p = env.dir.path().join("targets.toml");
+    let mut s = std::fs::read_to_string(&p).unwrap();
+    s.push_str(&format!(
+        "[target.credential]\ntype = \"bearer\"\nvalue = \"{CRED_CANARY}\"\nexpires_at = \"2020-01-01T00:00:00Z\"\n"
+    ));
+    std::fs::write(&p, s).unwrap();
+    let o = env.scan_all_of(&[], &["--all", "--yes"], &[]);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(
+        err(&o).contains(&format!("{}: ", url_of(&b))),
+        "{}",
+        err(&o)
+    );
+    assert!(err(&o).contains("expired"), "{}", err(&o));
+    assert!(!err(&o).contains(CRED_CANARY), "{}", err(&o));
+    assert_eq!(hits(&a) + hits(&b), 0);
+    assert!(reports_in(&env).is_empty());
+}
+
+#[test]
+fn several_targets_without_a_terminal_and_without_yes_ask_once_and_send_nothing() {
+    let (a, b) = (target_server(), target_server());
+    let env = batch_env(&[&a, &b]);
+    let o = env.scan_all_of(&[], &["--all"], &[]);
+    assert_eq!(code(&o), 2, "{}", err(&o));
+    // Both plans came first, then the single refusal.
+    assert_eq!(err(&o).matches("\nTarget: ").count(), 2, "{}", err(&o));
+    assert_eq!(
+        err(&o).matches("no interactive terminal").count(),
+        1,
+        "{}",
+        err(&o)
+    );
+    assert_eq!(hits(&a) + hits(&b), 0);
+}
+
+/// Findings at medium or above (no CSP): `--fail-on medium` exits 4.
+fn no_csp_server() -> Server {
+    serve(|req| {
+        let line = req.lines().next().unwrap_or_default();
+        if line.starts_with("GET / ") {
+            http(
+                "200 OK",
+                "X-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nX-Frame-Options: DENY\r\n",
+                "no csp",
+            )
+        } else if line.starts_with("OPTIONS ") {
+            http("204 No Content", "", "")
+        } else if line.starts_with("GET /admin ") {
+            http("403 Forbidden", "", "no")
+        } else {
+            http("404 Not Found", "", "nothing")
+        }
+    })
+}
+
+/// Every `GET /` is rate limited: the scan is incomplete, `--fail-on medium` exits 5.
+fn rate_limited_server() -> Server {
+    serve(|req| {
+        let line = req.lines().next().unwrap_or_default();
+        if line.starts_with("GET / ") {
+            http("429 Too Many Requests", "", "rate limit")
+        } else if line.starts_with("OPTIONS ") {
+            http("204 No Content", "", "")
+        } else if line.starts_with("GET /admin ") {
+            http("403 Forbidden", "", "no")
+        } else {
+            http("404 Not Found", "", "nothing")
+        }
+    })
+}
+
+/// Clean for `--fail-on medium`.
+fn clean_server() -> Server {
+    serve(|req| {
+        let line = req.lines().next().unwrap_or_default();
+        if line.starts_with("GET / ") {
+            http(
+                "200 OK",
+                "Content-Security-Policy: default-src 'self'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nX-Frame-Options: DENY\r\n",
+                "ok",
+            )
+        } else if line.starts_with("OPTIONS ") {
+            http("204 No Content", "", "")
+        } else if line.starts_with("GET /admin ") {
+            http("403 Forbidden", "", "no")
+        } else {
+            http("404 Not Found", "", "nothing")
+        }
+    })
+}
+
+/// Name of the report that a batch writes for the fixture `s`, with the default stem and `--format json`.
+fn json_report_of(env: &Env, s: &Server) -> PathBuf {
+    env.dir
+        .path()
+        .join(format!("sentihelx-report-127.0.0.1-{}.json", s.port))
+}
+
+#[test]
+fn a_batch_scans_each_target_and_writes_one_report_per_target() {
+    let (a, b, reference) = (target_server(), target_server(), target_server());
+    let env = batch_env(&[&a, &b]);
+    let o = env.scan_all_of(
+        &[&url_of(&a), &url_of(&b)],
+        &["--yes", "--format", "json"],
+        &[],
+    );
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    // The same scan of one target is the number of requests that each target of the batch must get.
+    let solo = Env::new(reference.port, false);
+    assert_eq!(
+        code(&solo.scan(&solo.url(), &["--yes", "--format", "json"], &[])),
+        0
+    );
+    assert!(hits(&reference) > 0);
+    assert_eq!((hits(&a), hits(&b)), (hits(&reference), hits(&reference)));
+    // One file per target, named after it, and each one holds its own target.
+    // reports_in sorts by name and the ports are not ordered: sort the expectation too.
+    let mut expected = [
+        format!("sentihelx-report-127.0.0.1-{}.json", a.port),
+        format!("sentihelx-report-127.0.0.1-{}.json", b.port),
+    ];
+    expected.sort();
+    assert_eq!(reports_in(&env), expected);
+    for s in [&a, &b] {
+        let report = read_json(&json_report_of(&env, s));
+        assert_eq!(report["target"]["url"], url_of(s));
+    }
+    // Both plans, one confirmation (there is no terminal and --yes stands for it), then a summary line each.
+    let e = err(&o);
+    assert_eq!(e.matches("Running 13 check(s)...").count(), 2, "{e}");
+    assert!(e.contains("Summary of 2 targets:"), "{e}");
+    for s in [&a, &b] {
+        assert!(
+            e.contains(&format!(
+                "  {}  {}  exit 0\n",
+                url_of(s),
+                json_report_of(&env, s)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+            )),
+            "{e}"
+        );
+    }
+}
+
+#[test]
+fn all_runs_the_targets_in_file_order_one_at_a_time() {
+    let (a, b, c) = (target_server(), target_server(), target_server());
+    let env = batch_env(&[&c, &a, &b]);
+    let o = env.scan_all_of(&[], &["--all", "--yes"], &[]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    let e = err(&o);
+    let mut at = 0;
+    for (i, s) in [&c, &a, &b].iter().enumerate() {
+        let header = format!("target {}/3: {}\nRunning", i + 1, url_of(s));
+        // Each header comes after the progress of the one before: nothing runs in parallel or out of order.
+        let found = e[at..]
+            .find(&header)
+            .unwrap_or_else(|| panic!("{header}: {e}"));
+        at += found + header.len();
+        assert!(hits(s) > 0);
+    }
+    assert!(e[at..].contains("[13/13]"), "{e}");
+    assert_eq!(reports_in(&env).len(), 3);
+}
+
+#[test]
+fn all_with_a_single_listed_target_behaves_like_a_plain_scan() {
+    let a = target_server();
+    let env = batch_env(&[&a]);
+    let o = env.scan_all_of(&[], &["--all", "--yes"], &[]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    assert_eq!(reports_in(&env), ["sentihelx-report.md"]);
+    assert!(!err(&o).contains("Summary of"), "{}", err(&o));
+}
+
+#[test]
+fn the_batch_exit_is_5_if_any_target_is_incomplete_then_4_for_findings_then_0() {
+    let (limited, findings, clean) = (rate_limited_server(), no_csp_server(), clean_server());
+    let env = batch_env(&[&limited, &findings, &clean]);
+    let (ul, uf, uc) = (url_of(&limited), url_of(&findings), url_of(&clean));
+    let run = |urls: &[&str]| {
+        let o = env.scan_all_of(urls, &["--yes", "--fail-on", "medium"], &[]);
+        (code(&o), err(&o))
+    };
+    // 5 beats 4 whichever comes first, and every target still runs and writes its report.
+    for order in [[&ul, &uf, &uc], [&uc, &uf, &ul], [&uf, &ul, &uc]] {
+        let (c, e) = run(&order.map(String::as_str));
+        assert_eq!(c, 5, "{order:?}: {e}");
+        assert!(
+            e.contains("2 of 3 targets failed the --fail-on gate"),
+            "{e}"
+        );
+        assert!(
+            e.contains("exit 4: findings found with severity >= medium"),
+            "{e}"
+        );
+        assert!(e.contains("exit 5: scan incomplete"), "{e}");
+        assert!(e.contains("exit 0\n"), "{e}");
+    }
+    assert!(hits(&clean) > 0 && hits(&findings) > 0 && hits(&limited) > 0);
+    let (c, e) = run(&[&uf, &uc]);
+    assert_eq!(c, 4, "{e}");
+    assert!(e.contains("1 of 2 targets failed"), "{e}");
+    let (c, e) = run(&[&uc]);
+    assert_eq!(c, 0, "{e}");
+    // The same two targets without --fail-on do not fail.
+    let o = env.scan_all_of(&[&uf, &ul, &uc], &["--yes"], &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+}
+
+#[test]
+fn an_error_of_the_run_stops_the_batch_keeps_the_reports_written_and_names_the_rest() {
+    let (a, b, c) = (clean_server(), clean_server(), clean_server());
+    let env = batch_env(&[&a, &b, &c]);
+    // The report of the second target cannot be written: its name is taken by a directory.
+    let taken = json_report_of(&env, &b);
+    std::fs::create_dir(&taken).unwrap();
+    let o = env.scan_all_of(&[], &["--all", "--yes", "--format", "json"], &[]);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    let e = err(&o);
+    assert!(json_report_of(&env, &a).is_file());
+    assert!(!json_report_of(&env, &c).exists());
+    assert!(hits(&a) > 0 && hits(&b) > 0, "{e}");
+    assert_eq!(hits(&c), 0, "the batch went on after the error: {e}");
+    assert_eq!(e.matches("Running 13 check(s)...").count(), 2, "{e}");
+    assert!(
+        e.contains(&format!("  {}  no report  exit 1: ", url_of(&b))),
+        "{e}"
+    );
+    assert!(e.contains(&format!("  {}  not run\n", url_of(&c))), "{e}");
+    assert!(
+        e.contains(&format!(
+            "  {}  {}  exit 0\n",
+            url_of(&a),
+            json_report_of(&env, &a)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+        )),
+        "{e}"
+    );
+}
+
+#[test]
+fn targets_with_the_same_report_name_stop_the_batch_before_any_request() {
+    let live = target_server();
+    let env = batch_env(&[&live]);
+    let p = env.dir.path().join("targets.toml");
+    let s = std::fs::read_to_string(&p).unwrap();
+    // Same slug, three ways: the scheme, a host that spells the port, a host that spells the base_path.
+    for (first, second, base) in [
+        ("http://h.test", "https://h.test", ""),
+        ("http://h.test:8080", "http://h.test-8080", ""),
+        (
+            "http://h.test-a-b",
+            "http://h.test",
+            "base_path = \"/a-b\"\n",
+        ),
+    ] {
+        let both = format!(
+            "{s}[[target]]\nurl = \"{first}\"\nowner = true\n[[target]]\nurl = \"{second}\"\nowner = true\n{base}"
+        );
+        std::fs::write(&p, &both).unwrap();
+        // The live target comes first: it must not be scanned either.
+        let o = env.scan_all_of(&[], &["--all", "--yes"], &[]);
+        assert_eq!(code(&o), 1, "{first} {second}: {}", err(&o));
+        assert!(
+            err(&o).contains("would write the same report file"),
+            "{first} {second}: {}",
+            err(&o)
+        );
+        assert_eq!(hits(&live), 0, "{first} {second}");
+        assert!(reports_in(&env).is_empty());
+    }
+}
+
+#[test]
+fn a_custom_report_path_gets_the_slug_before_its_extension() {
+    let (a, b) = (target_server(), target_server());
+    let env = batch_env(&[&a, &b]);
+    std::fs::create_dir(env.dir.path().join("out")).unwrap();
+    let o = env.scan_all_of(&[], &["--all", "--yes", "--report", "out/r.md"], &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    for s in [&a, &b] {
+        assert!(
+            env.dir
+                .path()
+                .join(format!("out/r-127.0.0.1-{}.md", s.port))
+                .is_file(),
+            "{}",
+            err(&o)
+        );
+    }
+    assert!(reports_in(&env).is_empty());
 }

@@ -174,6 +174,7 @@ fn synthetic_finding(e: &Entry, order: usize) -> Finding {
         evidence: e.evidence.clone(),
         fix: None,
         reference: None,
+        authenticated: false,
     }
 }
 
@@ -370,6 +371,37 @@ mod tests {
         s
     }
 
+    #[test]
+    fn published_holdout_loads_names_real_checks_and_matches_the_readme_baseline() {
+        let f = load(include_str!("../eval/holdout.toml")).unwrap();
+        assert!(f.calibration.is_empty());
+        let catalog = crate::config::load_catalog(crate::config::DEFAULT_CATALOG).unwrap();
+        for e in &f.holdout {
+            assert!(
+                catalog.tests.iter().any(|t| t.id == e.test_id),
+                "{}: unknown test_id {}",
+                e.id,
+                e.test_id
+            );
+        }
+        // README "Results": baseline TP=8 FP=4 FN=2 TN=6.
+        let count = |truth: Truth, flagged: bool| {
+            f.holdout
+                .iter()
+                .filter(|e| e.truth == truth && baseline_confirmed(e) == flagged)
+                .count()
+        };
+        assert_eq!(
+            [
+                count(Truth::Confirmed, true),
+                count(Truth::LikelyFp, true),
+                count(Truth::Confirmed, false),
+                count(Truth::LikelyFp, false)
+            ],
+            [8, 4, 2, 6]
+        );
+    }
+
     fn msg(r: Result<Fixture, EvalError>) -> String {
         r.expect_err("should have aborted").to_string()
     }
@@ -522,6 +554,7 @@ mod tests {
             evidence: String::new(),
             fix: None,
             reference: None,
+            authenticated: false,
         };
         let rows = [row("a"), row("a"), row("b"), row("no-criterion")];
         let crit = |ca: &str| {

@@ -64,9 +64,9 @@ A unit test in `src/report.rs` fixes the keys listed below. It fails if one is r
 |---|---|---|
 | `id` | string | `<test_id>#<n>`, unique inside the report. |
 | `test_id` | string | The check id, for example `cookies-flags`. |
-| `category` | string | `headers`, `cors`, `auth`, `idor`, `cookies` or `exposure`. |
+| `category` | string | `headers`, `cors`, `auth`, `idor`, `cookies`, `exposure`, `methods` or `redirect`. |
 | `severity` | string | `low`, `medium`, `high` or `critical`. Fixed by the catalog; the LLM never changes it. |
-| `status` | string | `ran`, `not_run`, `timed_out` or `degraded`. `degraded` means the target answered 429. |
+| `status` | string | `ran`, `not_run`, `timed_out` or `degraded`. `degraded` means the target answered 429, or answered 401 to a request that carried `[target.credential]`. |
 | `status_reason` | string or null | Why the check did not complete. `null` when `status` is `ran`. |
 | `vulnerable` | boolean | `true` only if the check ran and its verdict starts with `VULNERABLE`. A check with `status` other than `ran` is never `vulnerable` and never clean: it has no verdict. |
 | `verdict` | string | The check's own result text. For a check that ran it starts with `VULNERABLE` or `OK`, and may carry notes after ` | `. Empty if the check did not run. |
@@ -76,6 +76,7 @@ A unit test in `src/report.rs` fixes the keys listed below. It fails if one is r
 | `fix` | string or null | Suggested fix from the catalog. |
 | `reference` | string or null | Link from the catalog. |
 | `cwe` | string or null | `CWE-<number>` from the catalog. |
+| `authenticated` | boolean, only when `true` | Present, and `true`, when a request of the check carried `[target.credential]`: the verdict is about what a logged-in client sees. Absent otherwise. |
 
 The report holds no raw request or response. `verdict`, `status_reason` and `rationale` can still contain text from the target: treat them as untrusted.
 
@@ -93,7 +94,7 @@ See [Baseline](cli.md#baseline) for what each class means.
 
 ## SARIF
 
-`--format sarif` writes SARIF 2.1.0 for tools that read it. There is one rule per check (`ruleId` is the `test_id`). `results` holds only the `VULNERABLE` findings: `critical` and `high` map to `error`, `medium` to `warning`, `low` to `note`. Checks that did not run, timed out or got a 429 appear under `invocations[0].toolExecutionNotifications`. With `--baseline`, each result has `baselineState` set to `new` or `unchanged`; fixed checks have no result.
+`--format sarif` writes SARIF 2.1.0 for tools that read it. There is one rule per check (`ruleId` is the `test_id`). `results` holds only the `VULNERABLE` findings: `critical` and `high` map to `error`, `medium` to `warning`, `low` to `note`. A result of a check that sent `[target.credential]` has `properties.authenticated` set to `true`. Checks that did not run, timed out or got a 429 appear under `invocations[0].toolExecutionNotifications`. With `--baseline`, each result has `baselineState` set to `new` or `unchanged`; fixed checks have no result.
 
 A URL scanner has no source file, so each result's location is the target URL, without credentials. SARIF that GitHub Code Scanning accepts usually needs a path inside the repository. The file is valid SARIF, but uploading it to Code Scanning has not been tested and may need the location replaced.
 
@@ -102,6 +103,7 @@ A URL scanner has no source file, so each result's location is the target URL, w
 Every format masks these before writing:
 
 - JSON, form and URL values under sensitive keys (`token`, `password`, `session`, `code` and similar), `Bearer` and `Basic` credentials, JWTs, `AKIA` and `ASIA` access keys, and `PRIVATE KEY` blocks.
+- Tokens with a known prefix, masked whole: GitHub (`ghp_`, `gho_`, `ghu_`, `ghr_`, `ghs_`, `github_pat_`), GitLab (`glpat-`), Slack (`xoxb-`, `xoxp-`, `xapp-`), Stripe (`sk_live_`, `rk_live_`, `sk_test_`, `rk_test_`, `sk_org_live_`, `sk_org_test_`) and Anthropic (`sk-ant-`). A token is the prefix followed by a minimum number of letters, digits and the separators that vendor uses (`_`, `-` or `.`); a shorter run is left alone. The minimums are conservative floors, not the vendors' formats. Prefixes are case-sensitive, and a prefix glued to a preceding letter or digit does not match. Other prefixes, such as `npm_` or `sk-proj-`, are not recognized.
 - Every credential declared in `targets.toml`, in plain form, percent-encoded and with JSON escapes (`\"`, `\/`). Base64-encoded copies are not searched.
 - In `Set-Cookie`, only the cookie name and the flags (`Secure`, `HttpOnly`, `SameSite`, `Max-Age`, `Priority`, `Partitioned`) stay readable. The value, `Path`, `Domain` and `Expires` become `[REDACTED]`.
 - Terminal control characters from the target.

@@ -279,6 +279,7 @@ mod tests {
             evidence: String::new(),
             fix: None,
             reference: None,
+            authenticated: false,
         }
     }
 

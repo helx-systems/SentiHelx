@@ -4,7 +4,7 @@
 [[target]]
 url = "http://127.0.0.1:3000"  # An origin only: no path, query or fragment
 owner = true
-allowed_methods = ["GET", "OPTIONS"]
+allowed_methods = ["GET", "OPTIONS", "TRACE"]  # TRACE only enables methods-trace-enabled; PUT, DELETE and PATCH are never sent
 allow_private = true  # Explicitly required for loopback / private-IP targets
 # base_path = "/app"  # If the app is mounted under a prefix (https://host/app/): every request goes below it
 
@@ -13,6 +13,15 @@ allow_private = true  # Explicitly required for loopback / private-IP targets
 # [target.paths]
 # auth-bypass-admin = "/panel"
 # idor-second-identity = "/v1/orders/{id}"
+
+# One credential for a target that answers only behind a login (optional). The header, CORS, cookie and
+# CSP checks send it; the other checks stay anonymous, and idor-second-identity
+# uses its own [target.auth] identities.
+# type = "bearer" | "cookie" | "header" (header needs name). See docs/cli.md#credential.
+# [target.credential]
+# type = "bearer"
+# value = "session-token-of-a-test-user"
+# expires_at = "2026-12-31T00:00:00Z"
 
 # Authentication for checks that need two identities (e.g. idor-second-identity)
 [target.auth.identity_a]

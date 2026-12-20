@@ -92,7 +92,7 @@ impl Sentihelx {
 #[tool_router]
 impl Sentihelx {
     #[tool(
-        description = "List the targets the operator authorized in targets.toml: url, allow_private, has_auth. This server scans only these."
+        description = "List the targets the operator authorized in targets.toml: url, allow_private, has_auth (the two identities of the IDOR check), has_credential (one credential the header, CORS, cookie and CSP checks send, so a target behind a login is scanned past it). This server scans only these."
     )]
     async fn list_targets(&self) -> CallToolResult {
         let rows: Vec<Value> = self
@@ -105,6 +105,7 @@ impl Sentihelx {
                     "url": display_url(&t.url),
                     "allow_private": t.allow_private,
                     "has_auth": t.auth.is_some(),
+                    "has_credential": t.credential.is_some(),
                 })
             })
             .collect();
@@ -112,7 +113,7 @@ impl Sentihelx {
     }
 
     #[tool(
-        description = "List the checks: id, category, severity, needs_credentials (needs [target.auth] in targets.toml)."
+        description = "List the checks: id, category, severity, needs_credentials (needs [target.auth], the two identities, in targets.toml; [target.credential] is separate and never required)."
     )]
     async fn list_checks(&self) -> CallToolResult {
         let rows: Vec<Value> = self
@@ -162,16 +163,31 @@ impl Sentihelx {
                     });
                     if let Some(Err(msg)) = path {
                         row["note"] = json!(format!("not run: {msg}"));
+                    } else if t.enabled && !config::method_allowed(&target, &t.method) {
+                        row["note"] = json!("not run: method not allowed");
+                    }
+                    if runner::sends_credential(&target, t) {
+                        row["authenticated"] = json!(true);
                     }
                     row
                 })
                 .collect();
-            Ok::<_, scan::ScanError>(json!({
+            let mut plan = json!({
                 "target": display_url(&target.url),
                 "resolved_ip": prepared.addr.ip().to_string(),
                 "fingerprint": config::target_fingerprint(&target),
                 "checks": checks,
-            }))
+            });
+            // Type and header name only, never the value.
+            if let Some(c) = &target.credential {
+                plan["credential"] = json!({
+                    "type": c.type_.as_str(),
+                    "name": c.name,
+                    "sent_by": prepared.catalog.tests.iter().filter(|t| runner::sends_credential(&target, t)).count(),
+                    "of": prepared.catalog.tests.len(),
+                });
+            }
+            Ok::<_, scan::ScanError>(plan)
         })
         .await;
         match planned {

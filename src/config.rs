@@ -76,6 +76,10 @@ pub struct Target {
     /// Absent = the root. Only the canonical form loads (`validate_base_path`).
     #[serde(default)]
     pub base_path: Option<String>,
+    /// One credential the checks listed in `runner::CREDENTIAL_CHECKS` send, so a target that answers only
+    /// behind a login is scanned past it. Distinct from `auth`, which holds the two identities of the IDOR check.
+    #[serde(default)]
+    pub credential: Option<Credential>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -116,6 +120,61 @@ impl fmt::Debug for Identity {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CredentialType {
+    /// `Authorization: Bearer <value>`
+    Bearer,
+    /// `Cookie: <value>`, the value written as `name=value; name2=value2`
+    Cookie,
+    /// `<name>: <value>`, for API keys (`X-Api-Key`) and other schemes (`Authorization: Basic ...`)
+    Header,
+}
+
+impl CredentialType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bearer => "bearer",
+            Self::Cookie => "cookie",
+            Self::Header => "header",
+        }
+    }
+}
+
+/// `[target.credential]`: what the checks that need a session send. `name` is only for `type = "header"`.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Credential {
+    #[serde(rename = "type")]
+    pub type_: CredentialType,
+    pub name: Option<String>,
+    pub value: String,
+    pub expires_at: Option<String>,
+}
+
+/// Hides `value`: a credential must never appear in logs or panics.
+impl fmt::Debug for Credential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Credential")
+            .field("type_", &self.type_)
+            .field("name", &self.name)
+            .field("value", &"<hidden>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+impl Credential {
+    /// The request header this credential travels in, as `(name, value)`; compare the name case-insensitively.
+    pub fn header(&self) -> (String, String) {
+        match self.type_ {
+            CredentialType::Bearer => ("Authorization".into(), format!("Bearer {}", self.value)),
+            CredentialType::Cookie => ("Cookie".into(), self.value.clone()),
+            CredentialType::Header => (self.name.clone().unwrap_or_default(), self.value.clone()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
     Toml(String),
@@ -149,6 +208,10 @@ pub enum ConfigError {
         test_id: String,
         check: String,
     },
+    UnsafeMethod {
+        test_id: String,
+        method: String,
+    },
     MissingOwner {
         url: String,
     },
@@ -164,6 +227,18 @@ pub enum ConfigError {
         url: String,
         identity: &'static str,
         detail: String,
+    },
+    /// `[target.credential]` that does not load. Fixed text per class: the value is never repeated, and `name`
+    /// could be a token pasted in the wrong field.
+    InvalidCredential {
+        url: String,
+        detail: &'static str,
+    },
+    /// `[target.credential].expires_at` has passed: refused before any request, so a scan never runs
+    /// against a login wall with a dead session. `expires_at` was validated as a date when the file loaded.
+    CredentialExpired {
+        url: String,
+        expires_at: String,
     },
     /// `resource_id` that, substituted into `{id}`, would not be a single canonical segment.
     InvalidResourceId {
@@ -235,11 +310,13 @@ impl fmt::Display for ConfigError {
             }
             Self::PlaceholderUnclosed { test_id, path_template } => write!(
                 f,
-                "check '{test_id}': path_template '{path_template}' has an unclosed '{{' placeholder, missing '}}'"
+                "check '{test_id}': path_template '{}' has an unclosed '{{' placeholder, missing '}}'",
+                crate::redact::mask_secrets(path_template)
             ),
             Self::MissingIdPlaceholder { test_id, path_template } => write!(
                 f,
-                "check '{test_id}': path_template '{path_template}' must contain '{{id}}'"
+                "check '{test_id}': path_template '{}' must contain '{{id}}'",
+                crate::redact::mask_secrets(path_template)
             ),
             Self::DisabledWithoutReason { test_id } => {
                 write!(f, "check '{test_id}' is disabled (enabled = false) without a 'reason'")
@@ -254,6 +331,12 @@ impl fmt::Display for ConfigError {
                 f,
                 "check '{test_id}': unknown check type '{check}' (valid: {})",
                 crate::runner::CHECKS.join(", ")
+            ),
+            Self::UnsafeMethod { test_id, method } => write!(
+                f,
+                "check '{test_id}': method '{}' is not allowed in a catalog (valid: {}); SentiHelx never sends a method that can change data",
+                crate::redact::strip_ansi(method),
+                SAFE_METHODS.join(", ")
             ),
             Self::MissingOwner { url } => write!(
                 f,
@@ -282,6 +365,17 @@ impl fmt::Display for ConfigError {
                 "target {}: {identity}.expires_at is not a valid RFC 3339 date: {detail}. Fix: use a date like 2026-12-31T00:00:00Z or remove expires_at",
                 redact_urls(url)
             ),
+            Self::InvalidCredential { url, detail } => write!(
+                f,
+                "target {}: invalid [target.credential]: {detail}",
+                redact_urls(url)
+            ),
+            Self::CredentialExpired { url, expires_at } => write!(
+                f,
+                "target {}: [target.credential] expired at {}; no request was sent. Fix: put a fresh credential in value and a later expires_at, or remove expires_at",
+                redact_urls(url),
+                crate::redact::strip_ansi(expires_at)
+            ),
             Self::InvalidResourceId { url, identity, detail } => write!(
                 f,
                 "target {}: invalid {identity}.resource_id: {detail}",
@@ -301,8 +395,8 @@ impl fmt::Display for ConfigError {
                 f,
                 "target {}: invalid override of '{test_id}' with path '{}': {}. Fix: use a path that starts with / and stays on the same host",
                 redact_urls(url),
-                redact_urls(path),
-                redact_urls(detail)
+                crate::redact::mask_secrets(path),
+                crate::redact::mask_secrets(detail)
             ),
             Self::InvalidTargetUrl { url, detail } => write!(
                 f,
@@ -467,6 +561,9 @@ pub(crate) fn id_has_invalid_shape(id: &str) -> bool {
 pub const DEFAULT_CATALOG: &str = include_str!("../catalog.toml");
 
 /// Parses `catalog.toml` and validates placeholders, unique ids and disabled checks.
+/// The only methods a catalog may use, exact case: none of them changes data on the target.
+pub const SAFE_METHODS: [&str; 4] = ["GET", "HEAD", "OPTIONS", "TRACE"];
+
 pub fn load_catalog(src: &str) -> Result<Catalog, ConfigError> {
     let catalog: Catalog = toml::from_str(src).map_err(toml_err)?;
     let mut seen = HashSet::new();
@@ -489,6 +586,13 @@ pub fn load_catalog(src: &str) -> Result<Catalog, ConfigError> {
         }
         if let Some(tpl) = &t.path_template {
             check_template(&t.id, tpl)?;
+        }
+        // Disabled checks too: a catalog never carries PUT, DELETE, PATCH, POST or any other write method.
+        if !SAFE_METHODS.contains(&t.method.as_str()) {
+            return Err(ConfigError::UnsafeMethod {
+                test_id: t.id.clone(),
+                method: t.method.clone(),
+            });
         }
         // Disabled checks may cite a discarded check (catalog.toml: csp_legacy_probe).
         if t.enabled && !crate::runner::CHECKS.contains(&t.check.as_str()) {
@@ -697,8 +801,106 @@ pub fn load_targets(src: &str) -> Result<Targets, ConfigError> {
                 }
             }
         }
+        if let Some(c) = &t.credential {
+            validate_credential(&t.url, c)?;
+        }
     }
     Ok(targets)
+}
+
+/// Headers a `type = "header"` credential cannot use: the HTTP layer or the checks own them (`Cookie` has its own
+/// type; `Origin` and `Access-Control-*` are what the CORS check probes with). `Authorization` is allowed: Basic
+/// and other schemes go there.
+const FORBIDDEN_CREDENTIAL_HEADERS: [&str; 13] = [
+    "cookie",
+    "host",
+    "origin",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "te",
+    "upgrade",
+    "expect",
+    "keep-alive",
+    "trailer",
+    "proxy-authorization",
+    "accept-encoding",
+];
+
+/// A header name is an RFC 7230 token.
+fn is_header_token(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// Every message is fixed text: neither `value` nor `name` is repeated.
+fn validate_credential(url: &str, c: &Credential) -> Result<(), ConfigError> {
+    let invalid = |detail: &'static str| ConfigError::InvalidCredential {
+        url: url.to_owned(),
+        detail,
+    };
+    match (c.type_, c.name.as_deref()) {
+        (CredentialType::Header, None) => return Err(invalid("type = \"header\" needs a name")),
+        (CredentialType::Header, Some(name)) => {
+            if !is_header_token(name) {
+                return Err(invalid("name is not a valid HTTP header name"));
+            }
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with("access-control-")
+                || FORBIDDEN_CREDENTIAL_HEADERS.contains(&lower.as_str())
+            {
+                return Err(invalid(
+                    "name is a header the checks or the HTTP layer set; use type = \"cookie\" for Cookie",
+                ));
+            }
+        }
+        (_, Some(_)) => return Err(invalid("name is only for type = \"header\"")),
+        (_, None) => {}
+    }
+    if !(8..=4096).contains(&c.value.len()) {
+        return Err(invalid("value must be 8 to 4096 bytes"));
+    }
+    // Printable ASCII only: the header value must parse, and a CR or LF would split the request.
+    if !c.value.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        return Err(invalid(
+            "value must be printable ASCII (no CR, LF, tab, control or non-ASCII characters)",
+        ));
+    }
+    if let Some(v) = &c.expires_at {
+        OffsetDateTime::parse(v, &Rfc3339).map_err(|e| ConfigError::InvalidExpiresAt {
+            url: url.to_owned(),
+            identity: "credential",
+            detail: e.to_string(),
+        })?;
+    }
+    Ok(())
+}
+
+/// Refuses a target whose credential has expired (`expires_at <= now`): scanning with a dead session would
+/// report the login wall as if it were the app. Runs in `scan::prepare`, before any request or DNS lookup.
+pub fn check_credential_fresh(target: &Target, now: OffsetDateTime) -> Result<(), ConfigError> {
+    let Some(expires) = target
+        .credential
+        .as_ref()
+        .and_then(|c| c.expires_at.as_deref())
+    else {
+        return Ok(());
+    };
+    let at =
+        OffsetDateTime::parse(expires, &Rfc3339).map_err(|e| ConfigError::InvalidExpiresAt {
+            url: target.url.clone(),
+            identity: "credential",
+            detail: e.to_string(),
+        })?;
+    if at <= now {
+        return Err(ConfigError::CredentialExpired {
+            url: target.url.clone(),
+            expires_at: expires.to_owned(),
+        });
+    }
+    Ok(())
 }
 
 /// `base_path` must already be in the one canonical form, so what the plan shows is what is sent and equal
@@ -830,7 +1032,7 @@ impl Target {
     }
 }
 
-/// Methods the default catalog sends; `init` allows exactly these (a test keeps both lists in step).
+/// Methods the default catalog sends, except TRACE (opt-in); `init` allows exactly these (a test keeps both lists in step).
 pub(crate) const INIT_METHODS: [&str; 2] = ["GET", "OPTIONS"];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -982,6 +1184,11 @@ pub fn validate_path_overrides(target: &Target, catalog: &Catalog) -> Result<(),
             path: path.clone(),
             detail,
         };
+        if crate::runner::NO_QUERY_OVERRIDE.contains(&t.check.as_str()) && path.contains('?') {
+            return Err(invalid(
+                "this check adds its own query: the path cannot contain '?'".into(),
+            ));
+        }
         if !path.starts_with('/') {
             return Err(invalid("must start with '/'".into()));
         }
@@ -1026,6 +1233,11 @@ pub fn validate_path_overrides(target: &Target, catalog: &Catalog) -> Result<(),
                 "the path is not in canonical form; it would be sent as '{}'; write it that way",
                 canonical.replace(ID_PROBE, "{id}")
             )));
+        }
+        // After the canonical-form check, which reports control characters better: the redactor strips them.
+        // The request line prints the path: one the redactor alters would show masked, not as sent.
+        if crate::redact::redact_body(path) != *path {
+            return Err(invalid("contains text the redactor would mask".into()));
         }
     }
     Ok(())
@@ -1111,7 +1323,10 @@ pub fn identity_expired(id: &Identity, now_rfc3339: &str) -> Result<bool, Config
 /// if the map is not empty it is appended to the end of the array as `[test_id, path]` pairs sorted by
 /// `test_id`; with an empty map the serialization is byte for byte the one from before path overrides existed, so targets
 /// without overrides keep their fingerprint (baseline reports have already been issued). A `base_path` is appended after
-/// that, as the object `{"base_path": "<value>"}`; without one nothing is appended, for the same reason.
+/// that, as the object `{"base_path": "<value>"}`; without one nothing is appended, for the same reason. A
+/// `[target.credential]` goes last, as `{"credential": {"type": "<type>", "name": "<lower-cased name or null>"}}`: what
+/// the scan sends is part of what the operator authorized, but never the value or `expires_at`; without a credential
+/// nothing is appended.
 pub fn target_fingerprint(target: &Target) -> String {
     let mut methods: Vec<String> = target
         .allowed_methods
@@ -1136,6 +1351,10 @@ pub fn target_fingerprint(target: &Target) -> String {
     }
     if let (Some(base), Some(a)) = (&target.base_path, canonical.as_array_mut()) {
         a.push(serde_json::json!({ "base_path": base }));
+    }
+    if let (Some(c), Some(a)) = (&target.credential, canonical.as_array_mut()) {
+        let name = c.name.as_deref().map(str::to_ascii_lowercase);
+        a.push(serde_json::json!({ "credential": { "type": c.type_.as_str(), "name": name } }));
     }
     let digest = Sha256::digest(canonical.to_string().as_bytes());
     digest.iter().take(6).map(|b| format!("{b:02x}")).collect()
@@ -1178,6 +1397,7 @@ allowed_methods = ["GET", "HEAD", "OPTIONS"]
             auth: None,
             paths: Default::default(),
             base_path: None,
+            credential: None,
         }
     }
 
@@ -1194,7 +1414,7 @@ allowed_methods = ["GET", "HEAD", "OPTIONS"]
     #[test]
     fn config_real_catalog_loads() {
         let cat = load_catalog(CATALOG).expect("catalog.toml must be valid");
-        assert_eq!(cat.tests.len(), 8);
+        assert_eq!(cat.tests.len(), 12);
         // A published catalog carries no discarded checks: users would see them as NotRun.
         assert!(cat.tests.iter().all(|t| t.enabled));
         let idor = cat
@@ -1288,6 +1508,7 @@ criterion = \"x\"
     #[test]
     fn config_catalog_id_with_excess_length_control_chars_or_secret_fails() {
         let long_id = "a".repeat(MAX_ID_BYTES + 1);
+        let ghp_id = format!("deploy-ghp_{}", "A".repeat(36));
         for (name, src) in [
             ("201 bytes", catalog_with_id(&long_id)),
             ("newline", catalog_with_id("a\\nb")),
@@ -1295,6 +1516,7 @@ criterion = \"x\"
                 "what the redactor alters",
                 catalog_with_id("token=abcdefghijklmnop"),
             ),
+            ("a GitHub token", catalog_with_id(&ghp_id)),
         ] {
             let err = load_catalog(&src).expect_err(name);
             assert!(
@@ -1303,7 +1525,8 @@ criterion = \"x\"
             );
             assert!(
                 !err.to_string().contains("abcdefghijklmnop")
-                    && !err.to_string().contains(&long_id),
+                    && !err.to_string().contains(&long_id)
+                    && !err.to_string().contains("ghp_"),
                 "{name}: the message repeats the id: {err}"
             );
         }
@@ -1439,6 +1662,32 @@ check = \"csp_scritp\"
                 check: "csp_scritp".into()
             }
         );
+    }
+
+    #[test]
+    fn config_catalog_rejects_any_method_that_can_change_data() {
+        for (method, enabled) in [
+            ("PUT", true),
+            ("DELETE", true),
+            ("PATCH", true),
+            ("POST", true),
+            ("delete", true),
+            ("DELETE", false),
+        ] {
+            let src = format!(
+                "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"high\"\nmethod = \"{method}\"\n\
+                 path = \"/\"\ncheck = \"open_redirect_param\"\nenabled = {enabled}\n"
+            );
+            assert_eq!(
+                load_catalog(&src).unwrap_err(),
+                ConfigError::UnsafeMethod {
+                    test_id: "t".into(),
+                    method: method.into()
+                },
+                "{method}"
+            );
+        }
+        assert!(load_catalog(DEFAULT_CATALOG).is_ok());
     }
 
     #[test]
@@ -1802,6 +2051,18 @@ idor-second-identity = \"/v1/orders/{id}\""
     }
 
     #[test]
+    fn config_paths_open_redirect_takes_a_path_without_a_query() {
+        assert_eq!(overrides("open-redirect-param = \"/signin\""), Ok(()));
+        // The check adds `?next=...` itself; a second query would corrupt the probe. Other checks keep theirs.
+        let r = overrides("open-redirect-param = \"/signin?next=/\"");
+        assert!(
+            matches!(&r, Err(ConfigError::InvalidPathOverride { detail, .. }) if detail.contains("its own query")),
+            "{r:?}"
+        );
+        assert_eq!(overrides("auth-bypass-admin = \"/panel?x=1\""), Ok(()));
+    }
+
+    #[test]
     fn config_without_paths_has_no_overrides_and_validates() {
         let t = load_targets(TARGETS_OK).unwrap().targets.remove(0);
         assert!(t.paths.is_empty());
@@ -1927,6 +2188,32 @@ idor-second-identity = \"/v1/orders/{id}\""
         let only_tpl = "[[test]]\nid = \"t\"\ncategory = \"c\"\nseverity = \"low\"\nmethod = \"GET\"\npath_template = \"/r/{id}\"\ncheck = \"security_headers\"\ncriterion = \"x\"\n";
         let e = override_in(only_tpl, "/new").unwrap_err();
         assert!(e.to_string().contains("does not define path"), "{e}");
+    }
+
+    #[test]
+    fn config_paths_rejects_text_the_redactor_would_mask_without_echoing_it() {
+        // Built at runtime: a complete token literal would trip the push protection of the host.
+        let token = format!("ghp_{}", "A".repeat(36));
+        let e = overrides(&format!("auth-bypass-admin = \"/hook/{token}\"")).unwrap_err();
+        assert!(
+            matches!(e, ConfigError::InvalidPathOverride { .. }),
+            "{e:?}"
+        );
+        let msg = e.to_string();
+        assert!(msg.contains("the redactor would mask"), "{msg}");
+        assert!(!msg.contains("ghp_") && !msg.contains(&token), "{msg}");
+        // The other errors a bad override can hit before the redactor check must not repeat it either:
+        // the non-canonical detail (it names the path as it would be sent) and the IDOR template errors.
+        for line in [
+            format!("auth-bypass-admin = \"/hook/{token}/a b\""),
+            format!("idor-second-identity = \"/hook/{token}\""),
+            format!("idor-second-identity = \"/hook/{token}/{{id\""),
+        ] {
+            let e = overrides(&line).unwrap_err().to_string();
+            assert!(!e.contains("ghp_") && !e.contains(&token), "{line}: {e}");
+        }
+        // A plain path still loads.
+        assert_eq!(overrides("auth-bypass-admin = \"/hook/plain\""), Ok(()));
     }
 
     #[test]
@@ -2355,8 +2642,10 @@ resource_id = \"{b}\"
     fn init_methods_cover_every_enabled_check_of_the_default_catalog() {
         let catalog = load_catalog(DEFAULT_CATALOG).unwrap();
         for t in catalog.tests.iter().filter(|t| t.enabled) {
+            // TRACE is opt-in: `init` never allows it, and its check is not_run until the operator adds it.
+            assert!(!INIT_METHODS.contains(&"TRACE"));
             assert!(
-                INIT_METHODS.contains(&t.method.as_str()),
+                INIT_METHODS.contains(&t.method.as_str()) || t.method == "TRACE",
                 "{} needs {}",
                 t.id,
                 t.method
@@ -2643,7 +2932,8 @@ resource_id = \"{b}\"
             let t = load_targets(&targets_with_base(ok)).unwrap_or_else(|e| panic!("{ok}: {e}"));
             assert_eq!(t.targets[0].base_path.as_deref(), Some(ok));
         }
-        // The redactor does not know `ghp_` tokens; these two it masks.
+        // Paths holding text the redactor masks. The token is built at runtime so no full literal is committed.
+        let ghp = format!("/ghp_{}", "A".repeat(36));
         const AKIA: &str = "/AKIAIOSFODNN7EXAMPLE";
         const JWT: &str = "/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl";
         for bad in [
@@ -2676,6 +2966,7 @@ resource_id = \"{b}\"
             "https://h/app",
             AKIA,
             JWT,
+            ghp.as_str(),
         ] {
             assert!(
                 matches!(base_error(bad), Some(ConfigError::InvalidBasePath { .. })),
@@ -2687,6 +2978,7 @@ resource_id = \"{b}\"
 
     #[test]
     fn base_path_errors_never_echo_the_value() {
+        let ghp = format!("/ghp_{}", "A".repeat(36));
         for (bad, secrets) in [
             ("https://u:p@h/x", vec!["u:p", "https://u"]),
             ("/x?token=SECRET", vec!["SECRET", "token="]),
@@ -2695,6 +2987,7 @@ resource_id = \"{b}\"
                 "/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl",
                 vec!["eyJ"],
             ),
+            (ghp.as_str(), vec!["ghp_"]),
         ] {
             let msg = base_error(bad).expect(bad).to_string();
             assert!(msg.contains("invalid base_path"), "{msg}");
@@ -2879,5 +3172,255 @@ resource_id = \"{b}\"
             identity_b: id("..;"),
         });
         assert!(t.planned_path(tpl).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+
+    const CANARY: &str = "CANARY-9f3a7c21-credential";
+    const NO_CREDENTIAL: &str =
+        "[[target]]\nurl = \"https://x.test\"\nowner = true\nallowed_methods = [\"GET\"]\n";
+
+    fn src(credential: &str) -> String {
+        format!(
+            "[[target]]\nurl = \"https://x.test\"\nowner = true\nallowed_methods = [\"GET\"]\n[target.credential]\n{credential}\n"
+        )
+    }
+
+    fn load(credential: &str) -> Result<Target, ConfigError> {
+        load_targets(&src(credential)).map(|mut t| t.targets.remove(0))
+    }
+
+    fn error_text(credential: &str) -> String {
+        load(credential).expect_err(credential).to_string()
+    }
+
+    #[test]
+    fn the_three_types_load_with_their_fields() {
+        let b = load(&format!("type = \"bearer\"\nvalue = \"{CANARY}\"")).unwrap();
+        let c = b.credential.unwrap();
+        assert_eq!(c.type_, CredentialType::Bearer);
+        assert_eq!(
+            c.header(),
+            ("Authorization".into(), format!("Bearer {CANARY}"))
+        );
+
+        let k = load(&format!(
+            "type = \"cookie\"\nvalue = \"sid={CANARY}\"\nexpires_at = \"2999-01-01T00:00:00Z\""
+        ))
+        .unwrap()
+        .credential
+        .unwrap();
+        assert_eq!(k.header(), ("Cookie".into(), format!("sid={CANARY}")));
+        assert_eq!(k.expires_at.as_deref(), Some("2999-01-01T00:00:00Z"));
+
+        let h = load(&format!(
+            "type = \"header\"\nname = \"X-Api-Key\"\nvalue = \"{CANARY}\""
+        ))
+        .unwrap()
+        .credential
+        .unwrap();
+        assert_eq!(h.header(), ("X-Api-Key".into(), CANARY.into()));
+        // Basic and other schemes travel in Authorization.
+        assert!(load(&format!(
+            "type = \"header\"\nname = \"Authorization\"\nvalue = \"Basic {CANARY}\""
+        ))
+        .is_ok());
+    }
+
+    #[test]
+    fn a_target_without_credential_still_loads_with_none() {
+        let t = load_targets(NO_CREDENTIAL).unwrap();
+        assert!(t.targets[0].credential.is_none());
+    }
+
+    #[test]
+    fn name_is_required_with_header_and_forbidden_with_the_other_types() {
+        assert!(
+            error_text(&format!("type = \"header\"\nvalue = \"{CANARY}\""))
+                .contains("needs a name")
+        );
+        for t in ["bearer", "cookie"] {
+            let e = error_text(&format!(
+                "type = \"{t}\"\nname = \"X-Api-Key\"\nvalue = \"{CANARY}\""
+            ));
+            assert!(e.contains("name is only for type"), "{t}: {e}");
+        }
+    }
+
+    #[test]
+    fn header_names_that_are_not_tokens_or_are_reserved_are_rejected() {
+        let name_err = |name: &str| {
+            error_text(&format!(
+                "type = \"header\"\nname = \"{name}\"\nvalue = \"{CANARY}\""
+            ))
+        };
+        for bad in ["", "X Api", "X:Api", "X-Api\\n", "Ünï", "a(b)"] {
+            let e = name_err(bad);
+            assert!(e.contains("not a valid HTTP header name"), "{bad:?}: {e}");
+        }
+        let reserved = [
+            "Cookie",
+            "COOKIE",
+            "Host",
+            "Origin",
+            "Content-Length",
+            "Transfer-Encoding",
+            "Connection",
+            "TE",
+            "Upgrade",
+            "Expect",
+            "Keep-Alive",
+            "Trailer",
+            "Proxy-Authorization",
+            "Accept-Encoding",
+            "Access-Control-Allow-Origin",
+            "access-control-request-method",
+        ];
+        for bad in reserved {
+            let e = name_err(bad);
+            assert!(e.contains("the checks or the HTTP layer set"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn value_length_and_characters_are_checked() {
+        let value_err = |v: &str| error_text(&format!("type = \"bearer\"\nvalue = \"{v}\""));
+        assert!(value_err("1234567").contains("8 to 4096 bytes"));
+        assert!(load("type = \"bearer\"\nvalue = \"12345678\"").is_ok());
+        let long_ok = "a".repeat(4096);
+        assert!(load(&format!("type = \"bearer\"\nvalue = \"{long_ok}\"")).is_ok());
+        let long_bad = "a".repeat(4097);
+        assert!(value_err(&long_bad).contains("8 to 4096 bytes"));
+        for bad in [
+            "abcdefgh\\r\\nX-Injected: 1",
+            "abcdefgh\\nx",
+            "abcdefgh\\tx",
+            "abcdefgh\\u0000",
+            "abcdefgh\\u007f",
+            "abcdefghé",
+        ] {
+            let e = value_err(bad);
+            assert!(e.contains("printable ASCII"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn expires_at_must_be_rfc3339() {
+        let e = error_text(&format!(
+            "type = \"bearer\"\nvalue = \"{CANARY}\"\nexpires_at = \"tomorrow\""
+        ));
+        assert!(
+            e.contains("credential.expires_at is not a valid RFC 3339 date"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn unknown_fields_and_types_are_rejected_without_echoing_the_value() {
+        let e = error_text(&format!(
+            "type = \"bearer\"\nvalue = \"{CANARY}\"\nlabel = \"{CANARY}\""
+        ));
+        assert!(e.contains("unknown field"), "{e}");
+        assert!(!e.contains(CANARY), "{e}");
+        let e = error_text(&format!("type = \"{CANARY}\"\nvalue = \"{CANARY}\""));
+        assert!(!e.contains(CANARY), "{e}");
+        let e = error_text("type = \"bearer\"\nvalue = 12345678");
+        assert!(!e.contains("12345678"), "{e}");
+    }
+
+    #[test]
+    fn no_error_class_repeats_the_value_or_the_name() {
+        let cases = [
+            format!("type = \"bearer\"\nname = \"{CANARY}\"\nvalue = \"{CANARY}\""),
+            format!("type = \"header\"\nname = \"{CANARY} bad\"\nvalue = \"{CANARY}\""),
+            "type = \"header\"\nname = \"Host\"\nvalue = \"CANARY-short\"".to_string(),
+            format!("type = \"bearer\"\nvalue = \"{CANARY}\\n\""),
+            format!("type = \"bearer\"\nvalue = \"{CANARY}\"\nexpires_at = \"{CANARY}\""),
+            format!("type = \"header\"\nname = \"{CANARY}\"\nvalue = \"short\""),
+        ];
+        for c in cases {
+            let e = error_text(&c);
+            assert!(
+                !e.contains(CANARY) && !e.contains("CANARY-short"),
+                "{c:?}: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn debug_never_shows_the_value() {
+        let t = load(&format!("type = \"bearer\"\nvalue = \"{CANARY}\"")).unwrap();
+        for dbg in [format!("{:?}", t.credential), format!("{t:?}")] {
+            assert!(!dbg.contains(CANARY), "{dbg}");
+            assert!(dbg.contains("<hidden>"), "{dbg}");
+        }
+    }
+
+    fn fp(credential: Option<&str>) -> String {
+        let base =
+            "[[target]]\nurl = \"https://x.test\"\nowner = true\nallowed_methods = [\"GET\"]\n";
+        let body = match credential {
+            Some(c) => format!("{base}[target.credential]\n{c}\n"),
+            None => base.to_string(),
+        };
+        target_fingerprint(&load_targets(&body).unwrap().targets[0])
+    }
+
+    #[test]
+    fn the_fingerprint_changes_only_with_a_credential_and_never_with_its_value() {
+        let none = fp(None);
+        let bearer = fp(Some("type = \"bearer\"\nvalue = \"AAAAAAAA\""));
+        assert_ne!(none, bearer);
+        // Value and expires_at are not authorization scope.
+        assert_eq!(
+            bearer,
+            fp(Some(
+                "type = \"bearer\"\nvalue = \"BBBBBBBB\"\nexpires_at = \"2999-01-01T00:00:00Z\""
+            ))
+        );
+        assert_ne!(bearer, fp(Some("type = \"cookie\"\nvalue = \"AAAAAAAA\"")));
+        let header = |name: &str| {
+            fp(Some(&format!(
+                "type = \"header\"\nname = \"{name}\"\nvalue = \"AAAAAAAA\""
+            )))
+        };
+        assert_ne!(header("X-Api-Key"), header("X-Other-Key"));
+        // HTTP names are case-insensitive.
+        assert_eq!(header("X-Api-Key"), header("x-api-key"));
+        // Golden: a credential target keeps this fingerprint.
+        assert_eq!(bearer, "43d6840ab1be");
+    }
+
+    fn at(s: &str) -> OffsetDateTime {
+        OffsetDateTime::parse(s, &Rfc3339).unwrap()
+    }
+
+    #[test]
+    fn an_expired_credential_is_refused_with_the_date_and_without_the_value() {
+        let t = load(&format!(
+            "type = \"bearer\"\nvalue = \"{CANARY}\"\nexpires_at = \"2026-01-01T00:00:00Z\""
+        ))
+        .unwrap();
+        let before = at("2025-12-31T23:59:59Z");
+        let exact = at("2026-01-01T00:00:00Z");
+        let after = at("2026-06-01T00:00:00Z");
+        assert!(check_credential_fresh(&t, before).is_ok());
+        for now in [exact, after] {
+            let e = check_credential_fresh(&t, now).unwrap_err().to_string();
+            assert!(e.contains("2026-01-01T00:00:00Z"), "{e}");
+            assert!(e.contains("no request was sent"), "{e}");
+            assert!(!e.contains(CANARY), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_credential_without_expires_at_or_no_credential_never_expires() {
+        let t = load(&format!("type = \"bearer\"\nvalue = \"{CANARY}\"")).unwrap();
+        assert!(check_credential_fresh(&t, at("2999-01-01T00:00:00Z")).is_ok());
+        let none = load_targets(NO_CREDENTIAL).unwrap().targets.remove(0);
+        assert!(check_credential_fresh(&none, at("2999-01-01T00:00:00Z")).is_ok());
     }
 }
