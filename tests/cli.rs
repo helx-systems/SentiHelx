@@ -3406,3 +3406,77 @@ fn a_target_credential_reaches_only_its_checks_and_never_the_output() {
     let md = std::fs::read_to_string(env.report()).unwrap();
     assert_eq!(md.matches("[auth]").count(), 5, "{md}");
 }
+
+#[test]
+fn dry_run_shows_the_credential_kind_and_which_checks_send_it_and_never_the_value() {
+    for (table, shown) in [
+        (
+            format!("type = \"bearer\"\nvalue = \"{CRED_CANARY}\""),
+            "Credential: bearer, sent by 5 of 9 checks\n",
+        ),
+        (
+            format!("type = \"header\"\nname = \"X-Api-Key\"\nvalue = \"{CRED_CANARY}\""),
+            "Credential: header X-Api-Key, sent by 5 of 9 checks\n",
+        ),
+        (
+            format!("type = \"cookie\"\nvalue = \"sid={CRED_CANARY}\""),
+            "Credential: cookie, sent by 5 of 9 checks\n",
+        ),
+    ] {
+        let t = target_server();
+        let env = Env::new(t.port, false);
+        set_credential(&env, &table);
+        let o = env.scan(&env.url(), &["--dry-run", "--profile", "full"], &[]);
+        assert_eq!(code(&o), 0, "{table}: {}", err(&o));
+        assert!(err(&o).contains(shown), "{table}: {}", err(&o));
+        assert!(!err(&o).contains(CRED_CANARY), "{table}: {}", err(&o));
+        assert!(!out(&o).contains(CRED_CANARY), "{table}: {}", out(&o));
+        let stderr = err(&o);
+        let marked: Vec<&str> = plan_checks(&stderr)
+            .lines()
+            .filter(|l| l.ends_with(" [auth]"))
+            .map(|l| l.split_whitespace().nth(1).unwrap())
+            .collect();
+        assert_eq!(
+            marked,
+            [
+                "headers-csp-script-unsafe",
+                "headers-csp-style-unsafe",
+                "cors-reflected-credentials",
+                "cookies-flags",
+                "headers-security-basic"
+            ],
+            "{}",
+            err(&o)
+        );
+        assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn dry_run_counts_only_the_checks_that_pass_the_filter_and_has_no_credential_line_without_one() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    set_credential(
+        &env,
+        &format!("type = \"bearer\"\nvalue = \"{CRED_CANARY}\""),
+    );
+    let o = env.scan(&env.url(), &["--dry-run", "--only", "cors"], &[]);
+    assert!(
+        err(&o).contains("Credential: bearer, sent by 1 of 1 checks\n"),
+        "{}",
+        err(&o)
+    );
+    let o = env.scan(&env.url(), &["--dry-run", "--only", "auth"], &[]);
+    assert!(
+        err(&o).contains("Credential: bearer, sent by 0 of 1 checks"),
+        "{}",
+        err(&o)
+    );
+    assert!(!err(&o).contains(" [auth]"), "{}", err(&o));
+
+    let env = Env::new(t.port, false);
+    let o = env.scan(&env.url(), &["--dry-run", "--profile", "full"], &[]);
+    assert!(!err(&o).contains("Credential:"), "{}", err(&o));
+    assert!(!err(&o).contains("[auth]"), "{}", err(&o));
+}

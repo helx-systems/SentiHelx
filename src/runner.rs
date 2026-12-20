@@ -59,6 +59,22 @@ pub const CREDENTIAL_CHECKS: [&str; 5] = [
     "security_headers",
 ];
 
+/// Whether the run would send `[target.credential]` from `t`, under the conditions the runner applies: a
+/// credential exists, the check is enabled, in `CREDENTIAL_CHECKS`, its method is allowed and the path it would
+/// request is accepted. The plan (`--dry-run` and the MCP `plan`) uses it, so it never promises what the run
+/// does not do.
+pub fn sends_credential(target: &Target, t: &TestDef) -> bool {
+    let effective = with_path_override(target, t);
+    target.credential.is_some()
+        && t.enabled
+        && CREDENTIAL_CHECKS.contains(&t.check.as_str())
+        && config::method_allowed(target, &t.method)
+        && effective
+            .path
+            .as_deref()
+            .is_some_and(|p| target.planned_path(p).is_ok())
+}
+
 /// The evidence of a check that ran starts with `VULNERABLE` or `OK`; this is the only criterion.
 pub fn is_vulnerable(evidence: &str) -> bool {
     evidence.starts_with("VULNERABLE")
@@ -398,6 +414,14 @@ fn net_err(e: reqwest::Error) -> Stop {
     }
 }
 
+/// The credential as a header value, marked sensitive so nothing that prints the request with Debug shows it.
+fn sensitive_value(v: &str) -> Result<HeaderValue, Stop> {
+    let mut value = HeaderValue::from_str(v)
+        .map_err(|_| Stop::NotRun("the credential is not a valid header value".into()))?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
 /// A request with the body read bounded by `Read::take` (does not trust Content-Length).
 fn fetch(
     client: &Client,
@@ -413,11 +437,7 @@ fn fetch(
         rb = rb.header(k.as_str(), v.as_str());
     }
     if let Some((k, v)) = credential {
-        // Marked sensitive so nothing that prints the request with Debug shows it.
-        let mut value = HeaderValue::from_str(v)
-            .map_err(|_| Stop::NotRun("the credential is not a valid header value".into()))?;
-        value.set_sensitive(true);
-        rb = rb.header(k.as_str(), value);
+        rb = rb.header(k.as_str(), sensitive_value(v)?);
     }
     let resp = rb.send().map_err(net_err)?;
     let status = resp.status().as_u16();
@@ -4124,6 +4144,48 @@ path_template = \"/r/{id}\"",
             );
             assert_eq!(fx.hits(), 1);
             assert_eq!(elsewhere.hits(), 0);
+        }
+
+        #[test]
+        fn the_credential_header_value_is_sensitive_and_never_prints() {
+            let Ok(value) = sensitive_value(CANARY) else {
+                panic!("a printable value must be accepted");
+            };
+            assert!(value.is_sensitive());
+            assert!(!format!("{value:?}").contains(CANARY));
+            assert!(sensitive_value("two\nlines").is_err());
+        }
+
+        #[test]
+        fn the_plan_counts_exactly_what_the_run_sends() {
+            let cat = load_catalog(crate::config::DEFAULT_CATALOG).unwrap();
+            let sent = |t: &Target| -> Vec<String> {
+                cat.tests
+                    .iter()
+                    .filter(|d| sends_credential(t, d))
+                    .map(|d| d.id.clone())
+                    .collect()
+            };
+            let mut t = target("http://127.0.0.1:1".into(), None);
+            assert!(sent(&t).is_empty(), "no credential, nothing is sent");
+            t.credential = Some(bearer());
+            assert_eq!(sent(&t), CREDENTIAL_TESTS);
+            // Method not allowed: the run answers NotRun before the network.
+            t.allowed_methods = vec!["GET".into()];
+            assert!(!sent(&t).contains(&"cors-reflected-credentials".to_string()));
+            assert_eq!(sent(&t).len(), 4);
+            // A path the base_path guard refuses is not requested.
+            t.allowed_methods = vec!["GET".into(), "OPTIONS".into()];
+            t.base_path = Some("/app".into());
+            t.paths
+                .insert("headers-csp-script-unsafe".into(), "/..;/x".into());
+            assert!(!sent(&t).contains(&"headers-csp-script-unsafe".to_string()));
+            assert_eq!(sent(&t).len(), 4);
+            // A disabled check does not run.
+            let mut off = cat.tests[0].clone();
+            off.enabled = false;
+            t.paths.clear();
+            assert!(!sends_credential(&t, &off));
         }
 
         #[test]
