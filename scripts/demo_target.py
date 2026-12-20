@@ -135,9 +135,11 @@ def make_handler(fixed: bool):
 
             if fixed:
                 self.send_header("Set-Cookie", "session=safe_xyz; HttpOnly; Secure; SameSite=Lax")
+                # No SameSite on a harmless cookie is information, not a finding (cookies-samesite)
+                self.send_header("Set-Cookie", "theme=dark; HttpOnly; Secure")
             else:
-                # Cookie without HttpOnly or Secure
-                self.send_header("Set-Cookie", "session=unsafe_123; Path=/")
+                # Cookie without HttpOnly or Secure, and SameSite=None without Secure (cookies-samesite)
+                self.send_header("Set-Cookie", "session=unsafe_123; Path=/; SameSite=None")
 
             self.end_headers()
             self.wfile.write(b"<!doctype html><html><body><h1>Demo Target</h1></body></html>")

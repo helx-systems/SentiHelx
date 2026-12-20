@@ -75,6 +75,18 @@ fix = "Add the HttpOnly flag (to prevent access via JavaScript) and the Secure f
 reference = "https://owasp.org/www-community/controls/SecureCookieAttribute"
 
 [[test]]
+id = "cookies-samesite"
+category = "cookies"
+severity = "low"
+cwe = "CWE-1275"
+method = "GET"
+path = "/"
+check = "cookie_samesite"
+criterion = "A problem if a Set-Cookie has SameSite=None without Secure (on http too), or a SameSite value other than Strict, Lax or None (any case). A cookie without SameSite is not a problem here: it is listed as information. Redaction keeps names and flags and hides values. A response without Set-Cookie means the check did not run."
+fix = "Set SameSite=Lax (or Strict) on session and authentication cookies. A cookie that must travel cross-site takes SameSite=None together with Secure, and the site must be served over HTTPS."
+reference = "https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Set-Cookie#samesitesamesite-value"
+
+[[test]]
 id = "headers-security-basic"
 category = "headers"
 severity = "low"

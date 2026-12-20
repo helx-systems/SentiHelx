@@ -321,13 +321,13 @@ fn successful_run_with_cmd_llm() {
     );
     let stderr = err(&o);
     assert!(
-        stderr.contains("[1/9] headers-csp-script-unsafe... OK"),
+        stderr.contains("[1/10] headers-csp-script-unsafe... OK"),
         "{stderr}"
     );
     assert!(!stderr.contains("Warning: triage degraded"));
     assert_eq!(
         summary_line(&stderr),
-        "3 confirmed, 1 needs_review, 3 likely_fp, 2 NotRun"
+        "3 confirmed, 1 needs_review, 3 likely_fp, 3 NotRun"
     );
     // NotRun findings do not go to the LLM: their verdict is that of `not_sent_verdict` (needs_review, llm_unavailable).
     let report = std::fs::read_to_string(env.report()).unwrap();
@@ -339,6 +339,7 @@ fn successful_run_with_cmd_llm() {
         ("idor-second-identity", "needs_review"),
         ("legacy-probe-disabled", "needs_review"),
         ("cookies-flags", "likely_fp"),
+        ("cookies-samesite", "needs_review"),
         ("headers-security-basic", "confirmed"),
         ("exposed-files", "likely_fp"),
     ] {
@@ -405,7 +406,7 @@ fn all_not_run_scan_never_invokes_the_llm() {
     );
     assert_eq!(
         summary_line(&err(&o)),
-        "0 confirmed, 0 needs_review, 0 likely_fp, 9 NotRun"
+        "0 confirmed, 0 needs_review, 0 likely_fp, 10 NotRun"
     );
 }
 
@@ -437,7 +438,7 @@ fn summary_counts_one_degraded_finding() {
     // cors-reflected-credentials is the Degraded one: it does not enter needs_review or likely_fp.
     assert_eq!(
         summary_line(&err(&o)),
-        "3 confirmed, 1 needs_review, 2 likely_fp, 2 NotRun, 1 Degraded"
+        "3 confirmed, 1 needs_review, 2 likely_fp, 3 NotRun, 1 Degraded"
     );
 }
 
@@ -450,7 +451,7 @@ fn summary_omits_zero_timed_out_and_degraded() {
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     let stderr = err(&o);
     let line = summary_line(&stderr);
-    assert_eq!(line, "0 confirmed, 7 needs_review, 0 likely_fp, 2 NotRun");
+    assert_eq!(line, "0 confirmed, 7 needs_review, 0 likely_fp, 3 NotRun");
     assert!(!line.contains("0 TimedOut"), "{line}");
     assert!(!line.contains("0 Degraded"), "{line}");
 }
@@ -463,10 +464,10 @@ fn scan_progress_line_ends_in_vulnerable_for_missing_csp() {
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     let line = err(&o)
         .lines()
-        .find(|l| l.starts_with("[1/9] headers-csp-script-unsafe..."))
+        .find(|l| l.starts_with("[1/10] headers-csp-script-unsafe..."))
         .map(str::to_owned)
         .expect("progress line missing");
-    assert_eq!(line, "[1/9] headers-csp-script-unsafe... VULNERABLE");
+    assert_eq!(line, "[1/10] headers-csp-script-unsafe... VULNERABLE");
 }
 
 /// Severity comes from the catalog: the LLM only labels, even if it answers confirmed or likely_fp to everything.
@@ -718,7 +719,7 @@ fn config_file_selects_llm_and_report_path() {
     );
     let o = env.scan(&env.url(), &["--yes", "--config", "sentihelx.toml"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
-    assert!(err(&o).contains("3 confirmed, 1 needs_review, 3 likely_fp, 2 NotRun"));
+    assert!(err(&o).contains("3 confirmed, 1 needs_review, 3 likely_fp, 3 NotRun"));
     let report = std::fs::read_to_string(env.dir.path().join("from-file.md")).unwrap();
     assert!(report.contains("llm"));
     assert!(!env.report().exists());
@@ -1389,7 +1390,7 @@ fn read_json(path: &Path) -> serde_json::Value {
     serde_json::from_str(&raw).unwrap_or_else(|e| panic!("invalid JSON ({e}): {raw}"))
 }
 
-const CATALOG_IDS: [&str; 9] = [
+const CATALOG_IDS: [&str; 10] = [
     "headers-csp-script-unsafe",
     "headers-csp-style-unsafe",
     "cors-reflected-credentials",
@@ -1397,6 +1398,7 @@ const CATALOG_IDS: [&str; 9] = [
     "idor-second-identity",
     "legacy-probe-disabled",
     "cookies-flags",
+    "cookies-samesite",
     "headers-security-basic",
     "exposed-files",
 ];
@@ -1454,7 +1456,7 @@ fn report_dash_writes_the_json_report_to_stdout_and_creates_no_file() {
     assert_eq!(v["findings"].as_array().unwrap().len(), CATALOG_IDS.len());
     // Progress and summary still go out, on stderr.
     assert!(
-        err(&o).contains("[1/9] headers-csp-script-unsafe"),
+        err(&o).contains("[1/10] headers-csp-script-unsafe"),
         "{}",
         err(&o)
     );
@@ -1487,7 +1489,8 @@ fn scan_from_a_dir_without_catalog_toml_runs_the_embedded_catalog() {
         .filter(|id| *id != "legacy-probe-disabled")
         .collect();
     assert_eq!(ids, embedded);
-    // The shipped catalog has 8 checks and none disabled: with identities, all 8 run.
+    // The shipped catalog has 9 checks and none disabled. With identities all run but cookies-samesite: this
+    // target sets no cookie, so that one answers not_run.
     let ran = findings.iter().filter(|f| f["status"] == "ran").count();
     assert_eq!(ran, 8, "{}", err(&o));
 }
@@ -1529,7 +1532,14 @@ fn format_sarif_writes_report_sarif_with_only_vulnerable_results() {
         .iter()
         .map(|n| n["descriptor"]["id"].as_str().unwrap())
         .collect();
-    assert_eq!(notified, ["idor-second-identity", "legacy-probe-disabled"]);
+    assert_eq!(
+        notified,
+        [
+            "idor-second-identity",
+            "legacy-probe-disabled",
+            "cookies-samesite"
+        ]
+    );
 }
 
 #[test]
@@ -1861,7 +1871,7 @@ fn baseline_fixed_is_classified_in_all_three_formats() {
 
     let o = bl_scan(&env, "json", "now.json", &["--baseline", base]);
     bl_ok(&o);
-    assert!(err(&o).contains("Baseline comparison: 2 fixed, 0 new, 0 persisting, 0 not comparable, 5 clean, 2 without a verdict in both runs"), "{}", err(&o));
+    assert!(err(&o).contains("Baseline comparison: 2 fixed, 0 new, 0 persisting, 0 not comparable, 5 clean, 3 without a verdict in both runs"), "{}", err(&o));
     let v = read_json(&env.dir.path().join("now.json"));
     assert_eq!(
         bl_classes(&v),
@@ -1874,7 +1884,7 @@ fn baseline_fixed_is_classified_in_all_three_formats() {
     assert_eq!(v["baseline"]["fingerprint"], v["target"]["fingerprint"]);
     assert_eq!(
         v["baseline"]["counts"],
-        serde_json::json!({"fixed": 2, "new": 0, "persisting": 0, "not_comparable": 0, "no_verdict": 2, "clean": 5})
+        serde_json::json!({"fixed": 2, "new": 0, "persisting": 0, "not_comparable": 0, "no_verdict": 3, "clean": 5})
     );
 
     bl_ok(&bl_scan(&env, "md", "now.md", &["--baseline", base]));
@@ -1883,7 +1893,7 @@ fn baseline_fixed_is_classified_in_all_three_formats() {
     let fixed = &cmp[cmp.find("### Fixed").expect(cmp)..];
     assert!(!cmp.contains("### Not comparable"), "{cmp}");
     assert!(
-        cmp.contains("- No verdict in either run (not listed): 2\n"),
+        cmp.contains("- No verdict in either run (not listed): 3\n"),
         "{cmp}"
     );
     assert!(
@@ -2208,7 +2218,7 @@ fn a_report_written_with_baseline_is_a_valid_baseline_for_a_third_run() {
     assert_eq!(v["baseline"]["counts"]["fixed"], 0, "{v}");
     assert_eq!(v["baseline"]["counts"]["new"], 0);
     assert_eq!(v["baseline"]["counts"]["clean"], 7);
-    assert_eq!(v["baseline"]["counts"]["no_verdict"], 2);
+    assert_eq!(v["baseline"]["counts"]["no_verdict"], 3);
 }
 
 #[test]
@@ -2915,7 +2925,11 @@ fn only_runs_exactly_the_named_categories() {
     assert_eq!(code(&o), 0, "{}", err(&o));
     assert_eq!(
         finding_ids(&env.dir.path().join("sentihelx-report.json")),
-        ["cors-reflected-credentials", "cookies-flags"]
+        [
+            "cors-reflected-credentials",
+            "cookies-flags",
+            "cookies-samesite"
+        ]
     );
     assert!(err(&o).contains("Scope: only cors, cookies"), "{}", err(&o));
 }
@@ -2950,6 +2964,7 @@ fn checks_lists_the_enabled_checks_on_stdout_with_their_categories() {
             ("auth-bypass-admin", "auth", "no"),
             ("idor-second-identity", "idor", "yes"),
             ("cookies-flags", "cookies", "no"),
+            ("cookies-samesite", "cookies", "no"),
             ("headers-security-basic", "headers", "no"),
             ("exposed-files", "exposure", "no"),
         ]
@@ -3103,15 +3118,16 @@ fn dry_run_without_base_path_prints_the_plan_exactly_as_before() {
     assert_eq!(
         plan_checks(&err(&o)).replace("\r\n", "\n"),
         "Checks:\n\
-         \x20 [1/9] headers-csp-script-unsafe (GET /)\n\
-         \x20 [2/9] headers-csp-style-unsafe (GET /)\n\
-         \x20 [3/9] cors-reflected-credentials (OPTIONS /api/*)\n\
-         \x20 [4/9] auth-bypass-admin (GET /admin)\n\
-         \x20 [5/9] idor-second-identity (GET /api/resource/{id})\n\
-         \x20 [6/9] legacy-probe-disabled (GET /) [disabled]\n\
-         \x20 [7/9] cookies-flags (GET /)\n\
-         \x20 [8/9] headers-security-basic (GET /)\n\
-         \x20 [9/9] exposed-files (GET /)\n\
+         \x20 [1/10] headers-csp-script-unsafe (GET /)\n\
+         \x20 [2/10] headers-csp-style-unsafe (GET /)\n\
+         \x20 [3/10] cors-reflected-credentials (OPTIONS /api/*)\n\
+         \x20 [4/10] auth-bypass-admin (GET /admin)\n\
+         \x20 [5/10] idor-second-identity (GET /api/resource/{id})\n\
+         \x20 [6/10] legacy-probe-disabled (GET /) [disabled]\n\
+         \x20 [7/10] cookies-flags (GET /)\n\
+         \x20 [8/10] cookies-samesite (GET /)\n\
+         \x20 [9/10] headers-security-basic (GET /)\n\
+         \x20 [10/10] exposed-files (GET /)\n\
          --dry-run: no request was sent.\n"
     );
 }
@@ -3127,13 +3143,13 @@ fn dry_run_with_base_path_prints_the_composed_paths_and_the_prefix() {
     let e = err(&o);
     assert!(e.contains("\nBase path: /app\n"), "{e}");
     for line in [
-        "[1/9] headers-csp-script-unsafe (GET /app/)",
-        "[3/9] cors-reflected-credentials (OPTIONS /app/api/*)",
-        "[4/9] auth-bypass-admin (GET /app/admin)",
-        "[5/9] idor-second-identity (GET /app/api/resource/{id})",
+        "[1/10] headers-csp-script-unsafe (GET /app/)",
+        "[3/10] cors-reflected-credentials (OPTIONS /app/api/*)",
+        "[4/10] auth-bypass-admin (GET /app/admin)",
+        "[5/10] idor-second-identity (GET /app/api/resource/{id})",
         // The override is shown below the prefix; the note keeps the catalog's own path.
-        "[7/9] cookies-flags (GET /app/c) [path override; catalog: /]",
-        "[9/9] exposed-files (GET /app/)",
+        "[7/10] cookies-flags (GET /app/c) [path override; catalog: /]",
+        "[10/10] exposed-files (GET /app/)",
     ] {
         assert!(e.contains(line), "{line}\n{e}");
     }
@@ -3186,7 +3202,7 @@ fn scan_with_base_path_sends_every_request_below_the_prefix() {
     let o = env.scan(&env.url(), &["--yes"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     let lines = request_lines(&t);
-    assert_eq!(lines.len(), 21, "{lines:?}");
+    assert_eq!(lines.len(), 22, "{lines:?}");
     assert!(
         lines
             .iter()
@@ -3368,7 +3384,7 @@ fn a_target_credential_reaches_only_its_checks_and_never_the_output() {
             .iter()
             .filter(|r| r.contains(&format!("authorization: Bearer {CRED_CANARY}")))
             .count();
-        assert_eq!((seen.len(), carried), (21, 7), "{fmt}");
+        assert_eq!((seen.len(), carried), (22, 8), "{fmt}");
         surfaces.push(out(&o));
         surfaces.push(err(&o));
         for entry in std::fs::read_dir(env.dir.path()).unwrap().flatten() {
@@ -3400,11 +3416,12 @@ fn a_target_credential_reaches_only_its_checks_and_never_the_output() {
             "headers-csp-style-unsafe",
             "cors-reflected-credentials",
             "cookies-flags",
+            "cookies-samesite",
             "headers-security-basic"
         ]
     );
     let md = std::fs::read_to_string(env.report()).unwrap();
-    assert_eq!(md.matches("[auth]").count(), 5, "{md}");
+    assert_eq!(md.matches("[auth]").count(), 6, "{md}");
 }
 
 #[test]
@@ -3412,15 +3429,15 @@ fn dry_run_shows_the_credential_kind_and_which_checks_send_it_and_never_the_valu
     for (table, shown) in [
         (
             format!("type = \"bearer\"\nvalue = \"{CRED_CANARY}\""),
-            "Credential: bearer, sent by 5 of 9 checks\n",
+            "Credential: bearer, sent by 6 of 10 checks\n",
         ),
         (
             format!("type = \"header\"\nname = \"X-Api-Key\"\nvalue = \"{CRED_CANARY}\""),
-            "Credential: header X-Api-Key, sent by 5 of 9 checks\n",
+            "Credential: header X-Api-Key, sent by 6 of 10 checks\n",
         ),
         (
             format!("type = \"cookie\"\nvalue = \"sid={CRED_CANARY}\""),
-            "Credential: cookie, sent by 5 of 9 checks\n",
+            "Credential: cookie, sent by 6 of 10 checks\n",
         ),
     ] {
         let t = target_server();
@@ -3444,6 +3461,7 @@ fn dry_run_shows_the_credential_kind_and_which_checks_send_it_and_never_the_valu
                 "headers-csp-style-unsafe",
                 "cors-reflected-credentials",
                 "cookies-flags",
+                "cookies-samesite",
                 "headers-security-basic"
             ],
             "{}",

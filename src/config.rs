@@ -1389,7 +1389,7 @@ allowed_methods = ["GET", "HEAD", "OPTIONS"]
     #[test]
     fn config_real_catalog_loads() {
         let cat = load_catalog(CATALOG).expect("catalog.toml must be valid");
-        assert_eq!(cat.tests.len(), 8);
+        assert_eq!(cat.tests.len(), 9);
         // A published catalog carries no discarded checks: users would see them as NotRun.
         assert!(cat.tests.iter().all(|t| t.enabled));
         let idor = cat

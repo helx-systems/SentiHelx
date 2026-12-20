@@ -203,9 +203,15 @@ fn target_server() -> Server {
     })
 }
 
-/// Reflects the whole request (credentials included) in the response body.
+/// Reflects the whole request (credentials included) in the response body, and sets a cookie so the cookie checks run.
 fn echo_server() -> Server {
-    serve(|req| http("200 OK", "", req))
+    serve(|req| {
+        http(
+            "200 OK",
+            "Set-Cookie: sid=1; HttpOnly; SameSite=Lax\r\n",
+            req,
+        )
+    })
 }
 
 /// A tempdir with a `targets.toml` that lists `port`, with distinctive credentials when `auth`.
@@ -841,7 +847,7 @@ fn list_targets_and_plan_say_a_credential_exists_and_never_show_it() {
     let plan: Value = serde_json::from_str(&text(&r, 0)).unwrap();
     assert_eq!(
         plan["credential"],
-        json!({"type": "header", "name": "X-Api-Key", "sent_by": 5, "of": 8})
+        json!({"type": "header", "name": "X-Api-Key", "sent_by": 6, "of": 9})
     );
     let marked: Vec<&str> = plan["checks"]
         .as_array()
@@ -857,6 +863,7 @@ fn list_targets_and_plan_say_a_credential_exists_and_never_show_it() {
             "headers-csp-style-unsafe",
             "cors-reflected-credentials",
             "cookies-flags",
+            "cookies-samesite",
             "headers-security-basic"
         ]
     );
@@ -897,7 +904,7 @@ fn a_scan_behind_a_login_marks_the_checks_that_saw_it_and_never_leaks_the_creden
         .iter()
         .filter(|f| f["authenticated"] == true)
         .count();
-    assert_eq!(authenticated, 5, "{report}");
+    assert_eq!(authenticated, 6, "{report}");
     let degraded = findings
         .iter()
         .filter(|f| f["status"] == "degraded")

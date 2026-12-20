@@ -24,13 +24,14 @@ const MAX_BODY: u64 = 1024 * 1024;
 const SNIPPET_CHARS: usize = 2000;
 const EVIL_ORIGIN: &str = "https://evil.example";
 /// Checks that `dispatch` knows how to run; `config::load_catalog` rejects any other on enabled checks.
-pub const CHECKS: [&str; 8] = [
+pub const CHECKS: [&str; 9] = [
     "csp_script_unsafe_inline",
     "csp_style_unsafe_inline",
     "cors_matrix",
     "auth_bypass_baseline",
     "idor_cross_identity",
     "cookie_flags",
+    "cookie_samesite",
     "security_headers",
     "exposed_files",
 ];
@@ -51,11 +52,12 @@ pub const NEEDS_AUTH: [&str; 1] = ["idor_cross_identity"];
 /// added later does not receive the credential by omission. `auth_bypass_baseline` stays anonymous (with a session
 /// its answer would be a false positive), `exposed_files` probes paths and `idor_cross_identity` brings its own two
 /// identities.
-pub const CREDENTIAL_CHECKS: [&str; 5] = [
+pub const CREDENTIAL_CHECKS: [&str; 6] = [
     "csp_script_unsafe_inline",
     "csp_style_unsafe_inline",
     "cors_matrix",
     "cookie_flags",
+    "cookie_samesite",
     "security_headers",
 ];
 
@@ -653,6 +655,7 @@ impl<'a> Ctx<'a> {
             "auth_bypass_baseline" => self.auth_bypass(t, log),
             "idor_cross_identity" => self.idor(t, now, log),
             "cookie_flags" => self.cookie_flags(t, log),
+            "cookie_samesite" => self.cookie_samesite(t, log),
             "security_headers" => self.security_headers(t, log),
             "exposed_files" => self.exposed_files(t, log),
             _ => Err(Stop::NotRun("unknown check".into())),
@@ -813,6 +816,16 @@ impl<'a> Ctx<'a> {
         Ok(verdict)
     }
 
+    /// Only names and flags of each `Set-Cookie`, like `cookie_flags`. Its own request, as every check does.
+    fn cookie_samesite(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
+        let r = self.exec(log, &t.method, path_of(t)?, vec![])?;
+        let lines: Vec<&str> = r.headers_named("set-cookie").collect();
+        if lines.is_empty() {
+            return Err(Stop::NotRun("no cookies set".into()));
+        }
+        Ok(samesite_verdict(&lines))
+    }
+
     fn security_headers(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
         let r = self.exec(log, &t.method, path_of(t)?, vec![])?;
         let mut missing = Vec::new();
@@ -962,6 +975,26 @@ fn framing_protected(r: &Resp) -> bool {
 /// Cookies that Laravel/Django leave readable by JavaScript on purpose (CSRF double submit).
 const CSRF_COOKIES: [&str; 2] = ["XSRF-TOKEN", "csrftoken"];
 
+/// Name and lower-cased attributes of a `Set-Cookie` line. Without a valid `=` the first segment is the cookie's
+/// value: the name comes out as the mask and the value never reaches the evidence.
+fn cookie_parts(line: &str) -> (&str, Vec<String>) {
+    let mut parts = line.split(';');
+    let name = parts
+        .next()
+        .and_then(|c| c.split_once('='))
+        .map(|(n, _)| n.trim())
+        .filter(|n| redact::is_cookie_name(n))
+        .unwrap_or(redact::MASK);
+    (name, parts.map(|a| a.trim().to_ascii_lowercase()).collect())
+}
+
+/// RFC 6265 5.2: the attribute is recognized by its name; the value of `HttpOnly=x` is ignored.
+fn has_attr(attrs: &[String], flag: &str) -> bool {
+    attrs
+        .iter()
+        .any(|a| a.split('=').next().is_some_and(|k| k.trim() == flag))
+}
+
 /// `cookie_flags` verdict over the `Set-Cookie` lines. `Secure` is only required on https;
 /// `HttpOnly` is not required of the `CSRF_COOKIES` cookies (exact name).
 fn cookie_verdict(lines: &[&str], https: bool) -> String {
@@ -970,21 +1003,8 @@ fn cookie_verdict(lines: &[&str], https: bool) -> String {
     let mut csrf_exempt = Vec::new();
     let mut insecure_http = false;
     for line in lines {
-        let mut parts = line.split(';');
-        // Without a valid `=` the segment is the cookie's value: it never reaches the evidence.
-        let name = parts
-            .next()
-            .and_then(|c| c.split_once('='))
-            .map(|(n, _)| n.trim())
-            .filter(|n| redact::is_cookie_name(n))
-            .unwrap_or(redact::MASK);
-        let attrs: Vec<String> = parts.map(|a| a.trim().to_ascii_lowercase()).collect();
-        // RFC 6265 5.2: the attribute is recognized by its name; the value of `HttpOnly=x` is ignored.
-        let has = |flag: &str| {
-            attrs
-                .iter()
-                .any(|a| a.split('=').next().is_some_and(|k| k.trim() == flag))
-        };
+        let (name, attrs) = cookie_parts(line);
+        let has = |flag: &str| has_attr(&attrs, flag);
         let exempt = CSRF_COOKIES.iter().any(|c| name.eq_ignore_ascii_case(c));
         let mut missing = Vec::new();
         if !has("httponly") {
@@ -1034,6 +1054,47 @@ fn cookie_verdict(lines: &[&str], https: bool) -> String {
             "HttpOnly"
         };
         format!("OK: {} cookie(s) with {flags}{info}", lines.len())
+    } else {
+        format!("VULNERABLE: cookie {}{info}", weak.join("; "))
+    }
+}
+
+/// `cookie_samesite` verdict over the `Set-Cookie` lines (never empty). A problem is `SameSite=None` without
+/// `Secure`, on any scheme, or a value other than Strict, Lax or None; the last `SameSite` of a cookie wins, as in a
+/// browser. No `SameSite` is information only, and the invalid value is not echoed: it is the target's text.
+fn samesite_verdict(lines: &[&str]) -> String {
+    let mut weak = Vec::new();
+    let mut absent = Vec::new();
+    for line in lines {
+        let (name, attrs) = cookie_parts(line);
+        let samesite = attrs
+            .iter()
+            .rev()
+            .map(|a| a.split_once('=').unwrap_or((a, "")))
+            .find(|(k, _)| k.trim() == "samesite")
+            .map(|(_, v)| v.trim());
+        match samesite {
+            None => absent.push(format!("'{name}'")),
+            Some("none") if !has_attr(&attrs, "secure") => {
+                weak.push(format!("'{name}' has SameSite=None without Secure"));
+            }
+            Some("none" | "lax" | "strict") => {}
+            Some(_) => weak.push(format!("'{name}' has an invalid SameSite value")),
+        }
+    }
+    let info = if absent.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " | SameSite absent (informational only): {}",
+            absent.join(", ")
+        )
+    };
+    if weak.is_empty() {
+        format!(
+            "OK: {} cookie(s) without SameSite=None lacking Secure or an invalid SameSite{info}",
+            lines.len()
+        )
     } else {
         format!("VULNERABLE: cookie {}{info}", weak.join("; "))
     }
@@ -1766,9 +1827,9 @@ mod tests {
         let cat = load_catalog(crate::config::DEFAULT_CATALOG).unwrap();
         let findings = run(&cat, &t, fx.addr, NOW, &mut |_| {});
         let seen = seen.lock().unwrap();
-        // 1 + 1 csp, 3 cors, 2 auth-bypass, 1 idor, 1 cookies, 1 headers, 1 baseline + 11 probes of exposed-files.
-        assert_eq!(seen.len(), 22, "{seen:?}");
-        assert_eq!(fx.hits(), 22);
+        // 1 + 1 csp, 3 cors, 2 auth-bypass, 1 idor, 1 cookies, 1 samesite, 1 headers, 1 baseline + 11 probes of exposed-files.
+        assert_eq!(seen.len(), 23, "{seen:?}");
+        assert_eq!(fx.hits(), 23);
         assert!(seen.iter().all(|p| p.starts_with("/app/")), "{seen:?}");
         assert!(seen.iter().all(|p| !p.contains("//")), "{seen:?}");
         // Both baselines (auth-bypass and exposed-files) are random paths: the auth-bypass one is a literal in
@@ -1776,9 +1837,14 @@ mod tests {
         let random = |prefix: &str| seen.iter().filter(|p| p.starts_with(prefix)).count();
         assert_eq!(random("/app/sentihelx-"), 2, "{seen:?}");
         assert_eq!(random("/sentihelx-"), 0, "{seen:?}");
-        assert_eq!(findings.len(), 8);
+        assert_eq!(findings.len(), 9);
         for f in &findings {
-            assert_eq!(f.status, Status::Ran, "{}: {:?}", f.test_id, f.status);
+            if f.test_id == "cookies-samesite" {
+                // The fixture sets no cookie; the request was still sent and counted above.
+                assert_eq!(f.status, Status::NotRun("no cookies set".into()));
+            } else {
+                assert_eq!(f.status, Status::Ran, "{}: {:?}", f.test_id, f.status);
+            }
         }
     }
 
@@ -2243,6 +2309,141 @@ mod tests {
         let fx = spawn(|_| reply(429, &[], "x"));
         let f = run_one("cookie_flags", "GET", "path = \"/\"", &fx, None);
         assert!(matches!(f.status, Status::Degraded(_)), "{:?}", f.status);
+    }
+
+    /// One response with the given `Set-Cookie` lines; the finding of `cookie_samesite` and the requests it took.
+    fn samesite_of(lines: &[&str]) -> (Finding, usize) {
+        let lines: Vec<String> = lines.iter().map(|l| (*l).to_string()).collect();
+        let fx = spawn(move |_| {
+            let headers: Vec<(&str, &str)> =
+                lines.iter().map(|l| ("Set-Cookie", l.as_str())).collect();
+            reply(200, &headers, "ok")
+        });
+        let f = run_one("cookie_samesite", "GET", "path = \"/\"", &fx, None);
+        (f, fx.hits())
+    }
+
+    fn samesite_evidence(line: &str) -> String {
+        samesite_of(&[line]).0.evidence
+    }
+
+    #[test]
+    fn runner_samesite_none_without_secure_is_vulnerable_where_cookie_flags_says_ok() {
+        // Over http `cookie_flags` does not evaluate Secure, so this cookie passes it: the gap the new check closes.
+        let line: &'static str = "sid=SECRET-VALUE-1; HttpOnly; SameSite=None";
+        let fx = spawn(move |_| reply(200, &[("Set-Cookie", line)], "ok"));
+        let flags = run_one("cookie_flags", "GET", "path = \"/\"", &fx, None);
+        assert!(flags.evidence.starts_with("OK"), "{}", flags.evidence);
+        let (f, hits) = samesite_of(&["sid=SECRET-VALUE-1; HttpOnly; SameSite=None"]);
+        assert_eq!(f.status, Status::Ran);
+        assert!(
+            f.evidence
+                .starts_with("VULNERABLE: cookie 'sid' has SameSite=None without Secure"),
+            "{}",
+            f.evidence
+        );
+        assert_eq!(hits, 1);
+        assert!(!format!("{f:?}").contains("SECRET-VALUE"));
+        // The same cookie with Secure is what the spec asks for.
+        assert!(samesite_evidence("sid=1; HttpOnly; Secure; SameSite=None").starts_with("OK"));
+    }
+
+    #[test]
+    fn runner_samesite_accepts_lax_strict_and_none_in_any_case() {
+        for v in [
+            "a=1; SameSite=Lax",
+            "a=1; samesite=STRICT",
+            "a=1; SAMESITE=lAx",
+            "a=1; Secure; SameSite=None",
+            "a=1; SECURE; SameSite=NONE",
+        ] {
+            let e = samesite_evidence(v);
+            assert!(e.starts_with("OK"), "{v}: {e}");
+        }
+    }
+
+    #[test]
+    fn runner_samesite_invalid_values_are_vulnerable_without_echoing_them() {
+        for v in [
+            "a=1; SameSite=Bogus-TARGET-TEXT",
+            "a=1; SameSite",
+            "a=1; SameSite=",
+            "a=1; SameSite=\"Lax\"",
+            "a=1; SameSite=Lax None",
+        ] {
+            let e = samesite_evidence(v);
+            assert!(
+                e.starts_with("VULNERABLE: cookie 'a' has an invalid SameSite value"),
+                "{v}: {e}"
+            );
+            assert!(!e.contains("TARGET-TEXT"), "{e}");
+        }
+    }
+
+    #[test]
+    fn runner_samesite_absent_is_information_not_a_finding() {
+        let e = samesite_evidence("theme=dark; Secure; HttpOnly");
+        assert!(e.starts_with("OK: 1 cookie"), "{e}");
+        assert!(
+            e.contains("SameSite absent (informational only): 'theme'"),
+            "{e}"
+        );
+        // No guess from the cookie name: `sid`, `auth` and `token` are substrings of innocent names.
+        let e = samesite_evidence("session_id=1; HttpOnly");
+        assert!(e.starts_with("OK"), "{e}");
+    }
+
+    #[test]
+    fn runner_samesite_the_last_attribute_of_a_cookie_wins() {
+        assert!(samesite_evidence("a=1; SameSite=None; SameSite=Lax").starts_with("OK"));
+        assert!(samesite_evidence("a=1; SameSite=Lax; SameSite=None").starts_with("VULNERABLE"));
+    }
+
+    #[test]
+    fn runner_samesite_names_only_the_weak_cookies() {
+        let (f, _) = samesite_of(&[
+            "good=1; Secure; SameSite=Lax",
+            "bad=2; SameSite=None",
+            "plain=3",
+        ]);
+        assert!(
+            f.evidence
+                .starts_with("VULNERABLE: cookie 'bad' has SameSite=None without Secure |"),
+            "{}",
+            f.evidence
+        );
+        assert!(!f.evidence.contains("'good'"), "{}", f.evidence);
+        assert!(f.evidence.contains("absent (informational only): 'plain'"));
+    }
+
+    #[test]
+    fn runner_samesite_without_set_cookie_is_not_run_never_ok() {
+        let (f, hits) = samesite_of(&[]);
+        assert_eq!(f.status, Status::NotRun("no cookies set".into()));
+        assert!(!f.evidence.starts_with("OK"), "{}", f.evidence);
+        assert_eq!(hits, 1);
+    }
+
+    #[test]
+    fn runner_samesite_429_and_timeout_are_not_ok() {
+        let fx = spawn(|_| reply(429, &[("Set-Cookie", "a=1; SameSite=Lax")], "x"));
+        let f = run_one("cookie_samesite", "GET", "path = \"/\"", &fx, None);
+        assert!(matches!(f.status, Status::Degraded(_)), "{:?}", f.status);
+        let hang = spawn(|_| None);
+        let t = target(format!("http://{}", hang.addr), None);
+        let out = run_with_timeout(
+            &catalog("cookie_samesite", "GET", "path = \"/\""),
+            &t,
+            hang.addr,
+            NOW,
+            Duration::from_millis(300),
+            &mut |_| {},
+        );
+        assert!(
+            matches!(out[0].status, Status::TimedOut(_)),
+            "{:?}",
+            out[0].status
+        );
     }
 
     #[test]
@@ -3522,12 +3723,12 @@ http_requests_total{user=\"u-secret\"} 7
         .unwrap();
         let t = target(format!("http://{}", fx.addr), None);
         let out = run(&cat, &t, fx.addr, NOW, &mut |_| {});
-        assert_eq!(out.len(), 9);
+        assert_eq!(out.len(), 10);
         for (i, f) in out.iter().enumerate() {
             assert_eq!(f.order, i);
             assert_eq!(f.id, format!("{}#1", f.test_id));
         }
-        assert!(matches!(out[8].status, Status::NotRun(_))); // disabled, appended last
+        assert!(matches!(out[9].status, Status::NotRun(_))); // disabled, appended last
         assert_eq!(
             out[4].status,
             Status::NotRun("second identity missing".into())
@@ -3814,11 +4015,12 @@ path_template = \"/r/{id}\"",
                 .count()
         }
 
-        const CREDENTIAL_TESTS: [&str; 5] = [
+        const CREDENTIAL_TESTS: [&str; 6] = [
             "headers-csp-script-unsafe",
             "headers-csp-style-unsafe",
             "cors-reflected-credentials",
             "cookies-flags",
+            "cookies-samesite",
             "headers-security-basic",
         ];
 
@@ -3838,11 +4040,11 @@ path_template = \"/r/{id}\"",
         }
 
         #[test]
-        fn only_the_listed_checks_send_it_and_seven_of_twenty_one_requests_carry_it() {
+        fn only_the_listed_checks_send_it_and_eight_of_twenty_two_requests_carry_it() {
             let (fx, seen) = gated("authorization", format!("Bearer {CANARY}"));
             let findings = scan(&fx, &target_with(&fx, Some(bearer())));
-            assert_eq!(seen.lock().unwrap().len(), 21);
-            assert_eq!(count(&seen, "authorization"), 7);
+            assert_eq!(seen.lock().unwrap().len(), 22);
+            assert_eq!(count(&seen, "authorization"), 8);
             // One header per request, never two.
             for (_, headers) in seen.lock().unwrap().iter() {
                 let n = headers.iter().filter(|(k, _)| k == "authorization").count();
@@ -3878,7 +4080,7 @@ path_template = \"/r/{id}\"",
             }
             let idor = by_id(&findings, "idor-second-identity");
             assert!(matches!(idor.status, Status::NotRun(_)) && !idor.authenticated);
-            // The five checks behind the login see the real answers, not the wall.
+            // The six checks behind the login see the real answers, not the wall.
             for id in CREDENTIAL_TESTS {
                 assert_eq!(by_id(&findings, id).status, Status::Ran, "{id}");
             }
@@ -3893,10 +4095,16 @@ path_template = \"/r/{id}\"",
             let findings = scan(&fx, &target_with(&fx, None));
             assert_eq!(count(&seen, "authorization"), 0);
             assert!(findings.iter().all(|f| !f.authenticated));
+            // The wall sets no cookie, so cookies-samesite has nothing to read; the other five answer.
             assert!(findings
                 .iter()
                 .filter(|f| CREDENTIAL_TESTS.contains(&f.test_id.as_str()))
+                .filter(|f| f.test_id != "cookies-samesite")
                 .all(|f| f.status == Status::Ran));
+            assert_eq!(
+                by_id(&findings, "cookies-samesite").status,
+                Status::NotRun("no cookies set".into())
+            );
         }
 
         #[test]
@@ -3985,8 +4193,9 @@ path_template = \"/r/{id}\"",
                     assert_ne!(origins[0].1, CANARY);
                 }
             }
-            // The other four checks do send it.
+            // The other five checks do send it.
             assert!(by_id(&findings, "cookies-flags").authenticated);
+            assert!(by_id(&findings, "cookies-samesite").authenticated);
         }
 
         /// Every output a finding can reach: the three report formats and the triage prompt.
@@ -4116,7 +4325,15 @@ path_template = \"/r/{id}\"",
             let fx = spawn(|_| reply(403, &[], "forbidden"));
             let findings = scan(&fx, &target_with(&fx, Some(bearer())));
             for id in CREDENTIAL_TESTS {
-                assert_eq!(by_id(&findings, id).status, Status::Ran, "{id}");
+                if id == "cookies-samesite" {
+                    // A 403 is not a 401, and it carries no cookie to read.
+                    assert_eq!(
+                        by_id(&findings, id).status,
+                        Status::NotRun("no cookies set".into())
+                    );
+                } else {
+                    assert_eq!(by_id(&findings, id).status, Status::Ran, "{id}");
+                }
             }
         }
 
@@ -4209,14 +4426,14 @@ path_template = \"/r/{id}\"",
             // Method not allowed: the run answers NotRun before the network.
             t.allowed_methods = vec!["GET".into()];
             assert!(!sent(&t).contains(&"cors-reflected-credentials".to_string()));
-            assert_eq!(sent(&t).len(), 4);
+            assert_eq!(sent(&t).len(), 5);
             // A path the base_path guard refuses is not requested.
             t.allowed_methods = vec!["GET".into(), "OPTIONS".into()];
             t.base_path = Some("/app".into());
             t.paths
                 .insert("headers-csp-script-unsafe".into(), "/..;/x".into());
             assert!(!sent(&t).contains(&"headers-csp-script-unsafe".to_string()));
-            assert_eq!(sent(&t).len(), 4);
+            assert_eq!(sent(&t).len(), 5);
             // A disabled check does not run.
             let mut off = cat.tests[0].clone();
             off.enabled = false;
