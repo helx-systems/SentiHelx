@@ -17,7 +17,7 @@ mod settings;
 mod triage;
 mod types;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -177,16 +177,20 @@ impl Format {
 
 #[derive(Args)]
 struct ScanArgs {
-    /// Target URL, e.g. http://127.0.0.1:3000 (if it is not in targets.toml you are asked to add it)
+    /// Target URL, e.g. http://127.0.0.1:3000 (if it is not in targets.toml you are asked to add it). Several
+    /// URLs scan each one in turn; with more than one, every URL must already be listed in targets.toml
     #[arg(
         value_name = "URL",
-        required_unless_present = "target",
-        conflicts_with = "target"
+        required_unless_present_any = ["target", "all"],
+        conflicts_with_all = ["target", "all"]
     )]
-    url: Option<String>,
-    /// Alias of the positional URL
+    url: Vec<String>,
+    /// Alias of the positional URL (one target)
     #[arg(long, hide = true)]
     target: Option<String>,
+    /// Scan every target in targets.toml, in file order
+    #[arg(long, conflicts_with = "target")]
+    all: bool,
     /// quick: headers, cors, cookies and exposure, no credentials. full: every enabled check
     #[arg(long, value_enum, default_value = "full")]
     profile: scan::Profile,
@@ -381,16 +385,26 @@ fn main() -> ExitCode {
     }
 }
 
+/// One target of the run, fully resolved: nothing in here sends a request.
+struct Planned<'a> {
+    target: &'a Target,
+    prepared: scan::Prepared,
+    report_path: PathBuf,
+}
+
 fn scan(args: &ScanArgs) -> Result<(), CliError> {
     // The whole configuration is resolved before touching anything: an error here is exit 1 with no requests.
-    // clap guarantees exactly one of the positional URL and its `--target` alias.
-    let url = args
+    // clap guarantees the positional URLs, the `--target` alias or `--all`, and only one of them.
+    let given: Vec<&str> = args
         .url
-        .as_deref()
-        .or(args.target.as_deref())
-        .unwrap_or_default()
-        .trim();
-    config::validate_target_url(url).map_err(config_err)?;
+        .iter()
+        .map(String::as_str)
+        .chain(args.target.as_deref())
+        .map(str::trim)
+        .collect();
+    for url in &given {
+        config::validate_target_url(url).map_err(config_err)?;
+    }
     check_env_vars()?;
     let file = settings::load(args.llm.config.as_deref()).map_err(config_err)?;
     let backend = args.llm.backend(&file)?;
@@ -431,8 +445,26 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
             ))
         }
     };
-    if scan::authorize(&targets, url).is_err() {
-        offer_to_add(&targets_path, url)?;
+    let urls: Vec<String> = if args.all {
+        if targets.targets.is_empty() {
+            return Err(CliError::new(
+                EXIT_CONFIG,
+                format!(
+                    "--all: {} lists no targets. Fix: add one with `sentihelx init <url>`",
+                    targets_path.display()
+                ),
+            ));
+        }
+        targets.targets.iter().map(|t| t.url.clone()).collect()
+    } else {
+        given.iter().map(|u| (*u).to_owned()).collect()
+    };
+    let n = urls.len();
+    if n > 1 {
+        check_batch(args, &urls, &report_path)?;
+    } else if scan::authorize(&targets, &urls[0]).is_err() {
+        // One target keeps today's flow: in a terminal the owner may add it.
+        offer_to_add(&targets_path, &urls[0])?;
         let src = std::fs::read_to_string(&targets_path).map_err(|e| {
             CliError::new(
                 EXIT_CONFIG,
@@ -442,26 +474,42 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         targets = config::load_targets(&src)
             .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?;
     }
-    let target: &Target = scan::authorize(&targets, url).map_err(|_| {
-        CliError::new(
-            EXIT_CONFIG,
-            format!(
-                "{} is still not in {} after the add",
-                baseline::display_url(url),
-                targets_path.display()
-            ),
-        )
-    })?;
+    // All or nothing: a URL that is not listed stops the whole run before the first request.
+    let selected: Vec<&Target> = urls
+        .iter()
+        .map(|url| {
+            scan::authorize(&targets, url).map_err(|_| {
+                if n > 1 {
+                    CliError::new(
+                        EXIT_CONFIG,
+                        format!(
+                            "{} No request was sent to any of the {n} targets: with several targets, every URL must be listed first.",
+                            not_listed_msg(&targets_path, url)
+                        ),
+                    )
+                } else {
+                    CliError::new(
+                        EXIT_CONFIG,
+                        format!(
+                            "{} is still not in {} after the add",
+                            baseline::display_url(url),
+                            targets_path.display()
+                        ),
+                    )
+                }
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let report_paths = vec![report_path.clone(); n];
 
-    // The baseline is read and validated in full before resolving DNS or sending anything (and before writing
-    // the report, which may be the same file).
-    let fingerprint = config::target_fingerprint(target);
+    // The baseline (one target only, see `check_batch`) is read and validated in full before resolving DNS or
+    // sending anything (and before writing the report, which may be the same file).
     let baseline = args
         .baseline
         .as_deref()
         .map(|path| {
             let b = baseline::load(path)?;
-            b.check_target(&target.url)?;
+            b.check_target(&selected[0].url)?;
             Ok(b)
         })
         .transpose()
@@ -478,37 +526,120 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
             scan::Profile::Full => "full (every enabled check)".to_owned(),
         },
     };
-    let prepared = scan::prepare(&catalog, target, &filter).map_err(|e| match e {
-        scan::ScanError::PathOverrides(e) => {
-            CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display()))
-        }
-        other => CliError::new(EXIT_CONFIG, other),
-    })?;
-    let catalog = &prepared.catalog;
+    // Every target is prepared (credential freshness, path overrides, DNS pin) before the first request.
+    let planned = selected
+        .iter()
+        .zip(report_paths)
+        .map(|(&target, report_path)| {
+            let prepared = scan::prepare(&catalog, target, &filter).map_err(|e| {
+                let msg = match e {
+                    scan::ScanError::PathOverrides(e) => {
+                        format!("{}: {e}", targets_path.display())
+                    }
+                    other => other.to_string(),
+                };
+                let msg = if n > 1 {
+                    format!("{}: {msg}", baseline::display_url(&target.url))
+                } else {
+                    msg
+                };
+                CliError::new(EXIT_CONFIG, msg)
+            })?;
+            Ok(Planned {
+                target,
+                prepared,
+                report_path,
+            })
+        })
+        .collect::<Result<Vec<_>, CliError>>()?;
 
-    print_plan(
-        &targets_path,
-        target,
-        prepared.addr,
-        catalog,
-        backend.as_ref(),
-        &scope,
-    );
+    for (i, p) in planned.iter().enumerate() {
+        if n > 1 {
+            eprintln!(
+                "target {}/{n}: {}",
+                i + 1,
+                baseline::display_url(&p.target.url)
+            );
+        }
+        print_plan(
+            &targets_path,
+            p.target,
+            p.prepared.addr,
+            &p.prepared.catalog,
+            backend.as_ref(),
+            &scope,
+        );
+    }
     if let (Some(path), Some(b)) = (&args.baseline, &baseline) {
-        print_baseline(path, b, &fingerprint);
+        print_baseline(path, b, &config::target_fingerprint(planned[0].target));
     }
     if args.dry_run {
         eprintln!("--dry-run: no request was sent.");
         return Ok(());
     }
-    confirm(args.yes)?;
+    confirm(args.yes, n)?;
+
+    if n == 1 {
+        return run_target(args, backend.as_ref(), &planned[0], baseline.as_ref());
+    }
+    Err(CliError::new(
+        EXIT_CONFIG,
+        "running several targets is not available yet: --dry-run shows their plans, or scan them one at a time",
+    ))
+}
+
+/// Checks that only make sense with several targets, before anything is sent: each URL once (compared as
+/// `authorize` does), and no `--report -` or `--baseline`.
+fn check_batch(args: &ScanArgs, urls: &[String], report_path: &Path) -> Result<(), CliError> {
+    let mut seen = HashSet::new();
+    for url in urls {
+        let parsed = config::validate_target_url(url).map_err(config_err)?;
+        if !seen.insert(config::canonical_url(&parsed)) {
+            return Err(CliError::new(
+                EXIT_CONFIG,
+                format!(
+                    "{} is given more than once. Fix: pass each target once",
+                    baseline::display_url(url)
+                ),
+            ));
+        }
+    }
+    if report_path == Path::new("-") {
+        return Err(CliError::new(
+            EXIT_CONFIG,
+            "--report - cannot hold several reports: stdout does not separate them. Fix: scan one target, or pass a file name",
+        ));
+    }
+    if args.baseline.is_some() {
+        return Err(CliError::new(
+            EXIT_CONFIG,
+            "--baseline compares one target: it cannot be used with several. Fix: scan that target alone",
+        ));
+    }
+    Ok(())
+}
+
+/// The run of one planned target: requests, triage, report and the `--fail-on` gate.
+fn run_target(
+    args: &ScanArgs,
+    backend: Option<&Backend>,
+    planned: &Planned,
+    baseline: Option<&Baseline>,
+) -> Result<(), CliError> {
+    let Planned {
+        target,
+        prepared,
+        report_path,
+    } = planned;
+    let fingerprint = config::target_fingerprint(target);
+    let catalog = &prepared.catalog;
 
     eprintln!("Running {} check(s)...", catalog.tests.len());
     let total = catalog.tests.len();
     let scan::Run {
         findings,
         generated_at: now,
-    } = scan::execute(&prepared, target, &mut |f| print_progress(f, total))
+    } = scan::execute(prepared, target, &mut |f| print_progress(f, total))
         .map_err(|e| CliError::new(EXIT_CONFIG, e))?;
     if is_interrupted() {
         return Err(CliError::new(
@@ -522,12 +653,9 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
             "Warning: LLM preset in text-only mode (no tools): the target's evidence cannot trigger actions."
         );
     }
-    let comparison = baseline
-        .as_ref()
-        .map(|b| b.compare(&findings, &fingerprint));
+    let comparison = baseline.map(|b| b.compare(&findings, &fingerprint));
     #[allow(unused_mut)] // only mutated in debug (test hook)
-    let (mut outcome, llm_failure) =
-        triage_findings(&findings, backend.as_ref(), &catalog.criteria());
+    let (mut outcome, llm_failure) = triage_findings(&findings, backend, &catalog.criteria());
     if is_interrupted() {
         return Err(CliError::new(
             EXIT_INTERRUPTED as u8,
@@ -552,7 +680,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         path: report_path.clone(),
     };
     // `--report -` (also via env or [paths]): the report goes to stdout and no file is created.
-    let to_stdout = report_path == Path::new("-");
+    let to_stdout = report_path.as_path() == Path::new("-");
     triage::publish(
         &findings,
         &outcome.verdicts,
@@ -858,7 +986,7 @@ fn ask(prompt: &str) -> Result<bool, CliError> {
 }
 
 /// Without a TTY and without --yes, consent is not assumed.
-fn confirm(yes: bool) -> Result<(), CliError> {
+fn confirm(yes: bool, targets: usize) -> Result<(), CliError> {
     if yes {
         return Ok(());
     }
@@ -868,7 +996,12 @@ fn confirm(yes: bool) -> Result<(), CliError> {
             "no interactive terminal and no --yes: no request is sent. Fix: run it in a terminal or add --yes",
         ));
     }
-    if ask("Send these checks to the target?")? {
+    let question = if targets > 1 {
+        format!("Send these checks to the {targets} targets above?")
+    } else {
+        "Send these checks to the target?".to_owned()
+    };
+    if ask(&question)? {
         Ok(())
     } else {
         Err(CliError::new(EXIT_DECLINED, "confirmation declined"))
@@ -884,6 +1017,15 @@ fn init_command(url: &str, targets_path: &Path) -> String {
     cmd
 }
 
+fn not_listed_msg(targets_path: &Path, url: &str) -> String {
+    format!(
+        "{} is not in {}. Ask the owner to run `{}` in a terminal.",
+        baseline::display_url(url),
+        targets_path.display(),
+        init_command(url, targets_path)
+    )
+}
+
 /// `url` is not in the allowlist. In a terminal the owner is asked and the target is appended to the file;
 /// otherwise nothing is written (`--yes` never adds a target). Returns Ok once the file lists it.
 fn offer_to_add(targets_path: &Path, url: &str) -> Result<(), CliError> {
@@ -891,11 +1033,7 @@ fn offer_to_add(targets_path: &Path, url: &str) -> Result<(), CliError> {
     if !interactive() {
         return Err(CliError::new(
             EXIT_CONFIG,
-            format!(
-                "{shown} is not in {}. Ask the owner to run `{}` in a terminal.",
-                targets_path.display(),
-                init_command(url, targets_path)
-            ),
+            not_listed_msg(targets_path, url),
         ));
     }
     eprintln!("{shown} is not in {}.", targets_path.display());

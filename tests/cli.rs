@@ -104,9 +104,15 @@ impl Env {
     }
 
     fn scan(&self, target: &str, extra: &[&str], envs: &[(&str, &str)]) -> Output {
+        self.scan_all_of(&[target], extra, envs)
+    }
+
+    /// `scan` with any number of positional URLs (none: `--all` goes in `extra`).
+    fn scan_all_of(&self, targets: &[&str], extra: &[&str], envs: &[(&str, &str)]) -> Output {
         let mut c = Command::new(env!("CARGO_BIN_EXE_sentihelx"));
         c.current_dir(self.dir.path())
-            .args(["scan", target])
+            .arg("scan")
+            .args(targets)
             .args(extra)
             .env_remove("SENTIHELX_LLM_CMD")
             .env_remove("SENTIHELX_LLM_KEY")
@@ -3593,4 +3599,244 @@ fn dry_run_counts_only_the_checks_that_pass_the_filter_and_has_no_credential_lin
     let o = env.scan(&env.url(), &["--dry-run", "--profile", "full"], &[]);
     assert!(!err(&o).contains("Credential:"), "{}", err(&o));
     assert!(!err(&o).contains("[auth]"), "{}", err(&o));
+}
+
+// Several targets in one run (issue #1).
+
+fn url_of(s: &Server) -> String {
+    format!("http://127.0.0.1:{}", s.port)
+}
+
+fn hits(s: &Server) -> usize {
+    s.hits.load(Ordering::SeqCst)
+}
+
+fn entry(s: &Server) -> String {
+    format!(
+        "[[target]]\nurl = \"{}\"\nowner = true\nallow_private = true\nallowed_methods = [\"GET\", \"OPTIONS\"]\n",
+        url_of(s)
+    )
+}
+
+/// An `Env` whose targets.toml lists every server, in the order given.
+fn batch_env(servers: &[&Server]) -> Env {
+    let env = Env::new(servers[0].port, false);
+    let body: String = servers.iter().map(|s| entry(s)).collect();
+    std::fs::write(env.dir.path().join("targets.toml"), body).unwrap();
+    env
+}
+
+/// File names in the working directory that a scan wrote (reports start with `sentihelx-report`).
+fn reports_in(env: &Env) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(env.dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with("sentihelx-report"))
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_dry_run_of_several_urls_prints_one_plan_per_target_in_order_and_sends_nothing() {
+    let (a, b) = (target_server(), target_server());
+    let env = batch_env(&[&a, &b]);
+    // Given in the reverse of the file order: the order of the command line wins.
+    let o = env.scan_all_of(&[&url_of(&b), &url_of(&a)], &["--dry-run"], &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    let e = err(&o);
+    let first = e
+        .find(&format!("target 1/2: {}\n", url_of(&b)))
+        .unwrap_or_else(|| panic!("{e}"));
+    let second = e
+        .find(&format!("target 2/2: {}\n", url_of(&a)))
+        .unwrap_or_else(|| panic!("{e}"));
+    assert!(first < second, "{e}");
+    assert_eq!(e.matches("\nTarget: ").count(), 2, "{e}");
+    assert_eq!(
+        e.matches("--dry-run: no request was sent.").count(),
+        1,
+        "{e}"
+    );
+    assert_eq!(hits(&a) + hits(&b), 0);
+    assert!(reports_in(&env).is_empty());
+}
+
+#[test]
+fn an_unlisted_url_anywhere_in_the_batch_stops_everything_before_any_request() {
+    let (a, b, u) = (target_server(), target_server(), target_server());
+    let env = batch_env(&[&a, &b]);
+    let before = std::fs::read_to_string(env.dir.path().join("targets.toml")).unwrap();
+    let (ua, ub, uu) = (url_of(&a), url_of(&b), url_of(&u));
+    for order in [[&uu, &ua, &ub], [&ua, &uu, &ub], [&ua, &ub, &uu]] {
+        let o = env.scan_all_of(&order.map(String::as_str), &["--yes"], &[]);
+        assert_eq!(code(&o), 1, "{order:?}: {}", err(&o));
+        assert!(
+            err(&o).contains(&format!("{uu} is not in targets.toml.")),
+            "{}",
+            err(&o)
+        );
+        assert!(err(&o).contains("No request was sent"), "{}", err(&o));
+        assert_eq!(hits(&a) + hits(&b) + hits(&u), 0, "{order:?}");
+        assert!(reports_in(&env).is_empty(), "{order:?}");
+        // Several targets never offer to add one, and `--yes` never edits the allowlist.
+        assert_eq!(
+            std::fs::read_to_string(env.dir.path().join("targets.toml")).unwrap(),
+            before
+        );
+    }
+}
+
+#[test]
+fn a_url_given_twice_exits_1_without_requests_even_if_spelled_differently() {
+    let (a, b) = (target_server(), target_server());
+    let env = batch_env(&[&a, &b]);
+    let spelled = format!("HTTP://127.0.0.1:{}/", a.port);
+    let o = env.scan_all_of(&[&url_of(&a), &url_of(&b), &spelled], &["--yes"], &[]);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(err(&o).contains("is given more than once"), "{}", err(&o));
+    assert_eq!(hits(&a) + hits(&b), 0);
+    assert!(reports_in(&env).is_empty());
+}
+
+#[test]
+fn report_dash_and_baseline_are_refused_with_several_targets_but_not_with_one() {
+    let (a, b) = (target_server(), target_server());
+    let env = batch_env(&[&a, &b]);
+    let two = [url_of(&a), url_of(&b)];
+    let two = [two[0].as_str(), two[1].as_str()];
+    let o = env.scan_all_of(&two, &["--yes", "--report", "-"], &[]);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(
+        err(&o).contains("--report - cannot hold several reports"),
+        "{}",
+        err(&o)
+    );
+    // The same through the environment, and with --dry-run: the refusal comes first.
+    let o = env.scan_all_of(&two, &["--dry-run"], &[("SENTIHELX_REPORT", "-")]);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(
+        err(&o).contains("--report - cannot hold several reports"),
+        "{}",
+        err(&o)
+    );
+    let base = env.dir.path().join("before.json");
+    let o = env.scan_all_of(&two, &["--yes", "--baseline", base.to_str().unwrap()], &[]);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(
+        err(&o).contains("--baseline compares one target"),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(hits(&a) + hits(&b), 0);
+    assert!(reports_in(&env).is_empty());
+    // One target: both still work (the baseline is the report of the first run).
+    let o = env.scan(
+        &url_of(&a),
+        &["--yes", "--report", "-", "--format", "json"],
+        &[],
+    );
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(out(&o).contains("sentihelx.report/1"), "{}", out(&o));
+    std::fs::write(&base, out(&o)).unwrap();
+    let o = env.scan(
+        &url_of(&a),
+        &["--yes", "--baseline", base.to_str().unwrap()],
+        &[],
+    );
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(err(&o).contains("Baseline: "), "{}", err(&o));
+}
+
+#[test]
+fn all_plans_every_listed_target_in_file_order() {
+    let (a, b, c) = (target_server(), target_server(), target_server());
+    let env = batch_env(&[&b, &c, &a]);
+    let o = env.scan_all_of(&[], &["--all", "--dry-run"], &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    let e = err(&o);
+    let at = |n: usize, s: &Server| {
+        e.find(&format!("target {n}/3: {}\n", url_of(s)))
+            .unwrap_or_else(|| panic!("{e}"))
+    };
+    assert!(at(1, &b) < at(2, &c) && at(2, &c) < at(3, &a), "{e}");
+    assert_eq!(hits(&a) + hits(&b) + hits(&c), 0);
+}
+
+#[test]
+fn all_with_an_empty_or_missing_targets_file_exits_1() {
+    let env = Env::new(1, false);
+    std::fs::write(env.dir.path().join("targets.toml"), "").unwrap();
+    let o = env.scan_all_of(&[], &["--all", "--yes"], &[]);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(
+        err(&o).contains("--all: targets.toml lists no targets"),
+        "{}",
+        err(&o)
+    );
+    std::fs::remove_file(env.dir.path().join("targets.toml")).unwrap();
+    let o = env.scan_all_of(&[], &["--all", "--yes"], &[]);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(
+        err(&o).contains("--all: targets.toml lists no targets"),
+        "{}",
+        err(&o)
+    );
+}
+
+#[test]
+fn all_conflicts_with_a_url_and_with_target() {
+    let a = target_server();
+    let env = batch_env(&[&a]);
+    for (urls, extra) in [
+        (vec![url_of(&a)], vec!["--all"]),
+        (vec![], vec!["--all", "--target", "http://127.0.0.1:1"]),
+    ] {
+        let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
+        let o = env.scan_all_of(&urls, &extra, &[]);
+        assert_eq!(code(&o), 2, "{extra:?}: {}", err(&o));
+        assert!(err(&o).contains("cannot be used with"), "{}", err(&o));
+    }
+    assert_eq!(hits(&a), 0);
+}
+
+#[test]
+fn an_expired_credential_in_one_target_stops_the_batch_before_any_request() {
+    let (a, b) = (target_server(), target_server());
+    let env = batch_env(&[&a, &b]);
+    // `[target.credential]` belongs to the last `[[target]]`: b.
+    let p = env.dir.path().join("targets.toml");
+    let mut s = std::fs::read_to_string(&p).unwrap();
+    s.push_str(&format!(
+        "[target.credential]\ntype = \"bearer\"\nvalue = \"{CRED_CANARY}\"\nexpires_at = \"2020-01-01T00:00:00Z\"\n"
+    ));
+    std::fs::write(&p, s).unwrap();
+    let o = env.scan_all_of(&[], &["--all", "--yes"], &[]);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(
+        err(&o).contains(&format!("{}: ", url_of(&b))),
+        "{}",
+        err(&o)
+    );
+    assert!(err(&o).contains("expired"), "{}", err(&o));
+    assert!(!err(&o).contains(CRED_CANARY), "{}", err(&o));
+    assert_eq!(hits(&a) + hits(&b), 0);
+    assert!(reports_in(&env).is_empty());
+}
+
+#[test]
+fn several_targets_without_a_terminal_and_without_yes_ask_once_and_send_nothing() {
+    let (a, b) = (target_server(), target_server());
+    let env = batch_env(&[&a, &b]);
+    let o = env.scan_all_of(&[], &["--all"], &[]);
+    assert_eq!(code(&o), 2, "{}", err(&o));
+    // Both plans came first, then the single refusal.
+    assert_eq!(err(&o).matches("\nTarget: ").count(), 2, "{}", err(&o));
+    assert_eq!(
+        err(&o).matches("no interactive terminal").count(),
+        1,
+        "{}",
+        err(&o)
+    );
+    assert_eq!(hits(&a) + hits(&b), 0);
 }
