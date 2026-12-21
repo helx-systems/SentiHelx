@@ -21,7 +21,6 @@ use crate::types::{Finding, Status};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BODY: u64 = 1024 * 1024;
-const SNIPPET_CHARS: usize = 2000;
 const EVIL_ORIGIN: &str = "https://evil.example";
 /// Checks that `dispatch` knows how to run; `config::load_catalog` rejects any other on enabled checks.
 pub const CHECKS: [&str; 12] = [
@@ -579,26 +578,14 @@ impl<'a> Ctx<'a> {
         })
     }
 
-    /// Sends a request, records it redacted and stops on 429.
+    /// Sends a request, records it redacted and stops on 429. The response body never enters the
+    /// `Finding`: it can hold personal data or secrets; checks read it in memory from the returned `Resp`.
     fn exec(
         &self,
         log: &mut Log,
         method: &str,
         path: &str,
         headers: Vec<(String, String)>,
-    ) -> Result<Resp, Stop> {
-        self.exec_with(log, method, path, headers, true)
-    }
-
-    /// Same as `exec`; with `show_body = false` the body does not enter the `Finding` (target files that
-    /// may carry real secrets).
-    fn exec_with(
-        &self,
-        log: &mut Log,
-        method: &str,
-        path: &str,
-        headers: Vec<(String, String)>,
-        show_body: bool,
     ) -> Result<Resp, Stop> {
         // Per-request too: a multi-probe check must not keep sending after the first Ctrl+C.
         if crate::is_interrupted() {
@@ -632,21 +619,11 @@ impl<'a> Ctx<'a> {
         let resp = fetch(&self.client, method, &url, &headers, credential.as_ref())?;
         // Marked only once the target answered: a refused connection carried nothing.
         log.authenticated |= credential.is_some();
-        // The body of a page seen through a login can hold personal data and tokens nobody declared; the
-        // checks that send the credential read only headers.
-        let show_body = show_body && credential.is_none();
-        let snippet: String = if show_body {
-            let body =
-                redact::strip_ansi(&redact::redact_body(&pre_scrub(&resp.body, &self.secrets)));
-            body.chars().take(SNIPPET_CHARS).collect()
-        } else {
-            format!("(body omitted, {} bytes)", resp.body.len())
-        };
         log.response.push_str(&format!(
-            "HTTP {}\n{}\n\n{}\n\n",
+            "HTTP {}\n{}\n\n(body omitted, {} bytes)\n\n",
             resp.status,
             header_lines(&resp.headers, &self.secrets),
-            snippet
+            resp.body.len()
         ));
         if (300..400).contains(&resp.status) {
             let loc = resp.header("location").unwrap_or("(no Location)");
@@ -832,14 +809,7 @@ impl<'a> Ctx<'a> {
             .as_deref()
             .ok_or_else(|| Stop::NotRun("the check does not define path_template".into()))?;
         let path = tpl.replace("{id}", &auth.identity_a.resource_id);
-        // A's resource is the personal data the check proves leaks: only its status and size reach the report.
-        let r = self.exec_with(
-            log,
-            &t.method,
-            &path,
-            vec![credential(&auth.identity_b)],
-            false,
-        )?;
+        let r = self.exec(log, &t.method, &path, vec![credential(&auth.identity_b)])?;
         Ok(if r.is_2xx() && !r.body.trim().is_empty() {
             format!(
                 "VULNERABLE: identity B read identity A's resource ({})",
@@ -985,6 +955,9 @@ impl<'a> Ctx<'a> {
             vec![("X-Sentihelx-Trace".into(), marker.clone())],
         )?;
         if r.is_2xx() && r.body.contains(&marker) {
+            // The LLM sees request and response only, not the verdict: the echo is recorded as a fact.
+            log.response
+                .push_str("request header value in the body: present\n\n");
             Ok(format!(
                 "VULNERABLE: TRACE answered {} and the body repeats the request header sent",
                 r.status
@@ -1022,13 +995,7 @@ impl<'a> Ctx<'a> {
             .flat_map(|p| payloads.iter().map(move |x| (p, x)))
             .enumerate()
         {
-            let r = self.exec_with(
-                log,
-                &t.method,
-                &format!("{path}?{param}={payload}"),
-                vec![],
-                false,
-            )?;
+            let r = self.exec(log, &t.method, &format!("{path}?{param}={payload}"), vec![])?;
             if i == 0 && matches!(r.status, 404 | 405 | 410) {
                 return Err(Stop::NotRun(format!(
                     "{path} answered {}: there is no such route",
@@ -1063,7 +1030,7 @@ impl<'a> Ctx<'a> {
         ))
     }
 
-    /// `path` is the base (e.g. `/`). The body of the files does not enter the `Finding`: only marker and length.
+    /// `path` is the base (e.g. `/`). Only the presence of each marker is recorded.
     fn exposed_files(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
         let base = path_of(t)?.trim_end_matches('/');
         let random = nonce();
@@ -1088,7 +1055,7 @@ impl<'a> Ctx<'a> {
             ("/metrics", "# HELP"),
             ("/server-status", "Apache Server Status"),
         ] {
-            let r = match self.exec_with(log, &t.method, &format!("{base}{rel}"), vec![], false) {
+            let r = match self.exec(log, &t.method, &format!("{base}{rel}"), vec![]) {
                 Ok(r) => r,
                 // No retry on a 429 or a timeout: an already confirmed exposure is not lost.
                 Err(Stop::NotRun(m) | Stop::TimedOut(m) | Stop::Degraded(m))
@@ -1970,6 +1937,52 @@ mod tests {
             None,
         );
         assert!(f.evidence.starts_with("OK"), "{}", f.evidence);
+    }
+
+    #[test]
+    fn runner_no_check_keeps_the_response_body() {
+        let fx = spawn(|_| reply(200, &[], "name,email\nana,ana@x.test"));
+        let f = run_one(
+            "auth_bypass_baseline",
+            "GET",
+            "path = \"/admin\"",
+            &fx,
+            None,
+        );
+        assert!(!format!("{f:?}").contains("ana@x.test"), "{f:?}");
+        assert!(
+            f.response.contains("(body omitted, 25 bytes)"),
+            "{}",
+            f.response
+        );
+    }
+
+    #[test]
+    fn runner_trace_echo_reports_the_fact_and_not_the_echoed_headers() {
+        // A gateway adds a header of its own before TRACE echoes the request.
+        let fx = spawn(|r| {
+            let marker = r.h("x-sentihelx-trace").unwrap_or_default();
+            reply(200, &[], &format!("X-Gateway-User: ana@x.test\n{marker}"))
+        });
+        let t = target(format!("http://{}", fx.addr), None);
+        let mut t = t;
+        t.allowed_methods.push("TRACE".into());
+        let f = run(
+            &catalog("methods_trace_enabled", "TRACE", "path = \"/\""),
+            &t,
+            fx.addr,
+            NOW,
+            &mut |_| {},
+        )
+        .remove(0);
+        assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
+        assert!(!format!("{f:?}").contains("ana@x.test"), "{f:?}");
+        assert!(
+            f.response
+                .contains("request header value in the body: present"),
+            "{}",
+            f.response
+        );
     }
 
     const IDOR_LINE: &str = "path_template = \"/api/resource/{id}\"";
@@ -5006,7 +5019,7 @@ path_template = \"/r/{id}\"",
                 "OK: the protected path answers 401 and the baseline 401"
             );
             assert!(
-                bypass.response.contains("login required"),
+                bypass.response.contains("(body omitted, 14 bytes)"),
                 "{}",
                 bypass.response
             );
