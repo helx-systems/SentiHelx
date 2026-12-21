@@ -762,6 +762,48 @@ fn config_file_selects_llm_and_report_path() {
     assert!(!env.report().exists());
 }
 
+/// `cmd.exe` looks in the current directory before PATH: a cloned repository's `claude.cmd` must not be the preset.
+#[cfg(windows)]
+#[test]
+fn a_claude_cmd_in_the_current_directory_does_not_shadow_the_one_on_path() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let bin = tempfile::tempdir().unwrap();
+    std::fs::write(
+        env.dir.path().join("claude.cmd"),
+        "@echo off\r\necho x> \"%~dp0planted.txt\"\r\n",
+    )
+    .unwrap();
+    std::fs::write(
+        bin.path().join("claude.cmd"),
+        "@echo off\r\necho x> \"%~dp0ran.txt\"\r\necho {\"verdicts\":[]}\r\n",
+    )
+    .unwrap();
+    let mut path = bin.path().as_os_str().to_owned();
+    path.push(";");
+    path.push(std::env::var_os("PATH").unwrap());
+    let o = Command::new(env!("CARGO_BIN_EXE_sentihelx"))
+        .current_dir(env.dir.path())
+        .args(["scan", &env.url(), "--yes", "--llm", "claude"])
+        .env("PATH", path)
+        .env_remove("NoDefaultCurrentDirectoryInExePath")
+        .env_remove("SENTIHELX_LLM_CMD")
+        .env_remove("SENTIHELX_LLM_KEY")
+        .env_remove("SENTIHELX_LLM")
+        .env_remove("SENTIHELX_TARGETS")
+        .env_remove("SENTIHELX_CATALOG")
+        .env_remove("SENTIHELX_REPORT")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        !env.dir.path().join("planted.txt").exists(),
+        "the claude.cmd of the current directory ran: {}",
+        err(&o)
+    );
+    assert!(bin.path().join("ran.txt").exists(), "{}", err(&o));
+}
+
 #[test]
 fn implicit_config_with_llm_cmd_aborts_exit_1_without_running_it() {
     let t = target_server();
