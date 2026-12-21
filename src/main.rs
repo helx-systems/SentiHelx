@@ -403,7 +403,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         .map(str::trim)
         .collect();
     for url in &given {
-        config::validate_target_url(url).map_err(config_err)?;
+        config::scan_key(url).map_err(config_err)?;
     }
     check_env_vars()?;
     let file = settings::load(args.llm.config.as_deref()).map_err(config_err)?;
@@ -455,14 +455,17 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
                 ),
             ));
         }
-        targets.targets.iter().map(|t| t.url.clone()).collect()
+        targets.targets.iter().map(Target::scan_url).collect()
     } else {
         given.iter().map(|u| (*u).to_owned()).collect()
     };
     let n = urls.len();
     if n > 1 {
         check_batch(args, &urls, &report_path)?;
-    } else if scan::authorize(&targets, &urls[0]).is_err() {
+    } else if let Err(e) = scan::authorize(&targets, &urls[0]) {
+        if matches!(e, scan::AuthError::Ambiguous { .. }) {
+            return Err(CliError::new(EXIT_CONFIG, e.to_string()));
+        }
         // One target keeps today's flow: in a terminal the owner may add it.
         offer_to_add(&targets_path, &urls[0])?;
         let src = std::fs::read_to_string(&targets_path).map_err(|e| {
@@ -478,8 +481,10 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     let selected: Vec<&Target> = urls
         .iter()
         .map(|url| {
-            scan::authorize(&targets, url).map_err(|_| {
-                if n > 1 {
+            scan::authorize(&targets, url).map_err(|e| {
+                if matches!(e, scan::AuthError::Ambiguous { .. }) {
+                    CliError::new(EXIT_CONFIG, e.to_string())
+                } else if n > 1 {
                     CliError::new(
                         EXIT_CONFIG,
                         format!(
@@ -558,7 +563,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
             eprintln!(
                 "target {}/{n}: {}",
                 i + 1,
-                baseline::display_url(&p.target.url)
+                baseline::display_url(&p.target.scan_url())
             );
         }
         print_plan(
@@ -590,8 +595,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
 fn check_batch(args: &ScanArgs, urls: &[String], report_path: &Path) -> Result<(), CliError> {
     let mut seen = HashSet::new();
     for url in urls {
-        let parsed = config::validate_target_url(url).map_err(config_err)?;
-        if !seen.insert(config::canonical_url(&parsed)) {
+        if !seen.insert(config::scan_key(url).map_err(config_err)?) {
             return Err(CliError::new(
                 EXIT_CONFIG,
                 format!(
@@ -703,7 +707,7 @@ fn run_batch(
         eprintln!(
             "target {}/{n}: {}",
             i + 1,
-            baseline::display_url(&p.target.url)
+            baseline::display_url(&p.target.scan_url())
         );
         match run_target(args, backend, p, None) {
             Ok(()) => done.push((0, String::new())),
@@ -719,7 +723,7 @@ fn run_batch(
     }
     eprintln!("Summary of {n} targets:");
     for (i, p) in planned.iter().enumerate() {
-        let url = baseline::display_url(&p.target.url);
+        let url = baseline::display_url(&p.target.scan_url());
         match done.get(i) {
             // The report is written before the exit is decided for 0, 4 and 5 only.
             Some((code @ (0 | EXIT_FINDINGS | EXIT_INCOMPLETE), why)) => {
@@ -1150,6 +1154,13 @@ fn init_command(url: &str, targets_path: &Path) -> String {
 }
 
 fn not_listed_msg(targets_path: &Path, url: &str) -> String {
+    // `init` writes origins only. The path is not repeated: it may hold a token the redactor does not recognize.
+    if let Ok((origin, Some(_))) = config::scan_key(url) {
+        return format!(
+            "{origin} with that path is not in {}. Ask the owner to add a [[target]] with url = \"{origin}\" and that path as base_path.",
+            targets_path.display()
+        );
+    }
     format!(
         "{} is not in {}. Ask the owner to run `{}` in a terminal.",
         baseline::display_url(url),
@@ -1162,7 +1173,8 @@ fn not_listed_msg(targets_path: &Path, url: &str) -> String {
 /// otherwise nothing is written (`--yes` never adds a target). Returns Ok once the file lists it.
 fn offer_to_add(targets_path: &Path, url: &str) -> Result<(), CliError> {
     let shown = baseline::display_url(url);
-    if !interactive() {
+    // `init` cannot write a base_path, so a URL with one is never offered.
+    if !interactive() || matches!(config::scan_key(url), Ok((_, Some(_)))) {
         return Err(CliError::new(
             EXIT_CONFIG,
             not_listed_msg(targets_path, url),

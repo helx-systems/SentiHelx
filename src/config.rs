@@ -432,7 +432,7 @@ impl fmt::Display for ConfigError {
             Self::Io { path, detail } => write!(f, "{path}: {detail}"),
             Self::DuplicateTarget { url } => write!(
                 f,
-                "duplicate target in targets.toml: {}. Fix: delete one of the two [[target]] entries; one entry per origin, base_path does not split it",
+                "duplicate target in targets.toml: {}. Fix: delete one of the two [[target]] entries; one entry per origin and base_path",
                 redact_urls(url)
             ),
             Self::InvalidBasePath { url, detail } => write!(
@@ -446,24 +446,7 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-impl ConfigError {
-    /// The message for the MCP server: an agent cannot edit `targets.toml`, so the `base_path` hint of a url with a
-    /// path tells it to pass the origin instead of to edit the file.
-    #[cfg_attr(not(feature = "mcp"), allow(dead_code))] // only the MCP server consumes it
-    pub(crate) fn for_agent(&self) -> String {
-        match self {
-            Self::UrlHasPathQueryOrFragment {
-                origin,
-                part: "path",
-            } => origin_only_message(origin, "path", MCP_BASE_PATH_HINT),
-            other => other.to_string(),
-        }
-    }
-}
-
 const CLI_BASE_PATH_HINT: &str = " If the app is mounted under a path prefix, set base_path in that [[target]]; never put a token in it.";
-#[cfg_attr(not(feature = "mcp"), allow(dead_code))]
-const MCP_BASE_PATH_HINT: &str = " Pass the origin; the operator sets base_path in targets.toml.";
 
 fn origin_only_message(origin: &str, part: &str, hint: &str) -> String {
     format!(
@@ -773,6 +756,33 @@ pub(crate) fn validate_target_url(url: &str) -> Result<Url, ConfigError> {
     })
 }
 
+/// The allowlist key a scan URL names: its canonical origin, and a `base_path` when the URL has a path other
+/// than `/` (one trailing `/` is ignored). The path only selects a listed entry (`scan::authorize`) and must be in
+/// the canonical form `targets.toml` accepts; no error repeats it.
+pub(crate) fn scan_key(url: &str) -> Result<(String, Option<String>), ConfigError> {
+    let origin = match validate_target_url(url) {
+        Ok(parsed) => return Ok((canonical_url(&parsed), None)),
+        Err(ConfigError::UrlHasPathQueryOrFragment {
+            origin,
+            part: "path",
+        }) => origin,
+        Err(e) => return Err(e),
+    };
+    // No userinfo here (validate_target_url rejects it first), so the prefix is the raw `scheme://host[:port]`.
+    let tail = &url[origin_prefix(url).len()..];
+    if let Some(i) = tail.find(['?', '#']) {
+        let part = if tail[i..].starts_with('?') {
+            "query"
+        } else {
+            "fragment"
+        };
+        return Err(ConfigError::UrlHasPathQueryOrFragment { origin, part });
+    }
+    let base = tail.strip_suffix('/').unwrap_or(tail);
+    validate_base_path(&origin, base)?;
+    Ok((origin, Some(base.to_owned())))
+}
+
 /// Same target, however it is spelled: scheme, host and port, with the default port dropped.
 pub(crate) fn canonical_url(parsed: &Url) -> String {
     parsed.origin().ascii_serialization()
@@ -781,14 +791,15 @@ pub(crate) fn canonical_url(parsed: &Url) -> String {
 /// Parses `targets.toml`. Fails if any `expires_at` is not RFC 3339 or any target does not declare `owner = true`; a `type` other than cookie/bearer is rejected by serde.
 pub fn load_targets(src: &str) -> Result<Targets, ConfigError> {
     let targets: Targets = toml::from_str(src).map_err(toml_err)?;
-    let mut seen_urls = HashSet::new();
+    let mut seen = HashSet::new();
     for t in &targets.targets {
         let parsed = validate_target_url(&t.url)?;
-        if !seen_urls.insert(canonical_url(&parsed)) {
-            return Err(ConfigError::DuplicateTarget { url: t.url.clone() });
-        }
         if let Some(base) = &t.base_path {
             validate_base_path(&t.url, base)?;
+        }
+        // One entry per origin and base_path: each prefix of a host is its own target (#19).
+        if !seen.insert((canonical_url(&parsed), t.base_path.clone())) {
+            return Err(ConfigError::DuplicateTarget { url: t.scan_url() });
         }
         if !t.owner {
             return Err(ConfigError::MissingOwner { url: t.url.clone() });
@@ -1008,6 +1019,14 @@ const BASE_PATH_CHARS: &str =
     "only letters, digits, '.', '_', '~', '-', '/' and %XX for non-ASCII bytes are allowed";
 
 impl Target {
+    /// The URL that names this entry in `scan` and the MCP tools: `url`, plus `base_path` when it has one.
+    pub fn scan_url(&self) -> String {
+        match &self.base_path {
+            Some(base) => format!("{}{base}", self.url.trim_end_matches('/')),
+            None => self.url.clone(),
+        }
+    }
+
     /// The path to request for the check path `path`: `base_path` + `path`. The only place that composes it
     /// (runner, `--dry-run` and the MCP plan share it), so the plan never shows a path the runner does not send.
     /// With a `base_path` the result must stay below it: `Err` for a path that does not start with `/`, that
@@ -3089,13 +3108,81 @@ resource_id = \"{b}\"
         assert!(!frag.contains("set base_path"), "{frag}");
     }
 
+    fn entry(url: &str, base: Option<&str>) -> String {
+        let base = base.map_or(String::new(), |b| format!("base_path = \"{b}\"\n"));
+        format!("[[target]]\nurl = \"{url}\"\nowner = true\n{base}")
+    }
+
     #[test]
-    fn two_entries_for_one_origin_with_different_prefixes_are_duplicates() {
-        let src = "[[target]]\nurl = \"https://h.test\"\nowner = true\nbase_path = \"/app1\"\n\
-                   [[target]]\nurl = \"https://h.test\"\nowner = true\nbase_path = \"/app2\"\n";
-        let e = load_targets(src).unwrap_err();
-        assert!(matches!(e, ConfigError::DuplicateTarget { .. }), "{e:?}");
-        assert!(e.to_string().contains("one entry per origin"), "{e}");
+    fn entries_are_keyed_by_origin_and_base_path_and_keep_their_fingerprints() {
+        let alone = |base| fp_of(&entry("https://h.test", base));
+        let src = [None, Some("/app1"), Some("/app2")].map(|b| entry("https://h.test", b));
+        let t = load_targets(&src.concat()).unwrap();
+        let got: Vec<String> = t.targets.iter().map(target_fingerprint).collect();
+        assert_eq!(
+            got,
+            [alone(None), alone(Some("/app1")), alone(Some("/app2"))]
+        );
+        assert_eq!(t.targets[1].scan_url(), "https://h.test/app1");
+        for dup in [
+            [
+                entry("https://h.test", Some("/app")),
+                entry("https://H.test:443/", Some("/app")),
+            ],
+            [
+                entry("https://h.test", None),
+                entry("https://h.test/", None),
+            ],
+        ] {
+            let e = load_targets(&dup.concat()).unwrap_err();
+            assert!(matches!(e, ConfigError::DuplicateTarget { .. }), "{e:?}");
+            assert!(
+                e.to_string().contains("one entry per origin and base_path"),
+                "{e}"
+            );
+        }
+        let e = load_targets(
+            &[
+                entry("https://h.test", Some("/app")),
+                entry("https://h.test", Some("/app")),
+            ]
+            .concat(),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("https://h.test/app."), "{e}");
+    }
+
+    #[test]
+    fn a_scan_url_names_an_origin_and_maybe_a_canonical_base_path() {
+        let key = |u: &str| scan_key(u).map_err(|e| e.to_string());
+        for (url, origin, base) in [
+            ("https://H.test:443", "https://h.test", None),
+            ("https://h.test/", "https://h.test", None),
+            ("https://h.test/app", "https://h.test", Some("/app")),
+            ("https://h.test/app/", "https://h.test", Some("/app")),
+            ("http://h.test:8080/a/b", "http://h.test:8080", Some("/a/b")),
+        ] {
+            assert_eq!(
+                key(url),
+                Ok((origin.to_string(), base.map(str::to_string))),
+                "{url}"
+            );
+        }
+        for (url, want) in [
+            (
+                "https://h.test/app?token=SECRETVALUE",
+                "the url has a query",
+            ),
+            ("https://h.test/app#SECRETVALUE", "the url has a fragment"),
+            ("https://h.test/a/../SECRETVALUE", "invalid base_path"),
+            ("https://h.test/SECRETVALUE//", "invalid base_path"),
+            ("https://h.test/%2e%2e/SECRETVALUE", "invalid base_path"),
+            ("https://u:SECRETVALUE@h.test/app", "user"),
+        ] {
+            let e = key(url).unwrap_err();
+            assert!(e.contains(want), "{url}: {e}");
+            assert!(!e.contains("SECRETVALUE"), "{url}: {e}");
+        }
     }
 
     fn based(base: Option<&str>) -> Target {

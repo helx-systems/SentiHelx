@@ -69,34 +69,64 @@ pub fn resolve_filter(
     Ok(Some(only))
 }
 
-/// The URL is not in the allowlist. Display redacts embedded credentials.
 #[derive(Debug)]
-pub struct AuthError(String);
+pub enum AuthError {
+    /// The URL is not in the allowlist. Display redacts embedded credentials.
+    NotListed(String),
+    /// The origin has several entries and none at its root: the URL must name one by its `base_path`.
+    Ambiguous {
+        origin: String,
+        choices: Vec<String>,
+    },
+}
 
 impl fmt::Display for AuthError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "target not authorized in targets.toml: {}",
-            redact_urls(&self.0)
-        )
+        match self {
+            Self::NotListed(url) => write!(
+                f,
+                "target not authorized in targets.toml: {}",
+                redact_urls(url)
+            ),
+            // The choices are listed entries: their base_path is validated never to hold maskable text.
+            Self::Ambiguous { origin, choices } => write!(
+                f,
+                "{origin} has {} entries in targets.toml and none without base_path. Fix: pass one of {}",
+                choices.len(),
+                redact_urls(&choices.join(", "))
+            ),
+        }
     }
 }
 
 impl std::error::Error for AuthError {}
 
 /// The allowlist entry for `url`, compared as `init` does (`config::canonical_url`: host case, default port,
-/// trailing slash); nothing runs against a URL that is not listed. The caller scans the listed entry, never `url`.
+/// trailing slash). A path in `url` names the entry with that `base_path` (`config::scan_key`); an origin names
+/// the entry without one, or the only entry of that origin. Nothing runs against a URL that is not listed, and
+/// the caller scans the listed entry, never `url`.
 pub fn authorize<'a>(targets: &'a Targets, url: &str) -> Result<&'a Target, AuthError> {
-    let denied = || AuthError(url.to_owned());
-    let wanted = config::canonical_url(&config::validate_target_url(url).map_err(|_| denied())?);
-    targets
+    let denied = || AuthError::NotListed(url.to_owned());
+    let (origin, base) = config::scan_key(url).map_err(|_| denied())?;
+    let same: Vec<&Target> = targets
         .targets
         .iter()
-        .find(|t| {
-            config::validate_target_url(&t.url).is_ok_and(|u| config::canonical_url(&u) == wanted)
+        .filter(|t| {
+            config::validate_target_url(&t.url).is_ok_and(|u| config::canonical_url(&u) == origin)
         })
-        .ok_or_else(denied)
+        .collect();
+    if let Some(t) = same.iter().find(|t| t.base_path == base) {
+        return Ok(t);
+    }
+    match (base, same.as_slice()) {
+        // Before #19 an origin had one entry, and its origin named it even with a base_path: keep that.
+        (None, [only]) => Ok(only),
+        (None, [_, _, ..]) => Err(AuthError::Ambiguous {
+            origin,
+            choices: same.iter().map(|t| t.scan_url()).collect(),
+        }),
+        _ => Err(denied()),
+    }
 }
 
 #[derive(Debug)]
@@ -300,7 +330,7 @@ mod tests {
     }
 
     #[test]
-    fn authorize_returns_the_entry_with_its_base_path_and_never_takes_one_from_the_url() {
+    fn authorize_returns_the_entry_with_its_base_path_and_a_path_only_selects_a_listed_one() {
         let t = config::load_targets(
             "[[target]]\nurl = \"https://a.example.com\"\nowner = true\nbase_path = \"/app\"\n\
              [[target]]\nurl = \"https://b.example.com\"\nowner = true\n",
@@ -312,7 +342,49 @@ mod tests {
             authorize(&t, "https://b.example.com").unwrap().base_path,
             None
         );
-        assert!(authorize(&t, "https://a.example.com/app").is_err());
+        // A path selects the entry with that base_path; one no entry has is not listed.
+        assert!(std::ptr::eq(
+            authorize(&t, "https://a.example.com/app/").unwrap(),
+            a
+        ));
+        assert!(authorize(&t, "https://a.example.com/other").is_err());
+        assert!(authorize(&t, "https://b.example.com/app").is_err());
+    }
+
+    #[test]
+    fn authorize_picks_among_several_prefixes_of_one_origin() {
+        let src = |bases: &[Option<&str>]| {
+            bases
+                .iter()
+                .map(|b| {
+                    let base = b.map_or(String::new(), |b| format!("base_path = \"{b}\"\n"));
+                    format!("[[target]]\nurl = \"https://h.test\"\nowner = true\n{base}")
+                })
+                .collect::<String>()
+        };
+        let base_of = |t: &Targets, url: &str| authorize(t, url).map(|t| t.base_path.clone());
+        let t = config::load_targets(&src(&[Some("/app"), None, Some("/admin-app")])).unwrap();
+        assert_eq!(base_of(&t, "https://h.test").unwrap(), None);
+        assert_eq!(
+            base_of(&t, "https://h.test/app").unwrap().as_deref(),
+            Some("/app")
+        );
+        assert_eq!(
+            base_of(&t, "https://h.test/admin-app").unwrap().as_deref(),
+            Some("/admin-app")
+        );
+        assert!(matches!(
+            base_of(&t, "https://h.test/ap"),
+            Err(AuthError::NotListed(_))
+        ));
+
+        let t = config::load_targets(&src(&[Some("/app"), Some("/admin-app")])).unwrap();
+        let e = authorize(&t, "https://h.test/").unwrap_err();
+        assert!(matches!(e, AuthError::Ambiguous { .. }), "{e:?}");
+        assert_eq!(
+            e.to_string(),
+            "https://h.test has 2 entries in targets.toml and none without base_path. Fix: pass one of https://h.test/app, https://h.test/admin-app"
+        );
     }
 
     #[test]

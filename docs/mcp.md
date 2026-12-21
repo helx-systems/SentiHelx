@@ -70,7 +70,7 @@ No parameters. Returns the allowlist, without credentials:
 [{"url": "http://127.0.0.1:3000", "allow_private": true, "has_auth": false, "has_credential": false}]
 ```
 
-`has_auth` says whether the target has `[target.auth]` identities, so the agent knows if the `idor` check can run. `has_credential` says whether the operator set a `[target.credential]`, so the agent knows the target is scanned behind a login. Neither shows the credential, its type or its name.
+`url` is the origin, followed by the `base_path` when the operator set one, so one origin with several prefixes shows one row per prefix. `has_auth` says whether the target has `[target.auth]` identities, so the agent knows if the `idor` check can run. `has_credential` says whether the operator set a `[target.credential]`, so the agent knows the target is scanned behind a login. Neither shows the credential, its type or its name.
 
 ### list_checks
 
@@ -105,7 +105,7 @@ Returns:
 
 For a target with a `[target.credential]`, the plan also has `"credential": {"type": "header", "name": "X-Api-Key", "sent_by": 6, "of": 12}` (`name` is `null` for `bearer` and `cookie`) and each check that sends it has `"authenticated": true`. `of` is the number of checks in this plan and `sent_by` how many of them send the credential: the example is `profile: "full"`; with the default `quick` it reads `"sent_by": 6, "of": 7`. The value is never shown. If the credential has expired, `plan` and `scan` return a tool error with the date and send nothing. `scan` checks the date again right before its first request, so a credential that expires after `plan` is still a tool error with nothing sent. Only one that expires in the middle of a scan reaches the target, and the target's 401 makes those checks `degraded`.
 
-`path` is the path `scan` would request. When the operator set a `base_path` for the target, it already includes the prefix (`/app/api/*`). If a check would leave the prefix, `path` is `null` and the check carries `"note": "not run: path leaves base_path"`. A check whose method the target does not allow (`TRACE` unless the operator added it) carries `"note": "not run: method not allowed"`. The IDOR template is judged with the `resource_id` of identity A, so a `resource_id` that would leave the prefix shows up here too. Pass the origin as `target`, never the prefix: the operator sets `base_path` in `targets.toml`.
+`path` is the path `scan` would request. When the operator set a `base_path` for the target, it already includes the prefix (`/app/api/*`). If a check would leave the prefix, `path` is `null` and the check carries `"note": "not run: path leaves base_path"`. A check whose method the target does not allow (`TRACE` unless the operator added it) carries `"note": "not run: method not allowed"`. The IDOR template is judged with the `resource_id` of identity A, so a `resource_id` that would leave the prefix shows up here too. Pass `target` as `list_targets` returns it: for an entry with a `base_path`, the `url` already ends with the prefix (`http://127.0.0.1:3000/app`). The operator sets `base_path` in `targets.toml`; a path that no entry has is refused as not listed, without repeating it.
 
 ### scan
 

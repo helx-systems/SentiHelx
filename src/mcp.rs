@@ -61,13 +61,17 @@ fn ok_json(v: &Value) -> CallToolResult {
 }
 
 impl Sentihelx {
-    /// The listed entry for `given`. A URL that is not an origin gets the validation error, which shows only the
-    /// origin; any other miss is "not listed" (`authorize` would show the path).
+    /// The listed entry for `given`, an origin or an origin plus a listed `base_path`. No error repeats the path:
+    /// one that is not listed may hold a token the redactor does not recognize.
     fn listed(&self, given: &str) -> Result<&Target, String> {
-        config::validate_target_url(given).map_err(|e| e.for_agent())?;
-        scan::authorize(&self.state.targets, given).map_err(|_| {
-            let shown: String = display_url(given).chars().take(200).collect();
-            format!("target not listed by the operator: {shown}. Call list_targets for the allowed ones")
+        let (origin, base) = config::scan_key(given).map_err(|e| e.to_string())?;
+        scan::authorize(&self.state.targets, given).map_err(|e| match e {
+            scan::AuthError::Ambiguous { .. } => format!("{e}. Call list_targets for the allowed ones"),
+            scan::AuthError::NotListed(_) => {
+                let shown: String = origin.chars().take(200).collect();
+                let path = if base.is_some() { " with that path" } else { "" };
+                format!("target not listed by the operator: {shown}{path}. Call list_targets for the allowed ones")
+            }
         })
     }
 
@@ -92,7 +96,7 @@ impl Sentihelx {
 #[tool_router]
 impl Sentihelx {
     #[tool(
-        description = "List the targets the operator authorized in targets.toml: url, allow_private, has_auth (the two identities of the IDOR check), has_credential (one credential the header, CORS, cookie and CSP checks send, so a target behind a login is scanned past it). This server scans only these."
+        description = "List the targets the operator authorized in targets.toml: url (with the base_path the operator set, if any; pass it as target as is), allow_private, has_auth (the two identities of the IDOR check), has_credential (one credential the header, CORS, cookie and CSP checks send, so a target behind a login is scanned past it). This server scans only these."
     )]
     async fn list_targets(&self) -> CallToolResult {
         let rows: Vec<Value> = self
@@ -102,7 +106,7 @@ impl Sentihelx {
             .iter()
             .map(|t| {
                 json!({
-                    "url": display_url(&t.url),
+                    "url": display_url(&t.scan_url()),
                     "allow_private": t.allow_private,
                     "has_auth": t.auth.is_some(),
                     "has_credential": t.credential.is_some(),
@@ -317,15 +321,19 @@ mod tests {
     }
 
     #[test]
-    fn a_url_with_path_or_query_gets_the_origin_only_error_and_leaks_nothing() {
+    fn a_url_with_an_unlisted_path_or_a_query_leaks_nothing() {
         let s = server(&entry("https://a.test"));
-        for given in [
-            "https://a.test/s/PSECRET",
-            "https://a.test/?id=QSECRET",
-            "https://a.test/#FSECRET",
+        for (given, want) in [
+            (
+                "https://a.test/s/PSECRET",
+                "not listed by the operator: https://a.test with that path.",
+            ),
+            ("https://a.test/?id=QSECRET", "the url has a query"),
+            ("https://a.test/#FSECRET", "the url has a fragment"),
+            ("https://a.test/s/%2e/PSECRET", "invalid base_path"),
         ] {
             let err = s.listed(given).unwrap_err();
-            assert!(err.contains("the url has a"), "{err}");
+            assert!(err.contains(want), "{err}");
             assert!(
                 !err.contains("PSECRET") && !err.contains("QSECRET") && !err.contains("FSECRET"),
                 "{err}"

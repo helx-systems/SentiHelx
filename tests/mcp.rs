@@ -368,16 +368,17 @@ fn a_target_with_a_path_query_or_fragment_is_refused_without_echoing_it_and_with
     let (dir, path) = env_for(t.port, false);
     let mut m = Mcp::start(dir.path(), &path);
     m.handshake();
-    for (given, part) in [
-        ("/s/PSECRET", "path"),
-        ("/?id=QSECRET", "query"),
-        ("/#FSECRET", "fragment"),
+    // An unlisted path is "not listed", never repeated: it may only name a base_path the operator set.
+    for (given, want) in [
+        ("/s/PSECRET", "with that path. Call list_targets"),
+        ("/?id=QSECRET", "the url has a query"),
+        ("/#FSECRET", "the url has a fragment"),
     ] {
         for tool in ["scan", "plan"] {
             let r = m.call(10, tool, json!({"target": format!("{}{given}", url(&t))}));
             assert!(is_error(&r), "{tool} {given}: {r}");
             let msg = text(&r, 0);
-            assert!(msg.contains(&format!("the url has a {part}")), "{msg}");
+            assert!(msg.contains(want), "{msg}");
             for secret in ["PSECRET", "QSECRET", "FSECRET"] {
                 assert!(!msg.contains(secret), "{msg}");
             }
@@ -765,21 +766,41 @@ fn plan_lists_the_paths_below_the_prefix_and_marks_a_check_that_would_leave_it()
 }
 
 #[test]
-fn a_url_with_a_path_gets_the_agent_hint_not_the_one_for_the_operator() {
+fn the_url_list_targets_gives_names_the_prefixed_entry_and_another_path_is_not_listed() {
     let t = target_server();
     let (dir, path) = env_with_base_path(t.port);
     let mut m = Mcp::start(dir.path(), &path);
     m.handshake();
+    let listed = m.call(2, "list_targets", json!({}));
+    let rows: Vec<Value> = serde_json::from_str(&text(&listed, 0)).unwrap();
+    let with_prefix = format!("{}/app", url(&t));
+    assert_eq!(rows[0]["url"], with_prefix);
+    let r = m.call(3, "plan", json!({"target": with_prefix}));
+    assert!(!is_error(&r), "{r}");
+    let plan: Value = serde_json::from_str(&text(&r, 0)).unwrap();
+    let paths: Vec<&str> = plan["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["path"].as_str())
+        .collect();
+    assert!(
+        !paths.is_empty() && paths.iter().all(|p| p.starts_with("/app/")),
+        "{plan}"
+    );
     for tool in ["scan", "plan"] {
-        let r = m.call(10, tool, json!({"target": format!("{}/app", url(&t))}));
+        let r = m.call(10, tool, json!({"target": format!("{}/other", url(&t))}));
         assert!(is_error(&r), "{tool}: {r}");
         let msg = text(&r, 0);
-        assert!(
-            msg.contains("the operator sets base_path in targets.toml"),
-            "{msg}"
-        );
+        assert!(msg.contains("target not listed by the operator"), "{msg}");
         assert!(!msg.contains("set base_path in that [[target]]"), "{msg}");
-        assert!(!msg.contains("/app"), "{msg}");
+        let r = m.call(
+            11,
+            tool,
+            json!({"target": format!("{}/app?token=SECRETVALUE", url(&t))}),
+        );
+        assert!(is_error(&r), "{tool}: {r}");
+        assert!(!text(&r, 0).contains("SECRETVALUE"), "{r}");
     }
     m.finish();
     assert_eq!(t.hits.load(Ordering::SeqCst), 0);
