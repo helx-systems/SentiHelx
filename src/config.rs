@@ -487,11 +487,19 @@ fn mask_quoted_values(msg: &str) -> String {
     if msg.starts_with("unknown field") {
         return msg.to_string();
     }
-    let (head, tail) = msg.split_at(msg.find(", expected").unwrap_or(msg.len()));
     let mut out = String::with_capacity(msg.len());
     let mut open: Option<char> = None;
-    for c in head.chars() {
+    let mut chars = msg.char_indices();
+    while let Some((i, c)) = chars.next() {
+        // Only outside quotes: the value itself may contain ", expected".
+        if open.is_none() && msg[i..].starts_with(", expected") {
+            return out + &msg[i..];
+        }
         match open {
+            // serde escapes a `"` inside a string value; skip the escaped character.
+            Some('"') if c == '\\' => {
+                chars.next();
+            }
             Some(q) if c == q => {
                 out.push_str("***");
                 out.push(c);
@@ -509,7 +517,7 @@ fn mask_quoted_values(msg: &str) -> String {
     if open.is_some() {
         out.push_str("***");
     }
-    out + tail
+    out
 }
 
 #[cfg(test)]
@@ -535,6 +543,20 @@ mod toml_err_tests {
             };
             let msg = e.to_string();
             assert!(!msg.contains("SECRET123"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn a_value_with_escaped_quotes_or_the_word_expected_is_masked_whole() {
+        // A string where a table goes: serde quotes it with `"` and escapes the inner quotes.
+        for value in [r#""sid=\"FAKEVALUE\"; a=1""#, r#""x, expected FAKEVALUE""#] {
+            let src = format!(
+                "[[target]]\nurl = \"https://example.com\"\nowner = true\nallowed_methods = [\"GET\"]\ncredential = {value}\n"
+            );
+            let Err(e) = load_targets(&src) else {
+                panic!("must not load: {value}")
+            };
+            assert!(!e.to_string().contains("FAKEVALUE"), "{e}");
         }
     }
 
