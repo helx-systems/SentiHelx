@@ -4,6 +4,14 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-21
+
+### Upgrading from 0.3.0
+
+- **Reports of a target with a `base_path` carry the prefix** in `target.url` (`https://host/app`), in JSON, SARIF and the MCP output. A baseline of 0.3.0 for that target keeps working while its fingerprint is unchanged; a baseline of another prefix of the same origin now exits 1. Targets without a `base_path` produce the same reports as before.
+- **`sentihelx.toml` in the current directory**: if it sets `[paths].report`, `scan` exits 1 until you pass `--config sentihelx.toml` or `--report`. If it sets `[paths].targets`, `scan` reads that allowlist but no longer offers to add a target to it.
+- `init` accepts a URL with a path and writes its `base_path`. A URL with extra or missing slashes after the scheme (`https:///host/app`) is rejected.
+
 ### Added
 
 - `sentihelx init https://host/app` writes the entry with `base_path = "/app"` (a trailing `/` is ignored; `https://host/` is the origin). Before, `init` rejected a URL with a path and the entry had to be written by hand. "Already listed" compares the origin and the `base_path`, so `https://host/app` is not listed by an entry without a prefix. An interactive `scan` of an unlisted URL with a path now offers to add it, and without a terminal the message points to `sentihelx init <origin>/<base_path>` without repeating the path. A query, a fragment or a path that is not in the canonical form is still rejected without repeating it.
@@ -93,6 +101,7 @@ First public release.
 - `scripts/demo_target.py`, a local server with deliberate flaws for trying the tool.
 - Binaries for Linux x86_64, macOS (arm64 and x86_64) and Windows x86_64 on the GitHub Releases page.
 
+[0.4.0]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.4.0
 [0.3.0]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.3.0
 [0.2.0]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.2.0
 [0.1.0]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.1.0
