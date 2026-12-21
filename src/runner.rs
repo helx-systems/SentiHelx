@@ -783,9 +783,17 @@ impl<'a> Ctx<'a> {
         let baseline = self.exec(log, &t.method, &format!("/sentihelx-{random}"), vec![])?;
         let distinct = !baseline.is_2xx() || protected.body != baseline.body;
         Ok(if protected.is_2xx() && distinct {
+            let password = has_password_field(&protected.body);
+            // The LLM sees request and response only, not the verdict.
+            log.response.push_str(&format!(
+                "password field in the body: {}\n\n",
+                if password { "present" } else { "absent" }
+            ));
             format!(
-                "VULNERABLE: the protected path answers {} with content different from the baseline ({}); a 200 different from the baseline may be a login screen: verify by hand",
-                protected.status, baseline.status
+                "VULNERABLE: the protected path answers {} with content different from the baseline ({}); a 200 different from the baseline may be a login screen: verify by hand{}",
+                protected.status,
+                baseline.status,
+                if password { "; the body has a password field" } else { "" }
             )
         } else {
             format!(
@@ -1160,6 +1168,16 @@ fn has_attr(attrs: &[String], flag: &str) -> bool {
     attrs
         .iter()
         .any(|a| a.split('=').next().is_some_and(|k| k.trim() == flag))
+}
+
+/// `type="password"` with any casing and quoting.
+fn has_password_field(body: &str) -> bool {
+    body.to_ascii_lowercase()
+        .replace(
+            |c: char| c == '"' || c == '\'' || c.is_ascii_whitespace(),
+            "",
+        )
+        .contains("type=password")
 }
 
 /// `cookie_flags` verdict over the `Set-Cookie` lines. `Secure` is only required on https;
@@ -1983,6 +2001,40 @@ mod tests {
             "{}",
             f.response
         );
+    }
+
+    #[test]
+    fn runner_auth_bypass_says_whether_the_body_has_a_password_field() {
+        for (body, expected) in [
+            ("<input type=\"password\">", "present"),
+            ("<INPUT TYPE='Password' name=p>", "present"),
+            ("<input type=password>", "present"),
+            ("<h1>Admin panel</h1>", "absent"),
+        ] {
+            let fx = spawn(move |r| match r.path.as_str() {
+                "/admin" => reply(200, &[], body),
+                _ => reply(404, &[], "nothing"),
+            });
+            let f = run_one(
+                "auth_bypass_baseline",
+                "GET",
+                "path = \"/admin\"",
+                &fx,
+                None,
+            );
+            assert_eq!(
+                f.evidence.ends_with("; the body has a password field"),
+                expected == "present",
+                "{body}: {}",
+                f.evidence
+            );
+            assert!(
+                f.response
+                    .contains(&format!("password field in the body: {expected}")),
+                "{body}: {}",
+                f.response
+            );
+        }
     }
 
     const IDOR_LINE: &str = "path_template = \"/api/resource/{id}\"";
