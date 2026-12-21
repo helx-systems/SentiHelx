@@ -11,6 +11,8 @@ path = "/"
 check = "csp_script_unsafe_inline"
 criterion = "A problem if there is no CSP, it does not restrict scripts, or a capability is allowed: inline in elements (first of script-src-elem, script-src, default-src wins), inline in attributes (script-src-attr, script-src, default-src) or eval (script-src, default-src). With several policies, only if all allow it. A nonce, hash or 'strict-dynamic' overrides 'unsafe-inline', not 'unsafe-eval'."
 fix = "Define a Content-Security-Policy without 'unsafe-inline' or 'unsafe-eval' in script-src or default-src. Use SHA-256 hashes or nonces for legitimate inline scripts."
+limits = "Reads only the CSP of the response to /. Other pages may send another policy, and a policy set in a <meta> tag is not read."
+manual_check = "Open the site, open the browser's developer tools, reload, and read the Content-Security-Policy response header of the page; check the console for CSP violation reports after using the site."
 reference = "https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Security-Policy/script-src"
 
 [[test]]
@@ -23,6 +25,8 @@ path = "/"
 check = "csp_style_unsafe_inline"
 criterion = "It is a problem if the directive that governs styles (the first one present of style-src-elem, style-src, default-src; with several policies, only if all of them allow it) allows 'unsafe-inline'. A nonce or hash overrides it, 'strict-dynamic' does not. Without a CSP it is not a problem here (another check covers it) and style-src-attr is not evaluated."
 fix = "Restrict style-src or default-src by removing 'unsafe-inline'. Move inline styles to external stylesheets or use content hashes."
+limits = "Reads only the CSP of the response to /, and does not evaluate style-src-attr or a policy in a <meta> tag. Inline styles are a smaller risk than inline scripts."
+manual_check = "In the browser's developer tools, read the Content-Security-Policy header of a few pages and look for 'unsafe-inline' in the directive that governs styles."
 reference = "https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Security-Policy/style-src"
 
 [[test]]
@@ -35,6 +39,8 @@ path = "/api/*"
 check = "cors_matrix"
 criterion = "It is a problem if the server reflects a foreign origin or null in a single Access-Control-Allow-Origin header and also answers Access-Control-Allow-Credentials with the exact value true (lowercase, a single header). Reflecting the target's own origin, or a foreign origin without credentials, is not a problem."
 fix = "Configure an explicit allowlist of trusted domains for Access-Control-Allow-Origin instead of reflecting the Origin header, and avoid combining wildcards or null with Access-Control-Allow-Credentials: true."
+limits = "Sends one preflight to one API path. Another path or a GET may answer CORS differently, and an origin that is reflected only when it matches a pattern is not tried."
+manual_check = "From a terminal, send the same request with a foreign Origin (curl -i -X OPTIONS -H 'Origin: https://example.org' <url>) and check whether Access-Control-Allow-Origin repeats it next to Access-Control-Allow-Credentials: true."
 reference = "https://owasp.org/www-community/attacks/CORS_OriginHeaderScrutiny"
 
 [[test]]
@@ -48,6 +54,8 @@ check = "auth_bypass_baseline"
 criterion = "It is a problem if the protected path answers 2xx with content different from that of a random nonexistent path (baseline). A 401, 403, redirect or error is not. A 2xx different from the baseline may be a login screen: the evidence must allow telling them apart."
 random_path = true        # compares /admin against a random path generated at runtime, without following redirects
 fix = "Make sure admin routes validate session and role in server-side middleware or a filter before dispatching 200 responses, returning 401 or 403 for unauthorized access."
+limits = "Compares /admin only against a random path. A 2xx that differs from that baseline may be a login page, a public landing page or a custom error page, and the check cannot tell them apart."
+manual_check = "Open the path in a private browser window, without a session. If it shows a login form or a public page it is a false positive; if it shows admin data or actions, it is real."
 reference = "https://owasp.org/www-project-top-ten/2017/A5_2017-Broken_Access_Control"
 
 [[test]]
@@ -60,6 +68,8 @@ path_template = "/api/resource/{id}"
 check = "idor_cross_identity"
 criterion = "It is a problem if the request, sent with identity B's credential, asks for the resource that belongs to identity A (its resource_id in the path) and gets a 2xx with a non-empty body: cross access. The credential is in an already redacted header. A 401, 403, 404 or empty body is not a problem."
 fix = "Validate ownership or authorization of the requested resource against the authenticated user's identifier in the database query or service layer, never blindly trusting IDs from the URL."
+limits = "Tries one resource of identity A with identity B's credential. A 2xx with a body may be a public resource or a response that hides A's data, and other resource types are not tried."
+manual_check = "Sign in as identity B in a private window, open the same URL of A's resource, and check whether the page shows data that belongs only to A."
 reference = "https://cheatsheetseries.owasp.org/cheatsheets/Insecure_Direct_Object_Reference_Prevention_Cheat_Sheet.html"
 
 [[test]]
@@ -72,6 +82,8 @@ path = "/"
 check = "cookie_flags"
 criterion = "A problem if a Set-Cookie lacks HttpOnly, or if the target is https and it lacks Secure. Redaction keeps HttpOnly, Secure, Partitioned, SameSite, Priority and Max-Age (the last three with value) and hides only the cookie value, Path, Domain and Expires: a flag that does not appear is not set. XSRF-TOKEN and csrftoken do not need HttpOnly. On http, Secure is not evaluated."
 fix = "Add the HttpOnly flag (to prevent access via JavaScript) and the Secure flag (to force transmission over HTTPS only; required only if the target is https) on every sensitive session or authentication cookie. XSRF-TOKEN and csrftoken are exempt from HttpOnly because the frontend must read them."
+limits = "Reads only the cookies set by the response to /. Cookies set after login or on other paths are not seen, and the check does not know which cookie carries the session."
+manual_check = "Sign in, open the browser's developer tools (Application or Storage, Cookies), and check that the session cookie is marked HttpOnly and, on https, Secure."
 reference = "https://owasp.org/www-community/controls/SecureCookieAttribute"
 
 [[test]]
@@ -84,6 +96,8 @@ path = "/"
 check = "cookie_samesite"
 criterion = "A problem if a Set-Cookie has SameSite=None without Secure (on http too), or a SameSite value other than Strict, Lax or None (any case). A cookie without SameSite is not a problem here: it is listed as information. Redaction keeps names and flags and hides values. A response without Set-Cookie means the check did not run."
 fix = "Set SameSite=Lax (or Strict) on session and authentication cookies. A cookie that must travel cross-site takes SameSite=None together with Secure, and the site must be served over HTTPS."
+limits = "Reads only the cookies set by the response to /, before login. A cookie without SameSite is reported as information, since browsers apply Lax by default."
+manual_check = "Sign in and check the SameSite column of the session cookie in the browser's developer tools; a cookie with SameSite=None must also be Secure."
 reference = "https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Set-Cookie#samesitesamesite-value"
 
 [[test]]
@@ -96,6 +110,8 @@ path = "/"
 check = "security_headers"
 criterion = "It is a problem if X-Content-Type-Options: nosniff is missing, or a Referrer-Policy that limits leakage (unsafe-url does not count), or anti-framing (frame-ancestors without *, http: or https:, or X-Frame-Options DENY/SAMEORIGIN); on https, if HSTS is missing or has a max-age below 15552000; or if Server or X-Powered-By carry an N.N number (nginx/1.18.0), even if it looks like a minor leak."
 fix = "Send the basic defensive headers: X-Content-Type-Options: nosniff, Referrer-Policy: strict-origin-when-cross-origin, X-Frame-Options: DENY (or frame-ancestors 'none' in the CSP) and, on https sites, Strict-Transport-Security with a max-age of at least 15552000 seconds; do not reveal the version in Server or X-Powered-By."
+limits = "Reads the headers of one response, to /. Other pages, static files or an API may send different headers, and a version number in Server is reported even if the version is not vulnerable."
+manual_check = "From a terminal run curl -sI <url> and read the X-Content-Type-Options, Referrer-Policy, X-Frame-Options or CSP frame-ancestors, Strict-Transport-Security and Server headers."
 reference = "https://owasp.org/www-project-secure-headers/"
 
 [[test]]
@@ -108,6 +124,8 @@ path = "/"                 # base of the probes /.git/HEAD, /.git/config, /.env,
 check = "exposed_files"
 criterion = "It is a problem if any probe (.git, .env, .DS_Store, backup.zip, /actuator/env, /openapi.json, /swagger.json, /api-docs, /metrics, /server-status) answers 2xx with a body different from the baseline (random path) and that probe's marker line says present. The body is omitted on purpose: status, size and marker are shown. If that is not enough to decide, needs_review."
 fix = "Configure the web server or reverse proxy to explicitly deny internet access to hidden files and folders that start with a dot (e.g. /.git, /.env, /.DS_Store), to backups such as backup.zip and to debug or documentation endpoints (/actuator/env, /openapi.json, /swagger.json, /api-docs, /metrics, /server-status), returning 404 Not Found or requiring authentication."
+limits = "The report omits the body of each probe on purpose. A 2xx that differs from the baseline may be a custom page that answers every path, and only a short list of known paths is tried."
+manual_check = "Open the flagged path in a private browser window and look at the content: a real .git/HEAD starts with 'ref:', a real .env holds KEY=value lines, and API docs list endpoints."
 reference = "https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/02-Configuration_and_Deployment_Management_Testing/05-Enumerate_Infrastructure"
 
 [[test]]
@@ -120,6 +138,8 @@ path = "/"
 check = "methods_allow_dangerous"
 criterion = "A problem if the Allow or Public header of the OPTIONS answer announces TRACE, TRACK, PUT or DELETE (PATCH and CONNECT do not count). Access-Control-Allow-Methods is CORS, never read here. Without Allow or Public the check did not run. What a server announces is not confirmed: those methods are never sent."
 fix = "Disable the methods the application does not use at the web server or proxy: TRACE and TRACK always, PUT and DELETE unless an API needs them, and restrict them to authenticated routes."
+limits = "Reads only what the server announces in Allow or Public for /. Those methods are never sent, so the server may announce a method it rejects."
+manual_check = "Check the web server or framework configuration for the methods enabled on that path, or ask whoever runs it whether PUT, DELETE or TRACE are meant to be open."
 reference = "https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/02-Configuration_and_Deployment_Management_Testing/06-Test_HTTP_Methods"
 
 [[test]]
@@ -132,6 +152,8 @@ path = "/"
 check = "methods_trace_enabled"
 criterion = "A problem if an anonymous TRACE request with a random header value gets a 2xx whose body repeats that value: the server echoes the request. A 405 or 501 is not a problem. Any other answer (403, 404, a 200 without the echo) cannot tell, and the check did not run. It runs only if TRACE is in allowed_methods."
 fix = "Turn TRACE off: TraceEnable off in Apache, nothing to do in nginx (405 by default), or deny the method at the proxy or WAF."
+limits = "Sends one anonymous TRACE to /. It runs only if TRACE is in allowed_methods, and a proxy in front may answer for the application."
+manual_check = "From a terminal run curl -i -X TRACE <url>: a 200 whose body repeats your request confirms it; a 405 or 501 means it is off."
 reference = "https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/02-Configuration_and_Deployment_Management_Testing/06-Test_HTTP_Methods"
 
 [[test]]
@@ -144,4 +166,6 @@ path = "/login"
 check = "open_redirect_param"
 criterion = "A problem if a probe with a made-up host in next, redirect or return_to gets a 3xx with a single Location whose host is exactly that host, read without following it. A redirect to a local path, or whose host only contains it, is not a problem. A 404, a 200 or no 3xx at all cannot tell, and the check did not run. A GET does not see a redirect that follows a login by POST."
 fix = "Redirect only to local paths or to hosts on an allowlist: parse the target, reject absolute and protocol-relative URLs (https://host, //host, backslashes) and fall back to a fixed page."
+limits = "Tries three parameter names (next, redirect, return_to) on one path with GET, without following the redirect. Other names, other paths and a redirect after a POST login are not tried."
+manual_check = "Open <url>?next=https://example.org in a private window and see whether the browser ends on example.org; repeat after signing in if the redirect follows the login."
 reference = "https://cheatsheetseries.owasp.org/cheatsheets/Unvalidated_Redirects_and_Forwards_Cheat_Sheet.html"

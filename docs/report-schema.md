@@ -21,6 +21,8 @@ A unit test in `src/report.rs` fixes the keys listed below. It fails if one is r
       "fix": "Configure an explicit allowlist of trusted domains for Access-Control-Allow-Origin ...",
       "id": "cors-reflected-credentials#1",
       "label": "needs_review",
+      "limits": "Sends one preflight to one API path. ...",
+      "manual_check": "From a terminal, send the same request with a foreign Origin ...",
       "rationale": "triage unavailable: no LLM configured",
       "reference": "https://owasp.org/www-community/attacks/CORS_OriginHeaderScrutiny",
       "severity": "high",
@@ -74,6 +76,8 @@ A unit test in `src/report.rs` fixes the keys listed below. It fails if one is r
 | `source` | string or null | Where the label came from: `llm`, `llm_unavailable` (no LLM, or it failed to answer), `degraded_missing` (the LLM left this finding out) or `degraded_invalid` (the LLM gave an invalid label). |
 | `rationale` | string or null | The LLM's one-line reason, or SentiHelx's own note when there is no LLM. |
 | `fix` | string or null | Suggested fix from the catalog. |
+| `limits` | string or null | What the check cannot tell apart, from the catalog. |
+| `manual_check` | string or null | One manual step to confirm the finding, from the catalog. |
 | `reference` | string or null | Link from the catalog. |
 | `cwe` | string or null | `CWE-<number>` from the catalog. |
 | `authenticated` | boolean, only when `true` | Present, and `true`, when a request of the check carried `[target.credential]`: the verdict is about what a logged-in client sees. Absent otherwise. |

@@ -278,6 +278,8 @@ mod tests {
             response: "200 OK".into(),
             evidence: String::new(),
             fix: None,
+            limits: None,
+            manual_check: None,
             reference: None,
             authenticated: false,
         }
