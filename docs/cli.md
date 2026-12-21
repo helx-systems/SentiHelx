@@ -236,7 +236,7 @@ report = "sentihelx-report.md"
 
 - Unknown keys, conflicting backends, an invalid preset or an empty `[llm]` exit 1 before any request.
 - A `key` field is rejected. The key goes in `SENTIHELX_LLM_KEY` only.
-- A `sentihelx.toml` found only because it sits in the current directory cannot set `cmd`, `url`/`model` or `[paths].report`. The command exits 1 and asks you to pass `--config sentihelx.toml`. This stops a cloned repository from running a command, sending traffic or choosing which file a scan overwrites until you agree. Presets are accepted, and so are `[paths].targets` and `[paths].catalog`, which are only read. `--report` or `SENTIHELX_REPORT` replaces the file's report path, so they work without `--config`.
+- A `sentihelx.toml` found only because it sits in the current directory cannot set `cmd`, `url`/`model` or `[paths].report`. The command exits 1 and asks you to pass `--config sentihelx.toml`. This stops a cloned repository from running a command, sending traffic or choosing which file a scan overwrites until you agree. Presets are accepted, and so are `[paths].targets` and `[paths].catalog`, which are read. A `scan` that reads its allowlist from that implicit `[paths].targets` never offers to add an unlisted target, so it never creates or appends to that file; run `sentihelx init` or pass `--targets` instead. `--report` or `SENTIHELX_REPORT` replaces the file's report path, so they work without `--config`.
 
 ## targets.toml
 

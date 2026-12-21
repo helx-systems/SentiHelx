@@ -14,7 +14,7 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ### Security
 
-- A `sentihelx.toml` found only in the current directory can no longer set `[paths].report`. A cloned repository could use it (`report = "../../.bashrc"`) to make `scan` overwrite any file you can write. Like `[llm] cmd`, it now exits 1 and asks you to pass `--config sentihelx.toml`; `--report` and `SENTIHELX_REPORT` work as before. `[paths].targets` and `[paths].catalog` are only read and stay allowed. Upgrading: if you keep `report` in `sentihelx.toml`, pass `--config sentihelx.toml`.
+- A `sentihelx.toml` found only in the current directory can no longer set `[paths].report`. A cloned repository could use it (`report = "../../.bashrc"`) to make `scan` overwrite any file you can write. Like `[llm] cmd`, it now exits 1 and asks you to pass `--config sentihelx.toml`; `--report` and `SENTIHELX_REPORT` work as before. `[paths].targets` and `[paths].catalog` stay allowed; a `scan` whose allowlist comes from that implicit `[paths].targets` no longer offers to add an unlisted target, so it cannot create or append to the file the repository chose. Upgrading: if you keep `report` in `sentihelx.toml`, pass `--config sentihelx.toml`.
 - A credential that a target echoes with lowercase percent-encoding (`%2f` for `/`, `%3d` for `=`) is now masked in findings and reports, with its `+` form for a space. Only the uppercase escapes (`%2F`) were masked before.
 
 ### Fixed

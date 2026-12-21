@@ -424,6 +424,11 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         from_file.and_then(|p| p.targets.as_ref()),
         "targets.toml",
     );
+    // A cloned repository's implicit file may choose the allowlist to read, never one to create or append to.
+    let targets_from_implicit = file.implicit
+        && args.targets.is_none()
+        && env_var("SENTIHELX_TARGETS").is_none_or(|v| v.is_empty())
+        && from_file.is_some_and(|p| p.targets.is_some());
     let report_path = settings::resolve_report(
         args.report.as_deref(),
         &env_var,
@@ -468,7 +473,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
             return Err(CliError::new(EXIT_CONFIG, e.to_string()));
         }
         // One target keeps today's flow: in a terminal the owner may add it.
-        offer_to_add(&targets_path, &urls[0])?;
+        offer_to_add(&targets_path, &urls[0], !targets_from_implicit)?;
         let src = std::fs::read_to_string(&targets_path).map_err(|e| {
             CliError::new(
                 EXIT_CONFIG,
@@ -1185,9 +1190,9 @@ fn not_listed_msg(targets_path: &Path, url: &str) -> String {
 
 /// `url` is not in the allowlist. In a terminal the owner is asked and the target is appended to the file;
 /// otherwise nothing is written (`--yes` never adds a target). Returns Ok once the file lists it.
-fn offer_to_add(targets_path: &Path, url: &str) -> Result<(), CliError> {
+fn offer_to_add(targets_path: &Path, url: &str, can_add: bool) -> Result<(), CliError> {
     // The path is shown only once `scan_key` has validated it; an invalid URL gets the no-echo message.
-    let (Ok(shown), true) = (scan_url_text(url), interactive()) else {
+    let (Ok(shown), true) = (scan_url_text(url), can_add && interactive()) else {
         return Err(CliError::new(
             EXIT_CONFIG,
             not_listed_msg(targets_path, url),

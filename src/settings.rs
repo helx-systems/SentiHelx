@@ -230,7 +230,8 @@ pub fn resolve_path(
 
 /// The report path: flag > environment > file > `default`. A `[paths].report` that would come from the
 /// implicit file is refused like its `[llm] cmd`: a cloned repository must not choose which file a scan overwrites.
-/// `targets` and `catalog` are only read, so they stay allowed.
+/// `targets` and `catalog` stay allowed: `catalog` is only read, and `scan` never offers to add a target to an
+/// implicit `targets` (see `targets_from_implicit` in main.rs).
 pub fn resolve_report(
     flag: Option<&Path>,
     env: &dyn Fn(&str) -> Option<String>,

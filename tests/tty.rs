@@ -182,6 +182,26 @@ fn scan_of_an_unlisted_url_with_a_path_offers_it_and_writes_base_path() {
     assert_eq!(entry["base_path"].as_str(), Some("/app"));
 }
 
+/// A `sentihelx.toml` found in the current directory may point `[paths].targets` anywhere: a cloned repository
+/// must not get a file created or appended there, so the scan does not offer to add the target.
+#[test]
+fn scan_does_not_offer_to_add_to_a_targets_file_chosen_by_an_implicit_config() {
+    let t = serve(|_| http("200 OK", "", "hello"));
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("sentihelx.toml"),
+        "[paths]\ntargets = \"chosen.toml\"\n",
+    )
+    .unwrap();
+    let url = format!("http://127.0.0.1:{}", t.port);
+    let s = spawn(dir.path(), &["scan", &url, "--dry-run"]);
+    let (code, rest) = finish(s);
+    assert_eq!(code, 1, "{rest}");
+    assert!(rest.contains("is not in chosen.toml"), "{rest}");
+    assert!(!rest.contains("Do you own"), "{rest}");
+    assert!(!dir.path().join("chosen.toml").exists());
+}
+
 #[test]
 fn scan_asks_again_before_sending_even_after_the_ownership_yes() {
     let t = serve(|_| http("200 OK", "", "hello"));
