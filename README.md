@@ -203,7 +203,7 @@ Intervals are Clopper-Pearson. With 20 cases they overlap almost entirely, so th
 - Each request times out after 5 seconds and reads at most 1 MiB of the body.
 - Several targets run one after another, never in parallel.
 - `--baseline` matches checks by id. A renamed check shows as new.
-- SARIF output is valid SARIF 2.1.0, but uploading it to GitHub Code Scanning has not been tested.
+- SARIF uploads to GitHub Code Scanning (checked in CI on every pull request), but an alert's location shows as `.`: Code Scanning has no place for a URL. See [SARIF](docs/report-schema.md#sarif).
 
 ## Security
 
