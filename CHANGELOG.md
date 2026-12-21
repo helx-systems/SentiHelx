@@ -4,6 +4,10 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+### Security
+
+- Release archives carry a GitHub build attestation, which `gh attestation verify` checks. The release workflow builds with a read-only token and uploads from a separate job that runs no repository code; it refuses a tag that is not on `main` and never overwrites a published release.
+
 ## [0.5.0] - 2026-12-21
 
 ### Upgrading from 0.4.3
