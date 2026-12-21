@@ -282,14 +282,8 @@ fn check_env_vars() -> Result<(), CliError> {
 
 /// Catalog shared by `scan` and `eval`: flag > SENTIHELX_CATALOG > [paths] > the catalog embedded in the binary.
 fn read_catalog(flag: &Option<PathBuf>, file: &settings::FileConfig) -> Result<Catalog, CliError> {
-    // Empty default: without an explicit path no file is read from the cwd.
-    let path = settings::resolve_path(
-        flag.as_deref(),
-        "SENTIHELX_CATALOG",
-        &env_var,
-        file.paths.as_ref().and_then(|p| p.catalog.as_deref()),
-        "",
-    );
+    // Empty path: no file is read from the cwd.
+    let path = settings::resolve_catalog(flag.as_deref(), &env_var, file).map_err(config_err)?;
     if path.as_os_str().is_empty() {
         return config::load_catalog(config::DEFAULT_CATALOG)
             .map_err(|e| CliError::new(EXIT_CONFIG, format!("embedded catalog: {e}")));
@@ -447,6 +441,8 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         args.format.default_report(),
     )
     .map_err(config_err)?;
+    // Read here so that a refused or broken catalog stops the run before `offer_to_add` writes anything.
+    let catalog = read_catalog(&args.catalog, &file)?;
     let mut targets = match std::fs::read_to_string(&targets_path) {
         Ok(src) => config::load_targets(&src)
             .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?,
@@ -545,8 +541,6 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
             reject_report_over_baseline(&report_paths[0], path)?;
         }
     }
-
-    let catalog = read_catalog(&args.catalog, &file)?;
 
     let filter =
         scan::resolve_filter(&catalog, args.profile, args.only.clone()).map_err(config_err)?;

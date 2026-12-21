@@ -183,7 +183,7 @@ In a terminal it asks whether you own the target or have permission to test it. 
 sentihelx checks
 ```
 
-Prints a table to stdout: id, category, severity, and whether the check needs credentials (`[target.auth]`; a `[target.credential]` is never required). It lists the same catalog `scan` would use: the embedded one, or the one set by `SENTIHELX_CATALOG` or `[paths]` in `sentihelx.toml`. It never reads `[llm]`, so a `sentihelx.toml` with a `cmd` does not stop it.
+Prints a table to stdout: id, category, severity, and whether the check needs credentials (`[target.auth]`; a `[target.credential]` is never required). It lists the same catalog `scan` would use: the embedded one, or the one set by `--catalog` or `SENTIHELX_CATALOG` (it has no `--config`). A `[paths].catalog` in the `sentihelx.toml` of the current directory makes it exit 1 (see [sentihelx.toml](#sentihelxtoml)). It never reads `[llm]`, so a `sentihelx.toml` with a `cmd` does not stop it.
 
 ```
 ID                          CATEGORY  SEVERITY  NEEDS CREDENTIALS
@@ -255,7 +255,7 @@ report = "sentihelx-report.md"
 
 - Unknown keys, conflicting backends, an invalid preset or an empty `[llm]` exit 1 before any request.
 - A `key` field is rejected. The key goes in `SENTIHELX_LLM_KEY` only.
-- A `sentihelx.toml` found only because it sits in the current directory cannot set `cmd`, `url`/`model` or `[paths].report`. The command exits 1 and asks you to pass `--config sentihelx.toml`. This stops a cloned repository from running a command, sending traffic or choosing which file a scan overwrites until you agree. Presets are accepted, and so are `[paths].targets` and `[paths].catalog`, which are read. A `scan` that reads its allowlist from that implicit `[paths].targets` never offers to add an unlisted target, so it never creates or appends to that file; run `sentihelx init` or pass `--targets` instead. `--report` or `SENTIHELX_REPORT` replaces the file's report path, so they work without `--config`.
+- A `sentihelx.toml` found only because it sits in the current directory cannot set `cmd`, `url`/`model`, `[paths].report` or `[paths].catalog`. The command exits 1 and asks you to pass `--config sentihelx.toml`. This stops a cloned repository from running a command, sending traffic or choosing which file a scan overwrites or which requests it sends until you agree. Presets are accepted, and so is `[paths].targets`, which is read. A `scan` that reads its allowlist from that implicit `[paths].targets` never offers to add an unlisted target, so it never creates or appends to that file; run `sentihelx init` or pass `--targets` instead. `--report` or `SENTIHELX_REPORT` replaces the file's report path, and `--catalog` or `SENTIHELX_CATALOG` its catalog path, so they work without `--config`. `checks` has no `--config`: pass `--catalog` or set `SENTIHELX_CATALOG` there.
 
 ## targets.toml
 

@@ -12,6 +12,7 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 - Release archives carry a GitHub build attestation, which `gh attestation verify` checks. The release workflow builds with a read-only token and uploads from a separate job that runs no repository code; it refuses a tag that is not on `main` and never overwrites a published release.
 - **Windows: an LLM command is no longer taken from the current directory.** `cmd.exe` looks there before `PATH`, so a `claude.cmd` in a cloned repository ran instead of the installed one when you passed `--llm claude`. The child now runs with `NoDefaultCurrentDirectoryInExePath=1`; to run a script from the current directory with `--llm-cmd`, write `.\name`.
+- **A `sentihelx.toml` found in the current directory can no longer choose the catalog.** `[paths].catalog` decided which paths received your credential and could empty the `--fail-on` gate. `scan`, `checks` and `eval` now exit 1: pass `--catalog` or set `SENTIHELX_CATALOG`. `scan` and `eval` also still read it from a file passed with `--config`.
 
 ### Fixed
 

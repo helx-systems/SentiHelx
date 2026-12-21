@@ -861,13 +861,74 @@ fn implicit_config_with_a_report_path_aborts_exit_1_without_writing_or_echoing_i
         assert!(!env.dir.path().join("IMPLICITSECRET.md").exists());
     }
     assert_eq!(t.hits.load(Ordering::SeqCst), 0);
-    // targets and catalog are only read: the implicit file may still name them.
-    write_config(
-        &env,
-        "[paths]\ntargets = \"targets.toml\"\ncatalog = \"catalog.toml\"\n",
-    );
+    // targets is only read: the implicit file may still name it.
+    write_config(&env, "[paths]\ntargets = \"targets.toml\"\n");
     let o = env.scan(&env.url(), &["--dry-run"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+}
+
+/// The catalog chooses which paths receive the operator's credential and can empty the `--fail-on` gate.
+#[test]
+fn implicit_config_with_a_catalog_path_aborts_every_command_that_reads_the_catalog() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    write_config(&env, "[paths]\ncatalog = \"IMPLICITSECRET.toml\"\n");
+    std::fs::copy(
+        env.dir.path().join("catalog.toml"),
+        env.dir.path().join("IMPLICITSECRET.toml"),
+    )
+    .unwrap();
+    std::fs::write(
+        env.dir.path().join("expected.toml"),
+        include_str!("../expected.example.toml"),
+    )
+    .unwrap();
+    let run = |args: &[&str], envs: &[(&str, &str)]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_sentihelx"));
+        c.current_dir(env.dir.path())
+            .args(args)
+            .env_remove("SENTIHELX_LLM_CMD")
+            .env_remove("SENTIHELX_LLM_KEY")
+            .env_remove("SENTIHELX_LLM")
+            .env_remove("SENTIHELX_TARGETS")
+            .env_remove("SENTIHELX_CATALOG")
+            .env_remove("SENTIHELX_REPORT")
+            .stdin(Stdio::null());
+        for (k, v) in envs {
+            c.env(k, v);
+        }
+        c.output().unwrap()
+    };
+    let url = env.url();
+    for args in [
+        &["scan", &url, "--yes"][..],
+        &["scan", &url, "--dry-run"][..],
+        &["checks"][..],
+        &["eval", "--llm-cmd", "exit 0"][..],
+    ] {
+        let o = run(args, &[]);
+        assert_eq!(code(&o), 1, "{args:?}: {}{}", out(&o), err(&o));
+        assert!(err(&o).contains("--catalog"), "{args:?}: {}", err(&o));
+        // `checks` has no --config: one message has to work for the three commands.
+        assert!(!err(&o).contains("--config"), "{args:?}: {}", err(&o));
+        assert!(!err(&o).contains("IMPLICITSECRET"), "{args:?}: {}", err(&o));
+    }
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+    // A flag, the variable or an explicit file is the operator's consent.
+    for (args, envs) in [
+        (&["checks", "--catalog", "IMPLICITSECRET.toml"][..], &[][..]),
+        (
+            &["checks"][..],
+            &[("SENTIHELX_CATALOG", "IMPLICITSECRET.toml")][..],
+        ),
+        (
+            &["scan", &url, "--dry-run", "--config", "sentihelx.toml"][..],
+            &[][..],
+        ),
+    ] {
+        let o = run(args, envs);
+        assert_eq!(code(&o), 0, "{args:?}: {}{}", out(&o), err(&o));
+    }
 }
 
 #[test]
@@ -3308,13 +3369,8 @@ fn checks_reads_the_catalog_from_paths_like_scan_without_resolving_the_llm() {
     )
     .unwrap();
     let o = bin(dir.path()).arg("checks").output().unwrap();
-    assert_eq!(code(&o), 0, "{}", err(&o));
-    assert!(out(&o).contains("only-mine"), "{}", out(&o));
-    assert!(
-        !out(&o).contains("cors-reflected-credentials"),
-        "{}",
-        out(&o)
-    );
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(err(&o).contains("--catalog"), "{}", err(&o));
     // The flag still wins over the file.
     let o = bin(dir.path())
         .args(["checks", "--catalog"])
@@ -3322,6 +3378,25 @@ fn checks_reads_the_catalog_from_paths_like_scan_without_resolving_the_llm() {
         .output()
         .unwrap();
     assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(out(&o).contains("only-mine"), "{}", out(&o));
+    assert!(
+        !out(&o).contains("cors-reflected-credentials"),
+        "{}",
+        out(&o)
+    );
+    // Only the implicit file is refused: with an explicit one, [paths].catalog is still read.
+    std::fs::write(
+        dir.path().join("targets.toml"),
+        "[[target]]\nurl = \"http://127.0.0.1:9\"\nowner = true\nallow_private = true\nallowed_methods = [\"GET\"]\n",
+    )
+    .unwrap();
+    let o = bin(dir.path())
+        .args(["scan", "http://127.0.0.1:9", "--dry-run", "--config"])
+        .arg("sentihelx.toml")
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(err(&o).contains("only-mine"), "{}", err(&o));
     // A broken sentihelx.toml is reported, not ignored: the listed catalog would otherwise be the wrong one.
     std::fs::write(dir.path().join("sentihelx.toml"), "this is = not [valid").unwrap();
     let o = bin(dir.path()).arg("checks").output().unwrap();
