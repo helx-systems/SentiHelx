@@ -14,6 +14,7 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 - **Windows: an LLM command is no longer taken from the current directory.** `cmd.exe` looks there before `PATH`, so a `claude.cmd` in a cloned repository ran instead of the installed one when you passed `--llm claude`. The child now runs with `NoDefaultCurrentDirectoryInExePath=1`; to run a script from the current directory with `--llm-cmd`, write `.\name`.
 - **A `sentihelx.toml` found in the current directory can no longer choose the catalog.** `[paths].catalog` decided which paths received your credential and could empty the `--fail-on` gate. `scan`, `checks` and `eval` now exit 1: pass `--catalog` or set `SENTIHELX_CATALOG`. `scan` and `eval` also still read it from a file passed with `--config`.
 - **A `sentihelx.toml` found in the current directory can only point `[paths].targets` at a plain relative path.** A network or pipe path was opened before any confirmation. Absolute paths and paths with `..` now exit 1: pass `--targets`, or `--config sentihelx.toml`.
+- **`init` no longer writes through a symbolic link.** A `targets.toml` shipped as a link made `init`, or the offer to add a target in `scan`, append to whatever it pointed at. Both now exit 1: pass the real path with `--targets`.
 
 ### Fixed
 
