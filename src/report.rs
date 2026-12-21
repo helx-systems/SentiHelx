@@ -393,9 +393,21 @@ fn sarif_level(s: Severity) -> &'static str {
     }
 }
 
+/// `security-severity` of a rule: GitHub Code Scanning shows it as Critical (9.0+), High (7.0+), Medium (4.0+) or Low.
+fn security_severity(s: Severity) -> &'static str {
+    match s {
+        Severity::Critical => "9.5",
+        Severity::High => "8.0",
+        Severity::Medium => "5.5",
+        Severity::Low => "3.0",
+    }
+}
+
 /// Minimal SARIF 2.1.0 (`--format sarif`): only vulnerable checks go to `results`; the rest of the
 /// checks that did not run are declared in `invocations`. The location is the target URL (without
-/// credentials or secret query): a URL scanner has no source file.
+/// credentials or secret query): a URL scanner has no source file. It goes in `originalUriBaseIds` as `TARGET`,
+/// and each result points at `.` relative to it, which resolves to that URL: GitHub Code Scanning rejects a
+/// location whose scheme is not `file` (measured in CI, #27).
 /// Only for the format tests; `scan` uses `render_sarif_with`.
 #[cfg(test)]
 pub fn render_sarif(findings: &[Finding], verdicts: &[Verdict], target_url: &str) -> String {
@@ -413,6 +425,11 @@ pub fn render_sarif_with(
     // `[REDACTED]` is not a valid URI (literal brackets are not allowed in userinfo, query or fragment).
     let uri = crate::redact::redact_urls(&strip_ansi(target_url))
         .replace(crate::redact::MASK, "REDACTED");
+    // A base URI ends in `/` and has no query or fragment (SARIF 2.1.0, 3.14.14).
+    let mut base = uri[..uri.find(['?', '#']).unwrap_or(uri.len())].to_string();
+    if !base.ends_with('/') {
+        base.push('/');
+    }
     let sorted = ordered(findings);
 
     let mut rules: Vec<serde_json::Value> = Vec::new();
@@ -442,14 +459,19 @@ pub fn render_sarif_with(
         {
             rule["helpUri"] = serde_json::Value::String(r);
         }
+        let mut tags = vec!["security".to_string()];
         if let Some(n) = cwes.get(&f.test_id).and_then(|c| cwe_number(c)) {
             taxa.insert(n);
-            rule["properties"] = serde_json::json!({"tags": [format!("external/cwe/cwe-{n}")]});
+            tags.push(format!("external/cwe/cwe-{n}"));
             rule["relationships"] = serde_json::json!([{
                 "target": {"id": n.to_string(), "toolComponent": {"name": "CWE"}},
                 "kinds": ["superset"],
             }]);
         }
+        rule["properties"] = serde_json::json!({
+            "tags": tags,
+            "security-severity": security_severity(f.severity),
+        });
         rules.push(rule);
     }
 
@@ -462,7 +484,7 @@ pub fn render_sarif_with(
                 "ruleId": strip_ansi(&f.test_id),
                 "level": sarif_level(f.severity),
                 "message": {"text": strip_ansi(&f.evidence)},
-                "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}],
+                "locations": [{"physicalLocation": {"artifactLocation": {"uri": ".", "uriBaseId": "TARGET"}}}],
                 "partialFingerprints": {"sentihelx/findingId": strip_ansi(&f.id)},
                 "properties": {
                     "severity": severity_text(f.severity),
@@ -510,6 +532,7 @@ pub fn render_sarif_with(
             "toolExecutionNotifications": notifications,
         }],
         "results": results,
+        "originalUriBaseIds": {"TARGET": {"uri": base}},
     });
     if !taxa.is_empty() {
         run["taxonomies"] = serde_json::json!([{
@@ -1005,8 +1028,9 @@ mod tests {
         let rule = |id: &str| rules.iter().find(|r| r["id"] == id).unwrap();
         assert_eq!(
             rule("T2")["properties"]["tags"],
-            serde_json::json!(["external/cwe/cwe-942"])
+            serde_json::json!(["security", "external/cwe/cwe-942"])
         );
+        assert_eq!(rule("T2")["properties"]["security-severity"], "9.5");
         assert_eq!(
             rule("T2")["relationships"],
             serde_json::json!([{
@@ -1015,7 +1039,10 @@ mod tests {
             }])
         );
         assert!(rule("T1").get("relationships").is_none());
-        assert!(rule("T1").get("properties").is_none());
+        assert_eq!(
+            rule("T1")["properties"]["tags"],
+            serde_json::json!(["security"])
+        );
         assert_eq!(
             run["taxonomies"],
             serde_json::json!([{
@@ -1206,11 +1233,15 @@ mod tests {
             "ruleId": "T2",
             "level": "error",
             "message": {"text": "VULNERABLE: header missing"},
-            "locations": [{"physicalLocation": {"artifactLocation": {"uri": "https://t.test/app"}}}],
+            "locations": [{"physicalLocation": {"artifactLocation": {"uri": ".", "uriBaseId": "TARGET"}}}],
             "partialFingerprints": {"sentihelx/findingId": "T2#0"},
             "properties": {"severity":"critical","label":"confirmed","source":"llm","rationale":"real","id":"T2#0"}
         });
         assert_eq!(results[0], expected);
+        assert_eq!(
+            v["runs"][0]["originalUriBaseIds"],
+            serde_json::json!({"TARGET": {"uri": "https://t.test/app/"}})
+        );
     }
 
     /// `authenticated` is additive to report/1: present and true only when a request carried the target credential.
@@ -1317,11 +1348,10 @@ mod tests {
         let raw = render_sarif(&[f], &[], "https://t.test/app?token=SSECRET&x=1");
         assert!(!raw.contains("SSECRET"), "{raw}");
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        let uri = v["runs"][0]["results"][0]["locations"][0]["physicalLocation"]
-            ["artifactLocation"]["uri"]
-            .as_str()
-            .unwrap();
-        assert!(uri.starts_with("https://t.test/app?token="), "{uri}");
+        assert_eq!(
+            v["runs"][0]["originalUriBaseIds"]["TARGET"]["uri"],
+            "https://t.test/app/"
+        );
     }
 
     #[test]
@@ -1333,14 +1363,10 @@ mod tests {
             &[],
             "https://u:p@t.test/app?token=S&x=1#access_token=S2",
         );
-        let uri = v["runs"][0]["results"][0]["locations"][0]["physicalLocation"]
-            ["artifactLocation"]["uri"]
+        let uri = v["runs"][0]["originalUriBaseIds"]["TARGET"]["uri"]
             .as_str()
             .unwrap();
-        assert_eq!(
-            uri,
-            "https://REDACTED@t.test/app?token=REDACTED&x=1#access_token=REDACTED"
-        );
+        assert_eq!(uri, "https://REDACTED@t.test/app/");
         assert!(
             !uri.contains(['S', '[', ']']) && !uri.contains("u:p"),
             "{uri}"
@@ -1544,11 +1570,11 @@ mod tests {
         let v = sarif_of(
             &[f],
             &[],
-            "https://u:mi_\u{1b}[31mpass@t.test/?tok\u{1b}[31men=sec",
+            "https://u:mi_\u{1b}[31mpass@t.test/?tok\u{1b}[31men=qx7v",
         );
         let s = v.to_string();
         assert!(!s.contains("mi_"), "{s}");
-        assert!(!s.contains("sec"), "{s}");
+        assert!(!s.contains("qx7v"), "{s}");
         assert!(!s.contains('\u{1b}'), "{s}");
     }
 

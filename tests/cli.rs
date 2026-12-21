@@ -1585,10 +1585,14 @@ fn format_sarif_writes_report_sarif_with_only_vulnerable_results() {
             .unwrap()
             .starts_with("VULNERABLE"));
         assert_eq!(
-            r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
-            env.url()
+            r["locations"][0]["physicalLocation"]["artifactLocation"],
+            serde_json::json!({"uri": ".", "uriBaseId": "TARGET"})
         );
     }
+    assert_eq!(
+        run["originalUriBaseIds"]["TARGET"]["uri"],
+        format!("{}/", env.url())
+    );
     let notified: Vec<&str> = run["invocations"][0]["toolExecutionNotifications"]
         .as_array()
         .unwrap()
@@ -3533,8 +3537,11 @@ fn the_report_of_a_target_with_a_base_path_carries_the_prefix() {
         &[],
     );
     bl_ok(&o);
-    let v = read_json(&sarif).to_string();
-    assert!(v.contains(&format!("\"uri\":\"{url}\"")), "{v}");
+    // The SARIF base carries the prefix; each location is `.` relative to it.
+    assert_eq!(
+        read_json(&sarif)["runs"][0]["originalUriBaseIds"]["TARGET"]["uri"],
+        format!("{url}/")
+    );
     // A target without a prefix is unchanged: the origin alone.
     let env = prefixes_env(&t, &[None]);
     bl_ok(&prefix_report(&env, &env.url(), "r.json", &[]));

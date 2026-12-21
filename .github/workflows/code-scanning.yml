@@ -40,40 +40,14 @@ jobs:
           ./target/debug/sentihelx init http://127.0.0.1:3917 --i-own-this
           ./target/debug/sentihelx scan http://127.0.0.1:3917 --yes --format sarif --report sentihelx.sarif
 
-      - name: Write location variants (temporary)
-        run: python3 -I scripts/sarif_variants.py sentihelx.sarif
-
-      - name: Upload variant empty
-        id: up_empty
-        continue-on-error: true
+      - name: Upload the SARIF
         uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
-          sarif_file: v-empty.sarif
-          category: sentihelx-empty
+          sarif_file: sentihelx.sarif
+          category: sentihelx-demo
           wait-for-processing: true
 
-      - name: Upload variant dot
-        id: up_dot
-        continue-on-error: true
-        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
-        with:
-          sarif_file: v-dot.sarif
-          category: sentihelx-dot
-          wait-for-processing: true
-
-      - name: Upload variant sev
-        id: up_sev
-        continue-on-error: true
-        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
-        with:
-          sarif_file: v-sev.sarif
-          category: sentihelx-sev
-          wait-for-processing: true
-
-      - name: Variant outcomes and alerts
+      - name: Check the alerts
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          echo "empty=${{ steps.up_empty.outcome }} dot=${{ steps.up_dot.outcome }} sev=${{ steps.up_sev.outcome }}"
-          gh api "repos/${GITHUB_REPOSITORY}/code-scanning/alerts?ref=${GITHUB_REF}&tool_name=sentihelx&per_page=100" \
-            --jq '.[] | select(.most_recent_instance.category | test("empty|dot|sev")) | [.most_recent_instance.category, .rule.id, .rule.severity, (.rule.security_severity_level // "-"), (.most_recent_instance.location | tostring)] | @tsv'
+        run: python3 -I scripts/check_code_scanning.py sentihelx.sarif
