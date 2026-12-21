@@ -277,6 +277,23 @@ fn tools_list_has_exactly_the_four_tools_and_scan_takes_only_target_profile_only
     for tool in ["list_checks", "list_targets"] {
         assert!(names(&schema_of(tool), "properties").is_empty(), "{tool}");
     }
+    // MCP tool hints: (readOnly, destructive, idempotent, openWorld). Clients auto-approve read-only tools.
+    for (tool, hints) in [
+        ("list_targets", [true, false, true, false]),
+        ("list_checks", [true, false, true, false]),
+        ("plan", [true, false, true, true]),
+        ("scan", [false, false, false, true]),
+    ] {
+        let a = &tools.iter().find(|t| t["name"] == tool).unwrap()["annotations"];
+        let got = [
+            "readOnlyHint",
+            "destructiveHint",
+            "idempotentHint",
+            "openWorldHint",
+        ]
+        .map(|k| a[k].clone());
+        assert_eq!(got, hints.map(serde_json::Value::Bool), "{tool}: {a}");
+    }
     let scan = tools.iter().find(|t| t["name"] == "scan").unwrap();
     let desc = scan["description"].as_str().unwrap();
     assert!(desc.contains("untrusted data"), "{desc}");
