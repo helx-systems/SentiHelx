@@ -4,14 +4,24 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-21
+
+### Upgrading from 0.4.3
+
+- MCP: an agent that read `rationale`, `label`, `source`, `status` or `vulnerable` from `scan` must pass `detail: "full"`. `outcome` replaces `status` and `vulnerable`. The CLI output does not change.
+
 ### Added
 
 - **MCP `scan` returns a brief report by default.** The new `detail` parameter is `brief` (default) or `full`. Brief keeps the same JSON document but each finding carries only `id`, `test_id`, `category`, `severity`, `outcome`, `verdict`, `status_reason` and, when true, `authenticated`; the catalog text repeated on every finding (`fix`, `limits`, `manual_check`, `reference`, `cwe`), `rationale`, `status`, `vulnerable`, `label` and `source` are left out, and the JSON is compact. On a local fixture a `quick` scan went from 9,160 to 1,980 bytes. `detail: "full"` is the previous output; `list_checks` lists the checks.
 - **MCP `scan` and `plan` accept `checks`**, a list of check ids as `list_checks` returns them, to run or plan exactly those. Not together with `profile` or `only`. An unknown or empty list is a tool error that lists the valid ids, with no request sent.
 
-### Upgrading from 0.4.3
+### Changed
 
-- MCP: an agent that read `rationale`, `label`, `source`, `status` or `vulnerable` from `scan` must pass `detail: "full"`. `outcome` replaces `status` and `vulnerable`. The CLI output does not change.
+- Dependencies: `clap` 4.6.10, `ctrlc` 3.5.4, `dialoguer` 0.12.1, `tokio` 1.54.2 (#45).
+
+### Tests
+
+- A test derives the active checks and categories from the catalog and fails if README, `docs/cli.md` or `docs/mcp.md` leaves one out (#44). More MCP black-box cases run in CI.
 
 ## [0.4.3] - 2026-12-21
 
@@ -164,6 +174,7 @@ First public release.
 - `scripts/demo_target.py`, a local server with deliberate flaws for trying the tool.
 - Binaries for Linux x86_64, macOS (arm64 and x86_64) and Windows x86_64 on the GitHub Releases page.
 
+[0.5.0]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.5.0
 [0.4.3]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.4.3
 [0.4.2]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.4.2
 [0.4.1]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.4.1
