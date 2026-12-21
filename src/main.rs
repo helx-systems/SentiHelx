@@ -413,27 +413,13 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     check_env_vars()?;
     let file = settings::load(args.llm.config.as_deref()).map_err(config_err)?;
     let backend = args.llm.backend(&file)?;
-    let from_file = file.paths.as_ref();
-    let path_of = |flag: &Option<PathBuf>, key, file: Option<&PathBuf>, default| {
-        settings::resolve_path(
-            flag.as_deref(),
-            key,
-            &env_var,
-            file.map(PathBuf::as_path),
-            default,
-        )
-    };
-    let targets_path = path_of(
-        &args.targets,
-        "SENTIHELX_TARGETS",
-        from_file.and_then(|p| p.targets.as_ref()),
-        "targets.toml",
-    );
+    let targets_path =
+        settings::resolve_targets(args.targets.as_deref(), &env_var, &file).map_err(config_err)?;
     // A cloned repository's implicit file may choose the allowlist to read, never one to create or append to.
     let targets_from_implicit = file.implicit
         && args.targets.is_none()
         && env_var("SENTIHELX_TARGETS").is_none_or(|v| v.is_empty())
-        && from_file.is_some_and(|p| p.targets.is_some());
+        && file.paths.as_ref().is_some_and(|p| p.targets.is_some());
     let report_path = settings::resolve_report(
         args.report.as_deref(),
         &env_var,

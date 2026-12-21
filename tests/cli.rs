@@ -931,6 +931,41 @@ fn implicit_config_with_a_catalog_path_aborts_every_command_that_reads_the_catal
     }
 }
 
+/// A UNC or pipe path is opened before any confirmation: the implicit file may only name a plain relative path.
+#[test]
+fn implicit_config_with_a_targets_path_outside_the_directory_aborts_before_reading_it() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    // A valid allowlist: exit 0 would mean the file was opened and obeyed.
+    let absolute = env.dir.path().join("IMPLICITSECRET.toml");
+    std::fs::copy(env.dir.path().join("targets.toml"), &absolute).unwrap();
+    let sub = env.dir.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    for path in [absolute.to_str().unwrap(), "sub/../IMPLICITSECRET.toml"] {
+        write_config(&env, &format!("[paths]\ntargets = {}\n", toml_str(path)));
+        let o = env.scan(&env.url(), &["--yes"], &[]);
+        assert_eq!(code(&o), 1, "{path}: {}{}", out(&o), err(&o));
+        assert!(err(&o).contains("--config sentihelx.toml"), "{}", err(&o));
+        assert!(err(&o).contains("--targets"), "{}", err(&o));
+        assert!(!err(&o).contains("IMPLICITSECRET"), "{}", err(&o));
+    }
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+    // The last file names an outside path: the flag, the variable or --config still decide.
+    let flag = absolute.to_str().unwrap();
+    for (extra, envs) in [
+        (&["--dry-run", "--targets", flag][..], &[][..]),
+        (&["--dry-run"][..], &[("SENTIHELX_TARGETS", flag)][..]),
+        (&["--dry-run", "--config", "sentihelx.toml"][..], &[][..]),
+    ] {
+        let o = env.scan(&env.url(), extra, envs);
+        assert_eq!(code(&o), 0, "{extra:?}: {}{}", out(&o), err(&o));
+    }
+    // A plain relative path, with or without `./`, keeps working.
+    write_config(&env, "[paths]\ntargets = \"./targets.toml\"\n");
+    let o = env.scan(&env.url(), &["--dry-run"], &[]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+}
+
 #[test]
 fn flag_overrides_env_overrides_config_file_paths() {
     let t = target_server();
