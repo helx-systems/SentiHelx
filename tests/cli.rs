@@ -800,9 +800,32 @@ fn implicit_config_without_llm_cmd_still_works() {
 report = \"implicit.md\"
 ",
     );
-    let o = env.scan(&env.url(), &["--yes"], &[]);
+    // An implicit file can no longer choose the report path: the explicit one can.
+    let o = env.scan(&env.url(), &["--yes", "--config", "sentihelx.toml"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     assert!(env.dir.path().join("implicit.md").exists());
+}
+
+#[test]
+fn implicit_config_with_a_report_path_aborts_exit_1_without_writing_or_echoing_it() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    write_config(&env, "[paths]\nreport = \"IMPLICITSECRET.md\"\n");
+    for extra in [&["--yes"][..], &["--yes", "--dry-run"][..]] {
+        let o = env.scan(&env.url(), extra, &[]);
+        assert_eq!(code(&o), 1, "{}{}", out(&o), err(&o));
+        assert!(err(&o).contains("--config sentihelx.toml"), "{}", err(&o));
+        assert!(!err(&o).contains("IMPLICITSECRET"), "{}", err(&o));
+        assert!(!env.dir.path().join("IMPLICITSECRET.md").exists());
+    }
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+    // targets and catalog are only read: the implicit file may still name them.
+    write_config(
+        &env,
+        "[paths]\ntargets = \"targets.toml\"\ncatalog = \"catalog.toml\"\n",
+    );
+    let o = env.scan(&env.url(), &["--dry-run"], &[]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
 }
 
 #[test]
@@ -3999,6 +4022,41 @@ fn a_url_given_twice_exits_1_without_requests_even_if_spelled_differently() {
     assert_eq!(code(&o), 1, "{}", err(&o));
     assert!(err(&o).contains("is given more than once"), "{}", err(&o));
     assert_eq!(hits(&a) + hits(&b), 0);
+    assert!(reports_in(&env).is_empty());
+}
+
+#[test]
+fn an_unlisted_url_given_twice_is_not_listed_and_its_path_is_never_printed() {
+    let (a, b) = (target_server(), target_server());
+    let env = batch_env(&[&a, &b]);
+    let (one, two) = (
+        format!("{}/PSECRET", url_of(&a)),
+        format!("{}/PSECRET/", url_of(&a)),
+    );
+    let o = env.scan_all_of(&[&one, &two], &["--yes"], &[]);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(err(&o).contains("is not in targets.toml"), "{}", err(&o));
+    assert!(!err(&o).contains("PSECRET"), "{}", err(&o));
+    assert_eq!(hits(&a) + hits(&b), 0);
+    assert!(reports_in(&env).is_empty());
+}
+
+#[test]
+fn the_origin_and_its_only_prefix_are_the_same_entry_given_twice() {
+    let t = target_server();
+    let env = prefixes_env(&t, &[Some("/app")]);
+    let origin = url_of(&t);
+    let o = env.scan_all_of(&[&origin, &format!("{origin}/app/")], &["--yes"], &[]);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(
+        err(&o).contains(&format!(
+            "{origin}/app is given more than once. Fix: pass each target once"
+        )),
+        "{}",
+        err(&o)
+    );
+    assert!(!err(&o).contains("same report file"), "{}", err(&o));
+    assert_eq!(hits(&t), 0);
     assert!(reports_in(&env).is_empty());
 }
 

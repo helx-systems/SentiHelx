@@ -12,6 +12,14 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 - **The report of a target with a `base_path` carries the prefix.** `target.url` in the JSON report, the SARIF `uri` and the MCP `plan` and `scan` output now read `https://host/app` instead of `https://host`. Targets without a `base_path` are byte-identical. A baseline of another prefix of the same origin (`/admin` against `/app`) used to be accepted with only a fingerprint warning; it now exits 1 as another target. Upgrading: a baseline written by 0.3.0 or older for a prefixed target keeps working when its fingerprint equals the current one, so the next report you save replaces it with the new form. If the fingerprint changed, regenerate the baseline.
 
+### Security
+
+- A `sentihelx.toml` found only in the current directory can no longer set `[paths].report`. A cloned repository could use it (`report = "../../.bashrc"`) to make `scan` overwrite any file you can write. Like `[llm] cmd`, it now exits 1 and asks you to pass `--config sentihelx.toml`; `--report` and `SENTIHELX_REPORT` work as before. `[paths].targets` and `[paths].catalog` are only read and stay allowed. Upgrading: if you keep `report` in `sentihelx.toml`, pass `--config sentihelx.toml`.
+
+### Fixed
+
+- `scan` with several URLs finds duplicates by the entry each URL resolves to, after authorization. `scan https://h https://h/app` with only `/app` listed now says the target is given more than once, instead of failing later on a shared report file. A repeated unlisted URL is reported as not listed, and the message no longer prints its path.
+
 ## [0.3.0] - 2026-12-21
 
 ### Upgrading from 0.2.0
