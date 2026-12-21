@@ -4,6 +4,10 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+### Added
+
+- Several `base_path` prefixes on one origin (#19). `targets.toml` now takes one entry per origin and `base_path`, so `/app` and `/admin-app` of the same host, and its root, are separate targets. `scan https://host/app` picks the entry with that prefix, `scan https://host` the one without a prefix (or the only entry of that origin, as before), and an origin with several prefixes and no root entry exits 1 listing the URLs to pass. `--all`, the batch headers and the summary name each entry with its prefix. In the MCP server, `list_targets` returns that URL and `scan` and `plan` take it. Fingerprints do not change: each entry already had its own, with its `base_path`. A path that no entry has is refused as not listed, without repeating it.
+
 ### Fixed
 
 - A custom catalog `path` or `path_template` that holds text the redactor masks no longer loads, as the 0.2.0 upgrade notes already said. Before, it loaded and `scan --dry-run` printed it unmasked (#17).

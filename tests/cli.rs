@@ -1804,11 +1804,12 @@ fn json_report_carries_redacted_target_url_and_fingerprint() {
 }
 
 #[test]
-fn scan_refuses_a_url_with_path_or_query_before_any_request_and_without_echoing_it() {
+fn scan_refuses_a_url_with_query_or_fragment_before_any_request_and_without_echoing_it() {
     let t = target_server();
     let env = Env::new(t.port, false);
+    // A path alone may name a listed base_path; with a query or fragment the URL names nothing.
     for (suffix, part) in [
-        ("/s/PSECRET?id=QSECRET", "path"),
+        ("/s/PSECRET?id=QSECRET", "query"),
         ("/?id=QSECRET", "query"),
         ("/#FSECRET", "fragment"),
     ] {
@@ -3359,17 +3360,100 @@ fn a_base_path_not_in_canonical_form_exits_1_before_any_request_without_echoing_
 }
 
 #[test]
-fn a_url_with_a_path_points_to_base_path() {
+fn a_url_with_an_unlisted_path_points_to_base_path() {
     let t = target_server();
     let env = Env::new(t.port, false);
-    let o = env.scan(&format!("{}/app", env.url()), &["--dry-run"], &[]);
+    let o = env.scan(&format!("{}/PSECRET", env.url()), &["--dry-run"], &[]);
     assert_eq!(code(&o), 1, "{}", err(&o));
     assert!(
-        err(&o).contains("set base_path in that [[target]]"),
+        err(&o).contains(&format!(
+            "{0} with that path is not in targets.toml. Ask the owner to add a [[target]] with url = \"{0}\" and that path as base_path.",
+            env.url()
+        )),
         "{}",
         err(&o)
     );
+    assert!(!err(&o).contains("PSECRET"), "{}", err(&o));
     assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+}
+
+/// targets.toml with one entry of `s` per prefix (`None`: the root).
+fn prefixes_env(s: &Server, bases: &[Option<&str>]) -> Env {
+    let env = Env::new(s.port, false);
+    let body: String = bases
+        .iter()
+        .map(|b| {
+            let base = b.map_or(String::new(), |b| format!("base_path = \"{b}\"\n"));
+            entry(s).replace("owner = true\n", &format!("owner = true\n{base}"))
+        })
+        .collect();
+    std::fs::write(env.dir.path().join("targets.toml"), body).unwrap();
+    env
+}
+
+#[test]
+fn several_prefixes_of_one_origin_scan_as_separate_targets() {
+    let t = target_server();
+    let env = prefixes_env(&t, &[Some("/app"), Some("/admin-app")]);
+    let o = env.scan_all_of(&[], &["--all", "--yes", "--format", "json"], &[]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    let name = |slug: &str| format!("sentihelx-report-127.0.0.1-{}-{slug}.json", t.port);
+    assert_eq!(reports_in(&env), [name("admin-app"), name("app")]);
+    for (i, base) in [(1, "/app"), (2, "/admin-app")] {
+        let header = format!("target {i}/2: {}{base}\n", env.url());
+        assert!(err(&o).contains(&header), "{header}: {}", err(&o));
+    }
+    let lines = request_lines(&t);
+    let under = |p: &str| {
+        lines
+            .iter()
+            .filter(|l| l.split(' ').nth(1).is_some_and(|x| x.starts_with(p)))
+            .count()
+    };
+    assert!(under("/app/") > 0 && under("/admin-app/") > 0, "{lines:?}");
+    assert_eq!(
+        under("/app/") + under("/admin-app/"),
+        lines.len(),
+        "{lines:?}"
+    );
+    let fp =
+        |slug: &str| read_json(&env.dir.path().join(name(slug)))["target"]["fingerprint"].clone();
+    assert_ne!(fp("app"), fp("admin-app"));
+}
+
+#[test]
+fn an_origin_with_several_prefixes_and_no_root_entry_must_name_one() {
+    let t = target_server();
+    let env = prefixes_env(&t, &[Some("/app"), Some("/admin-app")]);
+    let o = env.scan(&env.url(), &["--yes"], &[]);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    let want = format!(
+        "{0} has 2 entries in targets.toml and none without base_path. Fix: pass one of {0}/app, {0}/admin-app",
+        env.url()
+    );
+    assert!(err(&o).contains(&want), "{}", err(&o));
+    assert_eq!(hits(&t), 0);
+    assert!(reports_in(&env).is_empty());
+
+    let o = env.scan(&format!("{}/admin-app/", env.url()), &["--dry-run"], &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(err(&o).contains("Base path: /admin-app"), "{}", err(&o));
+    assert_eq!(hits(&t), 0);
+}
+
+#[test]
+fn an_origin_names_its_root_entry_beside_prefixed_ones() {
+    let t = target_server();
+    let env = prefixes_env(&t, &[Some("/app"), None]);
+    let o = env.scan(&env.url(), &["--yes"], &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(
+        request_lines(&t)
+            .iter()
+            .all(|l| !l.split(' ').nth(1).unwrap().starts_with("/app")),
+        "{:?}",
+        request_lines(&t)
+    );
 }
 
 #[test]
