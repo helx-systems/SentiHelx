@@ -57,7 +57,7 @@ A unit test in `src/report.rs` fixes the keys listed below. It fails if one is r
 | Key | Type | Meaning |
 |---|---|---|
 | `schema` | string | Always `"sentihelx.report/1"`. Check it before reading anything else. |
-| `generated_at` | string | When the run finished, RFC 3339 in UTC. |
+| `generated_at` | string | When the run started, RFC 3339 in UTC. |
 | `target` | object | The scanned target. |
 | `summary` | object | How many findings have each `outcome`: integers `vulnerable`, `ok`, `not_run`, `timed_out`, `degraded`, plus `ran` (`vulnerable` + `ok`). With `ran` at `0` the scan checked nothing, for example because the target was down. Added in 0.4.3. |
 | `findings` | array | One entry per check in the run, in catalog order. |

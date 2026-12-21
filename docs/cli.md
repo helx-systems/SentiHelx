@@ -378,7 +378,7 @@ The report shows a 12-character fingerprint: a SHA-256 prefix over what the allo
 | Code | Name | Meaning |
 |---|---|---|
 | 0 | ok | The run finished. Also 0 when triage was unavailable or degraded, and when checks were `not_run`, unless `--fail-on` turns one of those into 4 or 5. |
-| 1 | config | Invalid configuration, unknown target, unreadable file, bad `--only`, or any error found before a request. |
+| 1 | config | Invalid configuration, unknown target, unreadable file, bad `--only`, or any error found before a request. Also a report that cannot be written, which happens after the requests were sent. |
 | 2 | declined | You answered no, there was no terminal and no `--yes` or `--i-own-this`, or the command line was invalid. |
 | 3 | id-mismatch | Internal check failed: the triage verdicts do not match the findings. No report is written. This is a bug; please report it. |
 | 4 | findings | `--fail-on`: a vulnerable check at or above the threshold; with `--baseline`, one that is not `persisting`. |
