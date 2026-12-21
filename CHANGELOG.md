@@ -4,6 +4,14 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-21
+
+### Upgrading from 0.4.2
+
+- Nothing to change in configuration. JSON readers that ignore unknown keys keep working: `summary`, `outcome`, `limits` and `manual_check` are new.
+- A target whose checked path answers a redirect now gets `not_run` instead of `VULNERABLE` for the CSP checks and, unless HSTS or the version banner fail, for `headers-security-basic`. Point `[target.paths]` at the final page to get a verdict again. With `--baseline`, those checks move from `persisting` to `not_comparable`.
+- MCP: `scan` returns a tool error when no check ran. An agent that treated any successful call as a finished scan now sees the failure.
+
 ### Added
 
 - **What a check cannot tell, and how to confirm it by hand** (#28). Each catalog check now has `limits` (what its answer cannot tell apart, for example a login page behind a 2xx on `/admin`) and `manual_check` (one step to confirm a finding, such as opening the path in a private window). Markdown shows them under a vulnerable finding next to the fix; JSON carries `limits` and `manual_check` on every finding (additive to `sentihelx.report/1`); SARIF adds them to the rule's help; the viewer shows them in the detail. Like `fix`, they come from the catalog and never from the LLM.
@@ -147,6 +155,7 @@ First public release.
 - `scripts/demo_target.py`, a local server with deliberate flaws for trying the tool.
 - Binaries for Linux x86_64, macOS (arm64 and x86_64) and Windows x86_64 on the GitHub Releases page.
 
+[0.4.3]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.4.3
 [0.4.2]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.4.2
 [0.4.1]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.4.1
 [0.4.0]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.4.0
