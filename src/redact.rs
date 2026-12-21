@@ -609,6 +609,7 @@ fn scan_secrets(text: &str) -> String {
     out
 }
 
+/// Removes terminal escapes, control characters, bidi controls and invisible characters.
 pub fn strip_ansi(s: &str) -> String {
     strip_ansi_inner(s, false)
 }
@@ -626,11 +627,21 @@ fn strip_ansi_inner(s: &str, keep_cr: bool) -> String {
             '\u{9b}' => skip_csi(&mut it),
             '\n' | '\t' => out.push(c),
             '\r' if keep_cr => out.push(c),
-            c if c.is_control() => {}
+            c if c.is_control() || is_invisible(c) => {}
             c => out.push(c),
         }
     }
     out
+}
+
+/// Bidi controls and invisible characters: they reorder or hide report text. Same set as the report viewer,
+/// plus U+2061-2065.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}'
+    )
 }
 
 fn skip_escape(it: &mut Peekable<Chars<'_>>) {
@@ -963,6 +974,15 @@ y"
         assert_eq!(mask_secrets(body), body);
         assert_eq!(redact_urls(body), body);
         assert_eq!(redact_urls("/users/@me"), "/users/@me");
+    }
+
+    #[test]
+    fn strip_ansi_removes_bidi_and_invisible_characters() {
+        let hidden = "\u{ad}\u{61c}\u{200b}\u{200f}\u{2028}\u{2029}\u{202a}\u{202e}\u{2060}\u{2069}\u{feff}\u{e0000}\u{e0041}\u{e007f}";
+        assert_eq!(strip_ansi(&format!("a{hidden}b é 漢")), "ab é 漢");
+        // A secret split by an invisible character is still recognized.
+        let split = format!("ghp_\u{200b}{}", "a".repeat(36));
+        assert_eq!(mask_secrets(&split), MASK);
     }
 
     #[test]
