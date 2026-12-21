@@ -4,9 +4,17 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+### Upgrading from 0.5.0
+
+- A CI job that is green today can turn red: `--fail-on` no longer exits 0 on several runs that did not measure what it was asked to gate (see Fixed).
+
 ### Security
 
 - Release archives carry a GitHub build attestation, which `gh attestation verify` checks. The release workflow builds with a read-only token and uploads from a separate job that runs no repository code; it refuses a tag that is not on `main` and never overwrites a published release.
+
+### Fixed
+
+- A network error during a scan (connection refused or cut, TLS failure, broken body) leaves the check `degraded` instead of `not_run`. With `--fail-on`, at or above the threshold that is exit 5; before, a probe lost mid-scan could exit 0.
 
 ## [0.5.0] - 2026-12-21
 

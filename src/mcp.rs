@@ -299,7 +299,7 @@ impl Sentihelx {
         .await;
         drop(guard);
         match done {
-            // A down target leaves every check not_run: an agent that reads only `vulnerable` would call it clean.
+            // A down target leaves no check run: an agent that reads only `vulnerable` would call it clean.
             Ok(Ok((true, json))) => {
                 CallToolResult::error(vec![text(NOTHING_RAN), text(UNTRUSTED_NOTICE), text(json)])
             }

@@ -4525,3 +4525,39 @@ fn a_custom_report_path_gets_the_slug_before_its_extension() {
     }
     assert!(reports_in(&env).is_empty());
 }
+
+// ---- --fail-on must not pass on a scan that did not measure ----
+
+/// A clean target: nothing is vulnerable at any severity.
+fn clean_response(line: &str) -> String {
+    if line.starts_with("GET / ") {
+        http(
+            "200 OK",
+            "Content-Security-Policy: default-src 'self'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\n",
+            "ok",
+        )
+    } else if line.starts_with("OPTIONS ") {
+        http("204 No Content", "", "")
+    } else {
+        http("404 Not Found", "", "nothing")
+    }
+}
+#[test]
+fn fail_on_with_a_connection_cut_mid_scan_exits_5() {
+    let t = serve(|req| {
+        let line = req.lines().next().unwrap_or_default();
+        if line.starts_with("GET /.git/HEAD ") {
+            String::new() // the connection closes without an answer
+        } else {
+            clean_response(line)
+        }
+    });
+    let env = Env::new(t.port, false);
+    let o = env.scan(&env.url(), &["--yes", "--fail-on", "high"], &[]);
+    assert_eq!(code(&o), 5, "{}", err(&o));
+    assert!(
+        err(&o).contains("exposed-files... Degraded (network error"),
+        "{}",
+        err(&o)
+    );
+}

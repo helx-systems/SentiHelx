@@ -102,12 +102,12 @@ These work on `scan` but do not show in `--help`.
 `--fail-on <severity>` sets the exit code after the report is written:
 
 - Exit 4 if a check that ran came out `VULNERABLE` with severity at or above the threshold. An LLM `likely_fp` label does not excuse it, because the target controls the text the LLM reads. `--trust-llm-fp` turns that off.
-- Exit 5 if a check at or above the threshold timed out, hit a 429 or had its credential rejected with a 401 (`timed_out`, `degraded`), so the run is incomplete.
+- Exit 5 if a check at or above the threshold timed out (`timed_out`) or is `degraded` (a network error, a 429, or its credential rejected with a 401), so the run is incomplete.
 - Otherwise exit 0.
 
 A single `not_run` check does not change the exit code (for example, IDOR without `[target.auth]`). If no check ran at all, as with a target that refuses the connection, `--fail-on` exits 5. In CI, also look at the `status` of the findings or at the `Ran:` line in the Markdown report.
 
-With `--baseline`, exit 4 counts only findings that are not `persisting` (see [Baseline](#baseline)): a check vulnerable in both runs is reported but does not fail the job, and the run prints how many were left out. A `new` finding fails as before, and that includes a check that passed, had no verdict or did not exist in the baseline. Exit 5 does not change: a timeout or a 429 at or above the threshold still makes the run incomplete, persisting or not.
+With `--baseline`, exit 4 counts only findings that are not `persisting` (see [Baseline](#baseline)): a check vulnerable in both runs is reported but does not fail the job, and the run prints how many were left out. A `new` finding fails as before, and that includes a check that passed, had no verdict or did not exist in the baseline. Exit 5 does not change: a `timed_out` or `degraded` check at or above the threshold still makes the run incomplete, persisting or not.
 
 A CI job that tolerates known findings and fails on anything new:
 
@@ -378,7 +378,7 @@ The report shows a 12-character fingerprint: a SHA-256 prefix over what the allo
 | 2 | declined | You answered no, there was no terminal and no `--yes` or `--i-own-this`, or the command line was invalid. |
 | 3 | id-mismatch | Internal check failed: the triage verdicts do not match the findings. No report is written. This is a bug; please report it. |
 | 4 | findings | `--fail-on`: a vulnerable check at or above the threshold; with `--baseline`, one that is not `persisting`. |
-| 5 | incomplete | `--fail-on`: a check at or above the threshold timed out, got a 429 or had its credential rejected (401), or no check ran at all. |
+| 5 | incomplete | `--fail-on`: a check at or above the threshold timed out, hit a network error, got a 429 or had its credential rejected (401), or no check ran at all. |
 | 130 | interrupted | Ctrl+C. No report is written. |
 
 With several targets the batch exit follows [Several targets](#several-targets).

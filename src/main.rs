@@ -935,6 +935,21 @@ fn run_target(
                 ),
             ));
         }
+        // A CI gate must not pass when nothing was scanned (target down, or no check could run).
+        if !findings.iter().any(|f| matches!(f.status, Status::Ran)) {
+            let degraded = findings
+                .iter()
+                .any(|f| matches!(f.status, Status::TimedOut(_) | Status::Degraded(_)));
+            let also = if degraded {
+                ", and the TimedOut or Degraded ones"
+            } else {
+                ""
+            };
+            return Err(CliError::new(
+                EXIT_INCOMPLETE,
+                format!("scan incomplete: no check ran (see the NotRun reasons above){also}"),
+            ));
+        }
         let has_incomplete = findings.iter().any(|f| {
             f.severity >= min_sev && matches!(f.status, Status::TimedOut(_) | Status::Degraded(_))
         });
@@ -945,13 +960,6 @@ fn run_target(
                     "scan incomplete for checks with severity >= {}",
                     severity_text(Severity::from(threshold))
                 ),
-            ));
-        }
-        // A CI gate must not pass when nothing was scanned (target down, every check NotRun).
-        if !findings.iter().any(|f| matches!(f.status, Status::Ran)) {
-            return Err(CliError::new(
-                EXIT_INCOMPLETE,
-                "scan incomplete: no check ran (see the NotRun reasons above)".to_string(),
             ));
         }
     }

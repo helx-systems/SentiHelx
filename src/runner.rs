@@ -449,7 +449,8 @@ fn net_err(e: reqwest::Error) -> Stop {
     if e.is_timeout() {
         Stop::TimedOut("the request timed out".into())
     } else {
-        Stop::NotRun(format!("network error: {}", e.without_url()))
+        // Degraded, not NotRun: a probe lost mid-scan must not let the CI gate pass.
+        Stop::Degraded(format!("network error: {}", e.without_url()))
     }
 }
 
@@ -499,7 +500,7 @@ fn fetch(
         if timed_out {
             Stop::TimedOut("reading the body timed out".into())
         } else {
-            Stop::NotRun(format!("error reading the body: {e}"))
+            Stop::Degraded(format!("error reading the body: {e}"))
         }
     })?;
     Ok(Resp {
@@ -1090,7 +1091,7 @@ impl<'a> Ctx<'a> {
         ] {
             let r = match self.exec_with(log, &t.method, &format!("{base}{rel}"), vec![], false) {
                 Ok(r) => r,
-                // No retry on a 429 or a timeout: an already confirmed exposure is not lost.
+                // No retry on a failed probe: an already confirmed exposure is not lost.
                 Err(Stop::NotRun(m) | Stop::TimedOut(m) | Stop::Degraded(m))
                     if !found.is_empty() =>
                 {
@@ -4016,7 +4017,7 @@ http_requests_total{user=\"u-secret\"} 7
     #[test]
     fn runner_fetch_body_cut_by_the_server_is_not_a_timeout() {
         let r = fetch_from(raw_server("0123456789", false), Duration::from_secs(5));
-        assert!(r.starts_with("NotRun(error reading the body"), "{r}");
+        assert!(r.starts_with("Degraded(error reading the body"), "{r}");
     }
 
     #[test]
@@ -4027,7 +4028,7 @@ http_requests_total{user=\"u-secret\"} 7
 
     /// A check that did not reach a verdict: neither `Ran`, nor `OK`/`VULNERABLE` evidence, nor secrets.
     fn assert_no_verdict_and_no_secrets(f: &Finding) {
-        assert!(matches!(f.status, Status::NotRun(_)), "{:?}", f.status);
+        assert!(matches!(f.status, Status::Degraded(_)), "{:?}", f.status);
         assert!(
             !f.evidence.starts_with("OK") && !is_vulnerable(&f.evidence),
             "{}",
@@ -4180,7 +4181,7 @@ http_requests_total{user=\"u-secret\"} 7
     }
 
     #[test]
-    fn runner_refused_connection_is_not_run_and_the_run_continues() {
+    fn runner_refused_connection_is_degraded_and_the_run_continues() {
         let addr = {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap()
@@ -4195,7 +4196,7 @@ http_requests_total{user=\"u-secret\"} 7
         assert_eq!(out.len(), 2);
         for f in &out {
             assert_no_verdict_and_no_secrets(f);
-            let Status::NotRun(r) = &f.status else {
+            let Status::Degraded(r) = &f.status else {
                 unreachable!()
             };
             assert!(r.starts_with("network error"), "{r}");
@@ -4203,7 +4204,7 @@ http_requests_total{user=\"u-secret\"} 7
     }
 
     #[test]
-    fn runner_truncated_body_is_not_run_without_verdict() {
+    fn runner_truncated_body_is_degraded_without_verdict() {
         let addr = raw_server("0123456789", false);
         let t = target(format!("http://{addr}"), Some(auth(None)));
         let f = run(
@@ -4215,7 +4216,7 @@ http_requests_total{user=\"u-secret\"} 7
         )
         .remove(0);
         assert_no_verdict_and_no_secrets(&f);
-        let Status::NotRun(r) = &f.status else {
+        let Status::Degraded(r) = &f.status else {
             unreachable!()
         };
         assert!(r.starts_with("error reading the body"), "{r}");
@@ -4244,7 +4245,7 @@ http_requests_total{user=\"u-secret\"} 7
         )
         .remove(0);
         assert_no_verdict_and_no_secrets(&f);
-        let Status::NotRun(r) = &f.status else {
+        let Status::Degraded(r) = &f.status else {
             unreachable!()
         };
         assert!(r.starts_with("network error"), "{r}");
