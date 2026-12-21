@@ -37,7 +37,7 @@ pub(crate) fn is_interrupted() -> bool {
 
 use clap::{Args, Parser, Subcommand};
 
-use crate::baseline::Baseline;
+use crate::baseline::{Baseline, Class};
 use crate::config::{Catalog, Target};
 use crate::llm::Backend;
 use crate::redact::strip_ansi;
@@ -220,7 +220,7 @@ struct ScanArgs {
     baseline: Option<PathBuf>,
     #[command(flatten)]
     llm: LlmArgs,
-    /// Exit code 4 if there are findings (or 5 if checks are incomplete) with severity >= threshold
+    /// Exit code 4 if there are findings (or 5 if checks are incomplete) with severity >= threshold; with --baseline, persisting findings do not count
     #[arg(long, value_enum)]
     fail_on: Option<FailOnSeverity>,
     /// With --fail-on, let an LLM likely_fp verdict drop the finding from the CI failure
@@ -896,7 +896,7 @@ fn run_target(
 
     if let Some(threshold) = args.fail_on {
         let min_sev: Severity = threshold.into();
-        let has_findings = findings.iter().any(|f| {
+        let gated = findings.iter().filter(|f| {
             f.severity >= min_sev
                 && f.status == Status::Ran
                 && runner::is_vulnerable(&f.evidence)
@@ -907,11 +907,30 @@ fn run_target(
                             && v.source == Source::Llm
                     }))
         });
-        if has_findings {
+        // With --baseline only persisting findings are excused; any other class (new, regressed) still fails.
+        let (persisting, counted): (Vec<_>, Vec<_>) = gated.partition(|f| {
+            comparison
+                .as_ref()
+                .and_then(|c| c.class_of_test(&f.test_id))
+                == Some(Class::Persisting)
+        });
+        if !persisting.is_empty() {
+            eprintln!(
+                "--fail-on: {} persisting finding(s) with severity >= {} are in the baseline and do not fail the run",
+                persisting.len(),
+                severity_text(Severity::from(threshold))
+            );
+        }
+        if !counted.is_empty() {
+            let which = if comparison.is_some() {
+                "new findings (not in the baseline)"
+            } else {
+                "findings"
+            };
             return Err(CliError::new(
                 EXIT_FINDINGS,
                 format!(
-                    "findings found with severity >= {}",
+                    "{which} found with severity >= {}",
                     severity_text(Severity::from(threshold))
                 ),
             ));

@@ -2081,6 +2081,59 @@ fn baseline_timeout_on_a_previously_vulnerable_test_is_never_fixed() {
 }
 
 #[test]
+fn fail_on_with_baseline_fails_only_on_new_findings_and_keeps_exit_5() {
+    let (t, mode, slow) = bl_server();
+    let env = Env::new(t.port, false);
+    mode.store(CSP, Ordering::SeqCst); // only headers-security-basic (low) vulnerable
+    bl_ok(&bl_scan(&env, "json", "base.json", &[]));
+    let base = env.dir.path().join("base.json");
+    let base = base.to_str().unwrap();
+
+    // Same state: the persisting finding fails without the baseline and passes with it, saying why.
+    let o = bl_scan(&env, "json", "a.json", &["--fail-on", "low"]);
+    assert_eq!(code(&o), 4, "{}", err(&o));
+    let o = bl_scan(
+        &env,
+        "json",
+        "a.json",
+        &["--fail-on", "low", "--baseline", base],
+    );
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(
+        err(&o).contains("1 persisting finding(s) with severity >= low"),
+        "{}",
+        err(&o)
+    );
+
+    // headers-csp-script-unsafe (medium) regresses from clean: new, so it fails.
+    mode.store(0, Ordering::SeqCst);
+    let o = bl_scan(
+        &env,
+        "json",
+        "b.json",
+        &["--fail-on", "medium", "--baseline", base],
+    );
+    assert_eq!(code(&o), 4, "{}", err(&o));
+    assert!(
+        err(&o).contains("new findings (not in the baseline) found with severity >= medium"),
+        "{}",
+        err(&o)
+    );
+
+    // Baseline with everything vulnerable; the medium check times out and the low ones persist: exit 5, not 4.
+    bl_ok(&bl_scan(&env, "json", "all.json", &[]));
+    let all = env.dir.path().join("all.json");
+    slow.store(true, Ordering::SeqCst);
+    let o = bl_scan(
+        &env,
+        "json",
+        "c.json",
+        &["--fail-on", "low", "--baseline", all.to_str().unwrap()],
+    );
+    assert_eq!(code(&o), 5, "{}", err(&o));
+}
+
+#[test]
 fn without_baseline_md_and_sarif_carry_no_comparison() {
     let (t, _mode, _) = bl_server();
     let env = Env::new(t.port, false);

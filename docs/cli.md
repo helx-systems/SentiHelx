@@ -107,6 +107,21 @@ These work on `scan` but do not show in `--help`.
 
 A single `not_run` check does not change the exit code (for example, IDOR without `[target.auth]`). If no check ran at all, as with a target that refuses the connection, `--fail-on` exits 5. In CI, also look at the `status` of the findings or at the `Ran:` line in the Markdown report.
 
+With `--baseline`, exit 4 counts only findings that are not `persisting` (see [Baseline](#baseline)): a check vulnerable in both runs is reported but does not fail the job, and the run prints how many were left out. A `new` finding fails as before, and that includes a check that passed, had no verdict or did not exist in the baseline. Exit 5 does not change: a timeout or a 429 at or above the threshold still makes the run incomplete, persisting or not.
+
+A CI job that tolerates known findings and fails on anything new:
+
+```
+# once, from a run whose findings you have accepted; commit the file
+sentihelx scan https://staging.example.com --yes --format json --report sentihelx-baseline.json
+
+# in the job
+sentihelx scan https://staging.example.com --yes --format json --report sentihelx-report.json \
+  --baseline sentihelx-baseline.json --fail-on high
+```
+
+The baseline decides what the gate lets through, so review a change to it like a change to code: a pull request that edits it can hide a finding. Regenerate it after you fix or accept findings.
+
 ### Baseline
 
 ```
@@ -124,7 +139,7 @@ The baseline must be a `--format json` report of the same target (`sentihelx.rep
 | `persisting` | Vulnerable in both runs. |
 | `not_comparable` | One of the two runs has no verdict for it (not run, timed out, degraded), or the check left the catalog. A timeout is never counted as fixed. |
 
-Checks that passed in both runs, or had no verdict in both, are only counted. The comparison appears as a section in the Markdown report, as a `baseline` object in the JSON report and as `baselineState` on each SARIF result.
+Checks that passed in both runs, or had no verdict in both, are only counted. With `--fail-on`, `persisting` findings do not fail the run ([Failing a CI job](#failing-a-ci-job)). The comparison appears as a section in the Markdown report, as a `baseline` object in the JSON report and as `baselineState` on each SARIF result.
 
 The command exits 1 before sending any request if the baseline file is unreadable, larger than 4 MiB, not valid JSON, not `sentihelx.report/1`, missing `target` (regenerate it) or from another URL. If the URL matches but the allowlist fingerprint differs, the run continues and warns that the allowlist changed. The report of a target with a `base_path` carries the prefix in its URL (`https://host/app`), so a baseline of another prefix of the same origin (`/admin`) is another target and exits 1. A baseline written by 0.3.0 or older has the origin as its URL; it is accepted for a target with a `base_path` only when its fingerprint equals the current one, which proves the same prefix and allowlist. Changing `base_path` changes the fingerprint and the URL: regenerate the baseline.
 
@@ -362,7 +377,7 @@ The report shows a 12-character fingerprint: a SHA-256 prefix over what the allo
 | 1 | config | Invalid configuration, unknown target, unreadable file, bad `--only`, or any error found before a request. |
 | 2 | declined | You answered no, there was no terminal and no `--yes` or `--i-own-this`, or the command line was invalid. |
 | 3 | id-mismatch | Internal check failed: the triage verdicts do not match the findings. No report is written. This is a bug; please report it. |
-| 4 | findings | `--fail-on`: a vulnerable check at or above the threshold. |
+| 4 | findings | `--fail-on`: a vulnerable check at or above the threshold; with `--baseline`, one that is not `persisting`. |
 | 5 | incomplete | `--fail-on`: a check at or above the threshold timed out, got a 429 or had its credential rejected (401), or no check ran at all. |
 | 130 | interrupted | Ctrl+C. No report is written. |
 
