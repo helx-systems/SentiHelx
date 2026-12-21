@@ -272,7 +272,7 @@ idor-second-identity = "/v1/orders/{id}"
 [target.credential]                  # optional: one credential that the header, CORS, cookie and CSP checks send
 type = "bearer"
 value = "session-token-of-a-test-user"
-expires_at = "2026-12-31T00:00:00Z"
+expires_at = "2099-12-31T00:00:00Z"
 
 [target.auth.identity_a]             # optional, needed by idor-second-identity
 type = "bearer"
@@ -284,7 +284,7 @@ label = "Alice"
 type = "bearer"
 value = "token-of-bob"
 resource_id = "2"
-expires_at = "2026-12-31T00:00:00Z"
+expires_at = "2099-12-31T00:00:00Z"
 ```
 
 | Key | Meaning |
@@ -301,7 +301,7 @@ expires_at = "2026-12-31T00:00:00Z"
 
 Unknown keys, a malformed `expires_at` or a misspelled table abort the load with exit 1.
 
-`idor-second-identity` asks for `GET /api/resource/{id}` using `identity_b`'s credential and `identity_a`'s `resource_id`. A 2xx answer with a body means identity B can read A's resource. If `identity_b` has expired, or there is no `[target.auth]`, the check is `not_run`.
+`idor-second-identity` asks for `GET /api/resource/{id}` using `identity_b`'s credential and `identity_a`'s `resource_id`. A 2xx answer with a body means identity B can read A's resource. The report keeps only the status and the size of that body (`body omitted, N bytes`): it is A's data, so it never reaches the report or the LLM prompt. If `identity_b` has expired, or there is no `[target.auth]`, the check is `not_run`.
 
 ### Credential
 
@@ -312,7 +312,7 @@ A target that answers only behind a login returns its login page or a 401 to eve
 type = "header"
 name = "X-Api-Key"
 value = "key-of-a-test-user"
-expires_at = "2026-12-31T00:00:00Z"   # optional, RFC 3339
+expires_at = "2099-12-31T00:00:00Z"   # optional, RFC 3339
 ```
 
 | Key | Meaning |

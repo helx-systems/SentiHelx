@@ -5,6 +5,9 @@ on:
     branches: [main, develop]
   pull_request:
     branches: [main, develop]
+  schedule:
+    # Weekly, so a new RustSec advisory against a locked dependency shows up without a push.
+    - cron: "17 6 * * 1"
 
 permissions:
   contents: read
@@ -12,6 +15,7 @@ permissions:
 jobs:
   test:
     name: Test (${{ matrix.os }})
+    if: github.event_name != 'schedule'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -38,11 +42,26 @@ jobs:
       - name: Run tests
         run: cargo test --all-targets --locked
 
-      - name: Build without the MCP feature
-        run: cargo build --no-default-features --locked
+      - name: Run tests without the MCP feature
+        run: cargo test --no-default-features --locked
+
+  audit:
+    name: Audit dependencies (RustSec)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-audit
+
+      - name: Check Cargo.lock against the advisory database
+        run: cargo audit --deny warnings
 
   msrv:
     name: MSRV (1.89)
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

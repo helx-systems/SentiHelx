@@ -374,7 +374,7 @@ impl fmt::Display for ConfigError {
                 detail,
             } => write!(
                 f,
-                "target {}: {identity}.expires_at is not a valid RFC 3339 date: {detail}. Fix: use a date like 2026-12-31T00:00:00Z or remove expires_at",
+                "target {}: {identity}.expires_at is not a valid RFC 3339 date: {detail}. Fix: use a date like 2099-12-31T00:00:00Z or remove expires_at",
                 redact_urls(url)
             ),
             Self::InvalidCredential { url, detail } => write!(

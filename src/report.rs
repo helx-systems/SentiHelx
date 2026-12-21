@@ -338,6 +338,7 @@ pub fn render_json_with(
         "schema": REPORT_SCHEMA,
         "generated_at": generated_at,
         "target": {"url": display_url(target_url), "fingerprint": fingerprint},
+        "summary": summary(findings),
         "findings": json_findings(findings, verdicts, cwes),
     });
     if let Some(c) = comparison {
@@ -364,6 +365,7 @@ fn json_findings(
                 "status": status,
                 "status_reason": reason.map(strip_ansi),
                 "vulnerable": is_vulnerable_ran(f),
+                "outcome": outcome(f),
                 "verdict": strip_ansi(&f.evidence),
                 "label": v.map(|v| label_text(v.label)),
                 "source": v.map(|v| source_code(&v.source)),
@@ -381,6 +383,30 @@ fn json_findings(
             row
         })
         .collect()
+}
+
+/// One word per finding, so a reader never has to combine `status` and `vulnerable`.
+pub(crate) fn outcome(f: &Finding) -> &'static str {
+    match status_code(&f.status).0 {
+        "ran" if is_vulnerable_ran(f) => "vulnerable",
+        "ran" => "ok",
+        other => other,
+    }
+}
+
+/// Counts per `outcome`; `ran` = `vulnerable` + `ok`. A scan with `ran` 0 checked nothing.
+pub(crate) fn summary(findings: &[Finding]) -> serde_json::Value {
+    let mut counts: std::collections::BTreeMap<&str, usize> =
+        ["vulnerable", "ok", "not_run", "timed_out", "degraded"]
+            .into_iter()
+            .map(|k| (k, 0))
+            .collect();
+    for f in findings {
+        *counts.entry(outcome(f)).or_default() += 1;
+    }
+    let mut v = serde_json::json!(counts);
+    v["ran"] = (counts["vulnerable"] + counts["ok"]).into();
+    v
 }
 
 fn to_pretty(v: &serde_json::Value) -> String {
@@ -1159,23 +1185,27 @@ mod tests {
         assert_eq!(ids, ["T0#0", "T1#0", "T2#0", "T3#0", "T4#0"]);
         let expected = serde_json::json!([
             {"id":"T0#0","test_id":"T0","category":"cat","severity":"low","status":"ran",
-             "status_reason":null,"vulnerable":false,"verdict":"OK: present",
+             "status_reason":null,"vulnerable":false,"outcome":"ok","verdict":"OK: present",
              "label":"likely_fp","source":"llm","rationale":"noise","fix":"n/a","limits":null,"manual_check":null,"reference":null,"cwe":null},
             {"id":"T1#0","test_id":"T1","category":"cat","severity":"medium","status":"not_run",
-             "status_reason":"no identity","vulnerable":false,"verdict":"evidence",
+             "status_reason":"no identity","vulnerable":false,"outcome":"not_run","verdict":"evidence",
              "label":"needs_review","source":"llm_unavailable","rationale":"","fix":null,"limits":null,"manual_check":null,"reference":null,"cwe":null},
             {"id":"T2#0","test_id":"T2","category":"cat","severity":"critical","status":"ran",
-             "status_reason":null,"vulnerable":true,"verdict":"VULNERABLE: header missing",
+             "status_reason":null,"vulnerable":true,"outcome":"vulnerable","verdict":"VULNERABLE: header missing",
              "label":"confirmed","source":"llm","rationale":"real","fix":"Configure X","limits":"May be a login page","manual_check":"Open it in a private window",
              "reference":"https://developer.mozilla.org/ref","cwe":null},
             {"id":"T3#0","test_id":"T3","category":"cat","severity":"high","status":"timed_out",
-             "status_reason":"slow","vulnerable":false,"verdict":"evidence",
+             "status_reason":"slow","vulnerable":false,"outcome":"timed_out","verdict":"evidence",
              "label":"needs_review","source":"degraded_missing","rationale":"x","fix":null,"limits":null,"manual_check":null,"reference":null,"cwe":null},
             {"id":"T4#0","test_id":"T4","category":"cat","severity":"high","status":"degraded",
-             "status_reason":"429","vulnerable":false,"verdict":"evidence",
+             "status_reason":"429","vulnerable":false,"outcome":"degraded","verdict":"evidence",
              "label":"needs_review","source":"degraded_invalid","rationale":"y","fix":null,"limits":null,"manual_check":null,"reference":null,"cwe":null}
         ]);
         assert_eq!(v["findings"], expected);
+        assert_eq!(
+            summary(&findings),
+            serde_json::json!({"ran":2,"vulnerable":1,"ok":1,"not_run":1,"timed_out":1,"degraded":1})
+        );
     }
 
     #[test]
@@ -1495,7 +1525,18 @@ mod tests {
         let plain = render(None);
         assert_eq!(
             keys(&plain),
-            ["findings", "generated_at", "schema", "target"]
+            ["findings", "generated_at", "schema", "summary", "target"]
+        );
+        assert_eq!(
+            keys(&plain["summary"]),
+            [
+                "degraded",
+                "not_run",
+                "ok",
+                "ran",
+                "timed_out",
+                "vulnerable"
+            ]
         );
         assert_eq!(keys(&plain["target"]), ["fingerprint", "url"]);
         assert_eq!(
@@ -1508,6 +1549,7 @@ mod tests {
                 "label",
                 "limits",
                 "manual_check",
+                "outcome",
                 "rationale",
                 "reference",
                 "severity",
@@ -1522,7 +1564,14 @@ mod tests {
         let compared = render(Some(&comparison_with("T0")));
         assert_eq!(
             keys(&compared),
-            ["baseline", "findings", "generated_at", "schema", "target"]
+            [
+                "baseline",
+                "findings",
+                "generated_at",
+                "schema",
+                "summary",
+                "target"
+            ]
         );
         let baseline = &compared["baseline"];
         assert_eq!(
