@@ -21,6 +21,8 @@ use crate::types::{Finding, Status};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BODY: u64 = 1024 * 1024;
+/// A longer response value is not shown: a cut could leave half a secret, and masking it costs CPU.
+const MAX_SHOWN_VALUE: usize = 8 * 1024;
 const EVIL_ORIGIN: &str = "https://evil.example";
 /// Checks that `dispatch` knows how to run; `config::load_catalog` rejects any other on enabled checks.
 pub const CHECKS: [&str; 12] = [
@@ -638,7 +640,10 @@ impl<'a> Ctx<'a> {
             log.notes.push(format!(
                 "redirect {} not followed, Location: {}",
                 resp.status,
-                redact::mask_secrets(&pre_scrub(&redact::strip_ansi(loc), &self.secrets))
+                redact::mask_secrets(&pre_scrub(
+                    &redact::strip_ansi(&shown_value(loc)),
+                    &self.secrets
+                ))
             ));
         }
         if resp.status == 429 {
@@ -1160,7 +1165,7 @@ const CSRF_COOKIES: [&str; 2] = ["XSRF-TOKEN", "csrftoken"];
 
 /// Name and lower-cased attributes of a `Set-Cookie` line. Without a valid `=` the first segment is the cookie's
 /// value: the name comes out as the mask and the value never reaches the evidence.
-fn cookie_parts(line: &str) -> (&str, Vec<String>) {
+fn cookie_parts(line: &str) -> (Cow<'_, str>, Vec<String>) {
     let mut parts = line.split(';');
     let name = parts
         .next()
@@ -1168,6 +1173,7 @@ fn cookie_parts(line: &str) -> (&str, Vec<String>) {
         .map(|(n, _)| n.trim())
         .filter(|n| redact::is_cookie_name(n))
         .unwrap_or(redact::MASK);
+    let name = shown_value(name);
     (name, parts.map(|a| a.trim().to_ascii_lowercase()).collect())
 }
 
@@ -1330,7 +1336,7 @@ fn version_disclosure(r: &Resp, secrets: &[String]) -> Option<String> {
         .flat_map(|name| r.headers_named(name).map(move |v| (*name, v)))
         .filter(|(_, v)| has_version(v))
         .map(|(name, v)| {
-            let masked = redact::mask_secrets(&pre_scrub(v, secrets));
+            let masked = redact::mask_secrets(&pre_scrub(&shown_value(v), secrets));
             let banner: String = masked.chars().take(60).collect();
             format!("{name}: {banner}")
         })
@@ -1458,15 +1464,27 @@ fn credential(id: &Identity) -> (String, String) {
 }
 
 fn header_lines(headers: &[(String, String)], secrets: &[String]) -> String {
-    let scrubbed: Vec<(String, String)> = headers
+    headers
         .iter()
-        .map(|(k, v)| (k.clone(), pre_scrub(v, secrets)))
-        .collect();
-    redact::redact_headers(&scrubbed)
-        .iter()
-        .map(|(k, v)| format!("{k}: {v}"))
+        .map(|(k, v)| match shown_value(v) {
+            // The size note skips the masking by name, which would hide it.
+            Cow::Owned(note) => format!("{k}: {note}"),
+            Cow::Borrowed(v) => {
+                let masked = redact::redact_headers(&[(k.clone(), pre_scrub(v, secrets))]);
+                format!("{k}: {}", masked[0].1)
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// `v`, or only its size when it is over `MAX_SHOWN_VALUE`.
+fn shown_value(v: &str) -> Cow<'_, str> {
+    if v.len() > MAX_SHOWN_VALUE {
+        Cow::Owned(format!("({} bytes, not shown)", v.len()))
+    } else {
+        Cow::Borrowed(v)
+    }
 }
 
 #[cfg(test)]
@@ -2064,6 +2082,41 @@ mod tests {
         )
         .remove(0);
         assert!(!format!("{f:?}").contains("FAKEVALUE"), "{f:?}");
+    }
+
+    #[test]
+    fn runner_oversized_header_values_are_not_shown_not_even_in_part() {
+        const BIG: usize = 9000;
+        let fx = spawn(|_| {
+            let token = format!("ghp_{}", "A".repeat(BIG));
+            let cookie = format!("{}=1", "n".repeat(BIG));
+            reply(
+                302,
+                &[
+                    ("Location", &format!("/next?x={token}")),
+                    ("X-Debug", &token),
+                    ("Server", &format!("nginx/1.2 {token}")),
+                    ("Set-Cookie", &cookie),
+                ],
+                "",
+            )
+        });
+        for check in ["cookie_flags", "security_headers"] {
+            let f = run_one(check, "GET", "path = \"/\"", &fx, None);
+            let dump = format!("{f:?}");
+            assert!(!dump.contains("AAAAAAAA"), "{check}: {}", f.evidence);
+            assert!(!dump.contains("nnnnnnnn"), "{check}: {}", f.evidence);
+            assert!(
+                f.response.contains("x-debug: (9004 bytes, not shown)"),
+                "{}",
+                f.response
+            );
+            assert!(
+                f.evidence.contains("(9012 bytes, not shown)"),
+                "{}",
+                f.evidence
+            );
+        }
     }
 
     const IDOR_LINE: &str = "path_template = \"/api/resource/{id}\"";
