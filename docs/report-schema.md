@@ -55,7 +55,7 @@ A unit test in `src/report.rs` fixes the keys listed below. It fails if one is r
 
 | Key | Type | Meaning |
 |---|---|---|
-| `url` | string | The target's origin as written in `targets.toml`, without a trailing `/`. A target url carries no path, query, fragment or credentials. |
+| `url` | string | The target's origin as written in `targets.toml`, followed by its `base_path` when it has one (`https://host/app`), without a trailing `/`. It carries no query, fragment or credentials. Reports of 0.3.0 and older hold the origin only. |
 | `fingerprint` | string | 12 hex characters identifying what `targets.toml` authorizes for this target. See the [CLI reference](cli.md#fingerprint). |
 
 ### findings[]

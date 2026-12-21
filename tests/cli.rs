@@ -3473,6 +3473,115 @@ fn prefixes_env(s: &Server, bases: &[Option<&str>]) -> Env {
     env
 }
 
+/// Scans `url` of `env` to a JSON report called `name`, which must exit 0.
+fn prefix_report(env: &Env, url: &str, name: &str, extra: &[&str]) -> Output {
+    let path = env.dir.path().join(name);
+    let mut args = vec![
+        "--yes",
+        "--format",
+        "json",
+        "--report",
+        path.to_str().unwrap(),
+    ];
+    args.extend_from_slice(extra);
+    env.scan(url, &args, &[])
+}
+
+#[test]
+fn the_report_of_a_target_with_a_base_path_carries_the_prefix() {
+    let (t, _, _) = bl_server();
+    let env = prefixes_env(&t, &[Some("/app")]);
+    let url = format!("{}/app", env.url());
+    bl_ok(&prefix_report(&env, &url, "r.json", &[]));
+    assert_eq!(
+        read_json(&env.dir.path().join("r.json"))["target"]["url"],
+        url
+    );
+    let sarif = env.dir.path().join("r.sarif");
+    let o = env.scan(
+        &url,
+        &[
+            "--yes",
+            "--format",
+            "sarif",
+            "--report",
+            sarif.to_str().unwrap(),
+        ],
+        &[],
+    );
+    bl_ok(&o);
+    let v = read_json(&sarif).to_string();
+    assert!(v.contains(&format!("\"uri\":\"{url}\"")), "{v}");
+    // A target without a prefix is unchanged: the origin alone.
+    let env = prefixes_env(&t, &[None]);
+    bl_ok(&prefix_report(&env, &env.url(), "r.json", &[]));
+    assert_eq!(
+        read_json(&env.dir.path().join("r.json"))["target"]["url"],
+        env.url()
+    );
+}
+
+#[test]
+fn a_baseline_of_another_prefix_of_the_same_origin_is_refused_before_any_request() {
+    let (t, _, _) = bl_server();
+    let env = prefixes_env(&t, &[Some("/app"), Some("/admin")]);
+    let admin = format!("{}/admin", env.url());
+    let app = format!("{}/app", env.url());
+    bl_ok(&prefix_report(&env, &admin, "admin.json", &[]));
+    let hits = t.hits.load(Ordering::SeqCst);
+    let base = env.dir.path().join("admin.json");
+    for extra in [&["--yes"][..], &["--dry-run"][..]] {
+        let mut args = vec!["--baseline", base.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        let o = env.scan(&app, &args, &[]);
+        assert_eq!(code(&o), 1, "{extra:?}: {}{}", out(&o), err(&o));
+        assert!(err(&o).contains("another target"), "{}", err(&o));
+    }
+    assert_eq!(t.hits.load(Ordering::SeqCst), hits, "requests were sent");
+    // The same prefix is accepted.
+    bl_ok(&prefix_report(
+        &env,
+        &admin,
+        "again.json",
+        &["--baseline", base.to_str().unwrap()],
+    ));
+}
+
+#[test]
+fn a_legacy_baseline_with_the_origin_url_is_accepted_only_with_the_same_fingerprint() {
+    let (t, _, _) = bl_server();
+    let env = prefixes_env(&t, &[Some("/app")]);
+    let app = format!("{}/app", env.url());
+    bl_ok(&prefix_report(&env, &app, "new.json", &[]));
+    let mut legacy = read_json(&env.dir.path().join("new.json"));
+    legacy["target"]["url"] = env.url().into();
+    let write = |name: &str, v: &serde_json::Value| {
+        let p = env.dir.path().join(name);
+        std::fs::write(&p, v.to_string()).unwrap();
+        p
+    };
+    let same = write("legacy-same.json", &legacy);
+    let o = prefix_report(
+        &env,
+        &app,
+        "o1.json",
+        &["--baseline", same.to_str().unwrap()],
+    );
+    bl_ok(&o);
+    assert!(!err(&o).contains("allowlist changed"), "{}", err(&o));
+    // Another fingerprint: it may be another prefix, so it is refused.
+    legacy["target"]["fingerprint"] = "000000000000".into();
+    let other = write("legacy-other.json", &legacy);
+    let o = prefix_report(
+        &env,
+        &app,
+        "o2.json",
+        &["--baseline", other.to_str().unwrap()],
+    );
+    assert_eq!(code(&o), 1, "{}{}", out(&o), err(&o));
+    assert!(err(&o).contains("another target"), "{}", err(&o));
+}
+
 #[test]
 fn several_prefixes_of_one_origin_scan_as_separate_targets() {
     let t = target_server();

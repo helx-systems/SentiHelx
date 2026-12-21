@@ -8,6 +8,10 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 - `sentihelx init https://host/app` writes the entry with `base_path = "/app"` (a trailing `/` is ignored; `https://host/` is the origin). Before, `init` rejected a URL with a path and the entry had to be written by hand. "Already listed" compares the origin and the `base_path`, so `https://host/app` is not listed by an entry without a prefix. An interactive `scan` of an unlisted URL with a path now offers to add it, and without a terminal the message points to `sentihelx init <origin>/<base_path>` without repeating the path. A query, a fragment or a path that is not in the canonical form is still rejected without repeating it.
 
+### Changed
+
+- **The report of a target with a `base_path` carries the prefix.** `target.url` in the JSON report, the SARIF `uri` and the MCP `plan` and `scan` output now read `https://host/app` instead of `https://host`. Targets without a `base_path` are byte-identical. A baseline of another prefix of the same origin (`/admin` against `/app`) used to be accepted with only a fingerprint warning; it now exits 1 as another target. Upgrading: a baseline written by 0.3.0 or older for a prefixed target keeps working when its fingerprint equals the current one, so the next report you save replaces it with the new form. If the fingerprint changed, regenerate the baseline.
+
 ## [0.3.0] - 2026-12-21
 
 ### Upgrading from 0.2.0

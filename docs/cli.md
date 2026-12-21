@@ -126,7 +126,7 @@ The baseline must be a `--format json` report of the same target (`sentihelx.rep
 
 Checks that passed in both runs, or had no verdict in both, are only counted. The comparison appears as a section in the Markdown report, as a `baseline` object in the JSON report and as `baselineState` on each SARIF result.
 
-The command exits 1 before sending any request if the baseline file is unreadable, larger than 4 MiB, not valid JSON, not `sentihelx.report/1`, missing `target` (regenerate it) or from another URL. If the URL matches but the allowlist fingerprint differs, the run continues and warns that the allowlist changed. Changing `base_path` changes the fingerprint but not the URL, so a baseline from before the change is compared anyway, with only that warning: regenerate the baseline after you change `base_path`. The same holds for a baseline of another prefix of the same origin: its report has the same URL, so only the fingerprint warning tells them apart.
+The command exits 1 before sending any request if the baseline file is unreadable, larger than 4 MiB, not valid JSON, not `sentihelx.report/1`, missing `target` (regenerate it) or from another URL. If the URL matches but the allowlist fingerprint differs, the run continues and warns that the allowlist changed. The report of a target with a `base_path` carries the prefix in its URL (`https://host/app`), so a baseline of another prefix of the same origin (`/admin`) is another target and exits 1. A baseline written by 0.3.0 or older has the origin as its URL; it is accepted for a target with a `base_path` only when its fingerprint equals the current one, which proves the same prefix and allowlist. Changing `base_path` changes the fingerprint and the URL: regenerate the baseline.
 
 ### Interrupting
 

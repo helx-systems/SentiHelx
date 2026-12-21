@@ -514,7 +514,8 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         .as_deref()
         .map(|path| {
             let b = baseline::load(path)?;
-            b.check_target(&selected[0].url)?;
+            let t = selected[0];
+            b.check_target(&t.scan_url(), &t.url, &config::target_fingerprint(t))?;
             Ok(b)
         })
         .transpose()
@@ -544,7 +545,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
                     other => other.to_string(),
                 };
                 let msg = if n > 1 {
-                    format!("{}: {msg}", baseline::display_url(&target.url))
+                    format!("{}: {msg}", baseline::display_url(&target.scan_url()))
                 } else {
                     msg
                 };
@@ -831,7 +832,7 @@ fn run_target(
             Format::Json => render_json_with(
                 &findings,
                 &outcome.verdicts,
-                &target.url,
+                &target.scan_url(),
                 &fingerprint,
                 &now,
                 &cwes,
@@ -840,7 +841,7 @@ fn run_target(
             Format::Sarif => render_sarif_with(
                 &findings,
                 &outcome.verdicts,
-                &target.url,
+                &target.scan_url(),
                 &cwes,
                 comparison.as_ref(),
             ),
