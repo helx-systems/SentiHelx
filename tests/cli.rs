@@ -800,9 +800,32 @@ fn implicit_config_without_llm_cmd_still_works() {
 report = \"implicit.md\"
 ",
     );
-    let o = env.scan(&env.url(), &["--yes"], &[]);
+    // An implicit file can no longer choose the report path: the explicit one can.
+    let o = env.scan(&env.url(), &["--yes", "--config", "sentihelx.toml"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     assert!(env.dir.path().join("implicit.md").exists());
+}
+
+#[test]
+fn implicit_config_with_a_report_path_aborts_exit_1_without_writing_or_echoing_it() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    write_config(&env, "[paths]\nreport = \"IMPLICITSECRET.md\"\n");
+    for extra in [&["--yes"][..], &["--yes", "--dry-run"][..]] {
+        let o = env.scan(&env.url(), extra, &[]);
+        assert_eq!(code(&o), 1, "{}{}", out(&o), err(&o));
+        assert!(err(&o).contains("--config sentihelx.toml"), "{}", err(&o));
+        assert!(!err(&o).contains("IMPLICITSECRET"), "{}", err(&o));
+        assert!(!env.dir.path().join("IMPLICITSECRET.md").exists());
+    }
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+    // targets and catalog are only read: the implicit file may still name them.
+    write_config(
+        &env,
+        "[paths]\ntargets = \"targets.toml\"\ncatalog = \"catalog.toml\"\n",
+    );
+    let o = env.scan(&env.url(), &["--dry-run"], &[]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
 }
 
 #[test]
@@ -2869,6 +2892,88 @@ fn init_rejects_userinfo_without_writing_or_echoing_the_password() {
 }
 
 #[test]
+fn init_with_a_path_writes_base_path_and_scan_of_that_url_is_authorized() {
+    let t = target_server();
+    let dir = tempfile::tempdir().unwrap();
+    let origin = format!("http://127.0.0.1:{}", t.port);
+    let url = format!("{origin}/app/");
+    let o = bin(dir.path())
+        .args(["init", &url, "--i-own-this"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(
+        err(&o).contains(&format!("Added {origin}/app to targets.toml.")),
+        "{}",
+        err(&o)
+    );
+    assert!(
+        err(&o).contains(&format!("Next: sentihelx scan {origin}/app\n")),
+        "{}",
+        err(&o)
+    );
+    let written = std::fs::read_to_string(dir.path().join("targets.toml")).unwrap();
+    assert!(written.contains("base_path = \"/app\""), "{written}");
+    assert!(
+        written.contains(&format!("url = \"{origin}\"")),
+        "{written}"
+    );
+    // The file is the only authorization: scan finds the entry by its prefix, and the plan is below it.
+    let o = bin(dir.path())
+        .args(["scan", &format!("{origin}/app"), "--dry-run"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(err(&o).contains("/app/"), "{}", err(&o));
+    // The same prefix again is already there; the origin alone is not the same entry.
+    let o = bin(dir.path())
+        .args(["init", &format!("{origin}/app"), "--i-own-this"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(
+        err(&o).contains(&format!("{origin}/app is already in targets.toml.")),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("targets.toml")).unwrap(),
+        written
+    );
+    let o = bin(dir.path())
+        .args(["init", &origin, "--i-own-this"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(
+        err(&o).contains(&format!("Added {origin} to")),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn init_rejects_a_bad_path_query_or_fragment_without_writing_or_echoing_it() {
+    for tail in [
+        "/app?token=SECRETVALUE",
+        "/app#SECRETVALUE",
+        "/a/../SECRETVALUE",
+        "/AKIAIOSFODNN7EXAMPLE",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let o = bin(dir.path())
+            .args(["init", &format!("http://127.0.0.1:9{tail}"), "--i-own-this"])
+            .output()
+            .unwrap();
+        assert_eq!(code(&o), 1, "{tail}: {}", err(&o));
+        assert!(!err(&o).contains("SECRETVALUE"), "{tail}: {}", err(&o));
+        assert!(!err(&o).contains("AKIA"), "{tail}: {}", err(&o));
+        assert!(!dir.path().join("targets.toml").exists(), "{tail}");
+    }
+}
+
+#[test]
 fn init_keeps_an_existing_target_with_credentials_byte_for_byte() {
     let t = target_server();
     let env = Env::new(t.port, true);
@@ -3360,14 +3465,14 @@ fn a_base_path_not_in_canonical_form_exits_1_before_any_request_without_echoing_
 }
 
 #[test]
-fn a_url_with_an_unlisted_path_points_to_base_path() {
+fn a_url_with_an_unlisted_path_points_to_init_without_repeating_the_path() {
     let t = target_server();
     let env = Env::new(t.port, false);
     let o = env.scan(&format!("{}/PSECRET", env.url()), &["--dry-run"], &[]);
     assert_eq!(code(&o), 1, "{}", err(&o));
     assert!(
         err(&o).contains(&format!(
-            "{0} with that path is not in targets.toml. Ask the owner to add a [[target]] with url = \"{0}\" and that path as base_path.",
+            "{0} with that path is not in targets.toml. Ask the owner to run `sentihelx init {0}/<base_path>` in a terminal.",
             env.url()
         )),
         "{}",
@@ -3389,6 +3494,115 @@ fn prefixes_env(s: &Server, bases: &[Option<&str>]) -> Env {
         .collect();
     std::fs::write(env.dir.path().join("targets.toml"), body).unwrap();
     env
+}
+
+/// Scans `url` of `env` to a JSON report called `name`, which must exit 0.
+fn prefix_report(env: &Env, url: &str, name: &str, extra: &[&str]) -> Output {
+    let path = env.dir.path().join(name);
+    let mut args = vec![
+        "--yes",
+        "--format",
+        "json",
+        "--report",
+        path.to_str().unwrap(),
+    ];
+    args.extend_from_slice(extra);
+    env.scan(url, &args, &[])
+}
+
+#[test]
+fn the_report_of_a_target_with_a_base_path_carries_the_prefix() {
+    let (t, _, _) = bl_server();
+    let env = prefixes_env(&t, &[Some("/app")]);
+    let url = format!("{}/app", env.url());
+    bl_ok(&prefix_report(&env, &url, "r.json", &[]));
+    assert_eq!(
+        read_json(&env.dir.path().join("r.json"))["target"]["url"],
+        url
+    );
+    let sarif = env.dir.path().join("r.sarif");
+    let o = env.scan(
+        &url,
+        &[
+            "--yes",
+            "--format",
+            "sarif",
+            "--report",
+            sarif.to_str().unwrap(),
+        ],
+        &[],
+    );
+    bl_ok(&o);
+    let v = read_json(&sarif).to_string();
+    assert!(v.contains(&format!("\"uri\":\"{url}\"")), "{v}");
+    // A target without a prefix is unchanged: the origin alone.
+    let env = prefixes_env(&t, &[None]);
+    bl_ok(&prefix_report(&env, &env.url(), "r.json", &[]));
+    assert_eq!(
+        read_json(&env.dir.path().join("r.json"))["target"]["url"],
+        env.url()
+    );
+}
+
+#[test]
+fn a_baseline_of_another_prefix_of_the_same_origin_is_refused_before_any_request() {
+    let (t, _, _) = bl_server();
+    let env = prefixes_env(&t, &[Some("/app"), Some("/admin")]);
+    let admin = format!("{}/admin", env.url());
+    let app = format!("{}/app", env.url());
+    bl_ok(&prefix_report(&env, &admin, "admin.json", &[]));
+    let hits = t.hits.load(Ordering::SeqCst);
+    let base = env.dir.path().join("admin.json");
+    for extra in [&["--yes"][..], &["--dry-run"][..]] {
+        let mut args = vec!["--baseline", base.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        let o = env.scan(&app, &args, &[]);
+        assert_eq!(code(&o), 1, "{extra:?}: {}{}", out(&o), err(&o));
+        assert!(err(&o).contains("another target"), "{}", err(&o));
+    }
+    assert_eq!(t.hits.load(Ordering::SeqCst), hits, "requests were sent");
+    // The same prefix is accepted.
+    bl_ok(&prefix_report(
+        &env,
+        &admin,
+        "again.json",
+        &["--baseline", base.to_str().unwrap()],
+    ));
+}
+
+#[test]
+fn a_legacy_baseline_with_the_origin_url_is_accepted_only_with_the_same_fingerprint() {
+    let (t, _, _) = bl_server();
+    let env = prefixes_env(&t, &[Some("/app")]);
+    let app = format!("{}/app", env.url());
+    bl_ok(&prefix_report(&env, &app, "new.json", &[]));
+    let mut legacy = read_json(&env.dir.path().join("new.json"));
+    legacy["target"]["url"] = env.url().into();
+    let write = |name: &str, v: &serde_json::Value| {
+        let p = env.dir.path().join(name);
+        std::fs::write(&p, v.to_string()).unwrap();
+        p
+    };
+    let same = write("legacy-same.json", &legacy);
+    let o = prefix_report(
+        &env,
+        &app,
+        "o1.json",
+        &["--baseline", same.to_str().unwrap()],
+    );
+    bl_ok(&o);
+    assert!(!err(&o).contains("allowlist changed"), "{}", err(&o));
+    // Another fingerprint: it may be another prefix, so it is refused.
+    legacy["target"]["fingerprint"] = "000000000000".into();
+    let other = write("legacy-other.json", &legacy);
+    let o = prefix_report(
+        &env,
+        &app,
+        "o2.json",
+        &["--baseline", other.to_str().unwrap()],
+    );
+    assert_eq!(code(&o), 1, "{}{}", out(&o), err(&o));
+    assert!(err(&o).contains("another target"), "{}", err(&o));
 }
 
 #[test]
@@ -3808,6 +4022,41 @@ fn a_url_given_twice_exits_1_without_requests_even_if_spelled_differently() {
     assert_eq!(code(&o), 1, "{}", err(&o));
     assert!(err(&o).contains("is given more than once"), "{}", err(&o));
     assert_eq!(hits(&a) + hits(&b), 0);
+    assert!(reports_in(&env).is_empty());
+}
+
+#[test]
+fn an_unlisted_url_given_twice_is_not_listed_and_its_path_is_never_printed() {
+    let (a, b) = (target_server(), target_server());
+    let env = batch_env(&[&a, &b]);
+    let (one, two) = (
+        format!("{}/PSECRET", url_of(&a)),
+        format!("{}/PSECRET/", url_of(&a)),
+    );
+    let o = env.scan_all_of(&[&one, &two], &["--yes"], &[]);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(err(&o).contains("is not in targets.toml"), "{}", err(&o));
+    assert!(!err(&o).contains("PSECRET"), "{}", err(&o));
+    assert_eq!(hits(&a) + hits(&b), 0);
+    assert!(reports_in(&env).is_empty());
+}
+
+#[test]
+fn the_origin_and_its_only_prefix_are_the_same_entry_given_twice() {
+    let t = target_server();
+    let env = prefixes_env(&t, &[Some("/app")]);
+    let origin = url_of(&t);
+    let o = env.scan_all_of(&[&origin, &format!("{origin}/app/")], &["--yes"], &[]);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(
+        err(&o).contains(&format!(
+            "{origin}/app is given more than once. Fix: pass each target once"
+        )),
+        "{}",
+        err(&o)
+    );
+    assert!(!err(&o).contains("same report file"), "{}", err(&o));
+    assert_eq!(hits(&t), 0);
     assert!(reports_in(&env).is_empty());
 }
 

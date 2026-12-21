@@ -263,6 +263,12 @@ fn secrets(target: &Target) -> Vec<String> {
         }
         for form in forms.clone() {
             let encoded = percent_encode(&form);
+            // Some servers re-encode with lowercase hex digits (`%2f`); only the escapes change, never the secret's letters.
+            let lower = lower_escapes(&encoded);
+            if lower != encoded {
+                forms.push(lower.replace("%20", "+"));
+                forms.push(lower);
+            }
             forms.push(encoded.replace("%20", "+"));
             forms.push(encoded);
             let j_esc = json_escape(&form);
@@ -304,6 +310,18 @@ fn percent_encode(s: &str) -> String {
         }
         out
     })
+}
+
+/// `s` with the two hex digits of every `%XX` escape lowercased. It only receives `percent_encode` output, where a
+/// `%` always starts an escape (a literal one is `%25`).
+fn lower_escapes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut left = 0u8;
+    for c in s.chars() {
+        out.push(if left > 0 { c.to_ascii_lowercase() } else { c });
+        left = if c == '%' { 2 } else { left.saturating_sub(1) };
+    }
+    out
 }
 
 /// Last barrier: even if the target repeats a credential in plain text, it does not reach the Finding.
@@ -3762,6 +3780,27 @@ http_requests_total{user=\"u-secret\"} 7
     }
 
     #[test]
+    fn runner_scrub_masks_lowercase_percent_escapes_of_a_credential_with_slash_and_equals() {
+        let t = auth_of(
+            "tok/abcDEF=XYZ 1",
+            (IdentityType::Bearer, "other-value-12345"),
+        );
+        for reflected in [
+            "q=tok%2FabcDEF%3DXYZ%201",
+            "q=tok%2fabcDEF%3dXYZ%201",
+            "q=tok%2fabcDEF%3dXYZ+1",
+        ] {
+            assert_eq!(scrubbed(&t, reflected), "q=[REDACTED]", "{reflected}");
+        }
+        // The letters of the secret keep their case: a lowercased token is not the secret.
+        assert_eq!(
+            scrubbed(&t, "q=tok%2fabcdef%3dxyz%201"),
+            "q=tok%2fabcdef%3dxyz%201"
+        );
+        assert_eq!(lower_escapes("a%2Fb%3D%C3%B1"), "a%2fb%3d%c3%b1");
+    }
+
+    #[test]
     fn runner_secrets_sorted_longest_first_without_duplicates() {
         let t = auth_of(
             "session=abc123XYZ",
@@ -3771,6 +3810,7 @@ http_requests_total{user=\"u-secret\"} 7
             secrets(&t),
             vec![
                 "session%3Dabc123XYZ".to_owned(),
+                "session%3dabc123XYZ".to_owned(),
                 "session=abc123XYZ".to_owned(),
                 "abc123XYZ".to_owned(),
             ]
@@ -5090,6 +5130,33 @@ path_template = \"/r/{id}\"",
                 );
             }
             assert!(!f.response.contains("dXNlcjpwYS5zcw"), "{}", f.response);
+        }
+
+        #[test]
+        fn the_value_is_masked_when_the_target_echoes_it_with_lowercase_percent_escapes() {
+            // `%2b%2f%3d`: only the hex digits of each escape are lowercase, the token's own letters keep their case.
+            let raw = "Basic dXNlcjpwYS5zcw+/==";
+            let fx = spawn(|_| {
+                reply(
+                    200,
+                    &[
+                        ("X-Lower", "dXNlcjpwYS5zcw%2b%2f%3d%3d"),
+                        ("X-Lower-Space", "a%20b dXNlcjpwYS5zcw%2b%2f%3d%3d"),
+                    ],
+                    "dXNlcjpwYS5zcw%2b%2f%3d%3d",
+                )
+            });
+            let c = credential(CredentialType::Header, Some("Authorization"), raw);
+            let f = run_with(&fx, &c);
+            for h in ["x-lower", "x-lower-space"] {
+                assert!(
+                    f.response.contains(&format!("{h}: ")),
+                    "{h}: {}",
+                    f.response
+                );
+            }
+            assert!(!f.response.contains("dXNlcjpwYS5zcw"), "{}", f.response);
+            assert!(!f.response.contains("%2b"), "{}", f.response);
         }
 
         #[test]

@@ -59,6 +59,7 @@ pub enum SettingsError {
     EmptyLlmSection,
     ImplicitCmd,
     ImplicitHttp,
+    ImplicitReport,
     Preset(PresetError),
 }
 
@@ -88,6 +89,10 @@ impl fmt::Display for SettingsError {
             Self::ImplicitHttp => write!(
                 f,
                 "the [llm] url/model from {DEFAULT_CONFIG} (discovered in the current directory) is not used without explicit confirmation: review the endpoint and pass --config {DEFAULT_CONFIG}, or use --llm-url/--llm-model"
+            ),
+            Self::ImplicitReport => write!(
+                f,
+                "the [paths] report from {DEFAULT_CONFIG} (discovered in the current directory) is not used without explicit confirmation, because the scan would overwrite that file: review the path and pass --config {DEFAULT_CONFIG}, or use --report"
             ),
             Self::Preset(e) => write!(f, "{e}"),
         }
@@ -223,6 +228,25 @@ pub fn resolve_path(
         .unwrap_or_else(|| PathBuf::from(default))
 }
 
+/// The report path: flag > environment > file > `default`. A `[paths].report` that would come from the
+/// implicit file is refused like its `[llm] cmd`: a cloned repository must not choose which file a scan overwrites.
+/// `targets` and `catalog` stay allowed: `catalog` is only read, and `scan` never offers to add a target to an
+/// implicit `targets` (see `targets_from_implicit` in main.rs).
+pub fn resolve_report(
+    flag: Option<&Path>,
+    env: &dyn Fn(&str) -> Option<String>,
+    file: &FileConfig,
+    default: &str,
+) -> Result<PathBuf, SettingsError> {
+    const KEY: &str = "SENTIHELX_REPORT";
+    let from_file = file.paths.as_ref().and_then(|p| p.report.as_deref());
+    let overridden = flag.is_some() || env(KEY).is_some_and(|v| !v.is_empty());
+    if file.implicit && from_file.is_some() && !overridden {
+        return Err(SettingsError::ImplicitReport);
+    }
+    Ok(resolve_path(flag, KEY, env, from_file, default))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,6 +342,43 @@ preset = \"claude\"",
         );
         p.implicit = true;
         assert!(resolve_llm(&NO_FLAGS, &env_of(&[]), &p).is_ok());
+    }
+
+    #[test]
+    fn report_from_the_implicit_file_is_refused_but_explicit_file_flag_env_and_other_paths_pass() {
+        let mut f = file("[paths]\nreport = \"../../.bashrc\"\ntargets = \"t.toml\"");
+        f.implicit = true;
+        let none = env_of(&[]);
+        let err = resolve_report(None, &none, &f, "r.md").unwrap_err();
+        assert_eq!(err, SettingsError::ImplicitReport);
+        assert!(!err.to_string().contains("bashrc"), "{err}");
+        // A flag or the environment decides before the file is read.
+        let flag = Some(Path::new("flag.md"));
+        assert_eq!(
+            resolve_report(flag, &none, &f, "r.md").unwrap(),
+            PathBuf::from("flag.md")
+        );
+        let e = env_of(&[("SENTIHELX_REPORT", "env.md")]);
+        assert_eq!(
+            resolve_report(None, &e, &f, "r.md").unwrap(),
+            PathBuf::from("env.md")
+        );
+        // An empty variable is absent, so the file would decide: refused.
+        let empty = env_of(&[("SENTIHELX_REPORT", "")]);
+        assert!(resolve_report(None, &empty, &f, "r.md").is_err());
+        // An explicit file is trusted.
+        f.implicit = false;
+        assert_eq!(
+            resolve_report(None, &none, &f, "r.md").unwrap(),
+            PathBuf::from("../../.bashrc")
+        );
+        // The implicit file without `report` keeps the default; `targets` is not affected.
+        let mut g = file("[paths]\ntargets = \"t.toml\"");
+        g.implicit = true;
+        assert_eq!(
+            resolve_report(None, &none, &g, "r.md").unwrap(),
+            PathBuf::from("r.md")
+        );
     }
 
     #[test]

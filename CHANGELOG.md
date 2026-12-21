@@ -4,6 +4,24 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+### Added
+
+- `sentihelx init https://host/app` writes the entry with `base_path = "/app"` (a trailing `/` is ignored; `https://host/` is the origin). Before, `init` rejected a URL with a path and the entry had to be written by hand. "Already listed" compares the origin and the `base_path`, so `https://host/app` is not listed by an entry without a prefix. An interactive `scan` of an unlisted URL with a path now offers to add it, and without a terminal the message points to `sentihelx init <origin>/<base_path>` without repeating the path. A query, a fragment or a path that is not in the canonical form is still rejected without repeating it.
+
+### Changed
+
+- **The report of a target with a `base_path` carries the prefix.** `target.url` in the JSON report, the SARIF `uri` and the MCP `plan` and `scan` output now read `https://host/app` instead of `https://host`. Targets without a `base_path` are byte-identical. A baseline of another prefix of the same origin (`/admin` against `/app`) used to be accepted with only a fingerprint warning; it now exits 1 as another target. Upgrading: a baseline written by 0.3.0 or older for a prefixed target keeps working when its fingerprint equals the current one, so the next report you save replaces it with the new form. If the fingerprint changed, regenerate the baseline.
+
+### Security
+
+- A `sentihelx.toml` found only in the current directory can no longer set `[paths].report`. A cloned repository could use it (`report = "../../.bashrc"`) to make `scan` overwrite any file you can write. Like `[llm] cmd`, it now exits 1 and asks you to pass `--config sentihelx.toml`; `--report` and `SENTIHELX_REPORT` work as before. `[paths].targets` and `[paths].catalog` stay allowed; a `scan` whose allowlist comes from that implicit `[paths].targets` no longer offers to add an unlisted target, so it cannot create or append to the file the repository chose. Upgrading: if you keep `report` in `sentihelx.toml`, pass `--config sentihelx.toml`.
+- A credential that a target echoes with lowercase percent-encoding (`%2f` for `/`, `%3d` for `=`) is now masked in findings and reports, with its `+` form for a space. Only the uppercase escapes (`%2F`) were masked before.
+
+### Fixed
+
+- `scan` with several URLs finds duplicates by the entry each URL resolves to, after authorization. `scan https://h https://h/app` with only `/app` listed now says the target is given more than once, instead of failing later on a shared report file. A repeated unlisted URL is reported as not listed, and the message no longer prints its path.
+- A scan or `init` URL with extra or missing slashes after the scheme (`https:///h.test/app`, `https:/h.test/app`) is rejected. The URL parser reads it as `https://h.test/app`, but the prefix was cut from the raw text, so `init` wrote `base_path = "/h.test/app"`.
+
 ## [0.3.0] - 2026-12-21
 
 ### Upgrading from 0.2.0

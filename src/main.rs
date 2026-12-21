@@ -424,12 +424,18 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         from_file.and_then(|p| p.targets.as_ref()),
         "targets.toml",
     );
-    let report_path = path_of(
-        &args.report,
-        "SENTIHELX_REPORT",
-        from_file.and_then(|p| p.report.as_ref()),
+    // A cloned repository's implicit file may choose the allowlist to read, never one to create or append to.
+    let targets_from_implicit = file.implicit
+        && args.targets.is_none()
+        && env_var("SENTIHELX_TARGETS").is_none_or(|v| v.is_empty())
+        && from_file.is_some_and(|p| p.targets.is_some());
+    let report_path = settings::resolve_report(
+        args.report.as_deref(),
+        &env_var,
+        &file,
         args.format.default_report(),
-    );
+    )
+    .map_err(config_err)?;
     let mut targets = match std::fs::read_to_string(&targets_path) {
         Ok(src) => config::load_targets(&src)
             .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?,
@@ -461,13 +467,13 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     };
     let n = urls.len();
     if n > 1 {
-        check_batch(args, &urls, &report_path)?;
+        check_batch(args, &report_path)?;
     } else if let Err(e) = scan::authorize(&targets, &urls[0]) {
         if matches!(e, scan::AuthError::Ambiguous { .. }) {
             return Err(CliError::new(EXIT_CONFIG, e.to_string()));
         }
         // One target keeps today's flow: in a terminal the owner may add it.
-        offer_to_add(&targets_path, &urls[0])?;
+        offer_to_add(&targets_path, &urls[0], !targets_from_implicit)?;
         let src = std::fs::read_to_string(&targets_path).map_err(|e| {
             CliError::new(
                 EXIT_CONFIG,
@@ -505,6 +511,9 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
             })
         })
         .collect::<Result<_, _>>()?;
+    if n > 1 {
+        reject_repeated_entries(&selected)?;
+    }
     let report_paths = report_paths(&report_path, &selected)?;
 
     // The baseline (one target only, see `check_batch`) is read and validated in full before resolving DNS or
@@ -514,7 +523,8 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         .as_deref()
         .map(|path| {
             let b = baseline::load(path)?;
-            b.check_target(&selected[0].url)?;
+            let t = selected[0];
+            b.check_target(&t.scan_url(), &t.url, &config::target_fingerprint(t))?;
             Ok(b)
         })
         .transpose()
@@ -544,7 +554,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
                     other => other.to_string(),
                 };
                 let msg = if n > 1 {
-                    format!("{}: {msg}", baseline::display_url(&target.url))
+                    format!("{}: {msg}", baseline::display_url(&target.scan_url()))
                 } else {
                     msg
                 };
@@ -590,21 +600,9 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     run_batch(args, backend.as_ref(), &planned)
 }
 
-/// Checks that only make sense with several targets, before anything is sent: each URL once (compared as
-/// `authorize` does), and no `--report -` or `--baseline`.
-fn check_batch(args: &ScanArgs, urls: &[String], report_path: &Path) -> Result<(), CliError> {
-    let mut seen = HashSet::new();
-    for url in urls {
-        if !seen.insert(config::scan_key(url).map_err(config_err)?) {
-            return Err(CliError::new(
-                EXIT_CONFIG,
-                format!(
-                    "{} is given more than once. Fix: pass each target once",
-                    baseline::display_url(url)
-                ),
-            ));
-        }
-    }
+/// Checks that only make sense with several targets, before anything is sent: no `--report -` or `--baseline`.
+/// Duplicates are found later, on the entries the URLs resolve to (`reject_repeated_entries`).
+fn check_batch(args: &ScanArgs, report_path: &Path) -> Result<(), CliError> {
     if report_path == Path::new("-") {
         return Err(CliError::new(
             EXIT_CONFIG,
@@ -616,6 +614,26 @@ fn check_batch(args: &ScanArgs, urls: &[String], report_path: &Path) -> Result<(
             EXIT_CONFIG,
             "--baseline compares one target: it cannot be used with several. Fix: scan that target alone",
         ));
+    }
+    Ok(())
+}
+
+/// Each listed entry once, however the URLs were spelled: `https://h` and `https://h/app` name the same entry
+/// when only `/app` is listed. Runs after authorization, so the message shows the entry's `scan_url`, which is
+/// listed and safe to print, and never an input URL.
+fn reject_repeated_entries(selected: &[&Target]) -> Result<(), CliError> {
+    let mut seen = HashSet::new();
+    for t in selected {
+        let entry = t.scan_url();
+        if !seen.insert(entry.clone()) {
+            return Err(CliError::new(
+                EXIT_CONFIG,
+                format!(
+                    "{} is given more than once. Fix: pass each target once",
+                    baseline::display_url(&entry)
+                ),
+            ));
+        }
     }
     Ok(())
 }
@@ -831,7 +849,7 @@ fn run_target(
             Format::Json => render_json_with(
                 &findings,
                 &outcome.verdicts,
-                &target.url,
+                &target.scan_url(),
                 &fingerprint,
                 &now,
                 &cwes,
@@ -840,7 +858,7 @@ fn run_target(
             Format::Sarif => render_sarif_with(
                 &findings,
                 &outcome.verdicts,
-                &target.url,
+                &target.scan_url(),
                 &cwes,
                 comparison.as_ref(),
             ),
@@ -1154,11 +1172,12 @@ fn init_command(url: &str, targets_path: &Path) -> String {
 }
 
 fn not_listed_msg(targets_path: &Path, url: &str) -> String {
-    // `init` writes origins only. The path is not repeated: it may hold a token the redactor does not recognize.
+    // The path is not repeated: it may hold a token the redactor does not recognize.
     if let Ok((origin, Some(_))) = config::scan_key(url) {
         return format!(
-            "{origin} with that path is not in {}. Ask the owner to add a [[target]] with url = \"{origin}\" and that path as base_path.",
-            targets_path.display()
+            "{origin} with that path is not in {}. Ask the owner to run `{}` in a terminal.",
+            targets_path.display(),
+            init_command(&format!("{origin}/<base_path>"), targets_path)
         );
     }
     format!(
@@ -1171,22 +1190,21 @@ fn not_listed_msg(targets_path: &Path, url: &str) -> String {
 
 /// `url` is not in the allowlist. In a terminal the owner is asked and the target is appended to the file;
 /// otherwise nothing is written (`--yes` never adds a target). Returns Ok once the file lists it.
-fn offer_to_add(targets_path: &Path, url: &str) -> Result<(), CliError> {
-    let shown = baseline::display_url(url);
-    // `init` cannot write a base_path, so a URL with one is never offered.
-    if !interactive() || matches!(config::scan_key(url), Ok((_, Some(_)))) {
+fn offer_to_add(targets_path: &Path, url: &str, can_add: bool) -> Result<(), CliError> {
+    // The path is shown only once `scan_key` has validated it; an invalid URL gets the no-echo message.
+    let (Ok(shown), true) = (scan_url_text(url), can_add && interactive()) else {
         return Err(CliError::new(
             EXIT_CONFIG,
             not_listed_msg(targets_path, url),
         ));
-    }
+    };
     eprintln!("{shown} is not in {}.", targets_path.display());
     add_target(targets_path, url, false)
 }
 
 /// Ownership question (skipped by `--i-own-this`) followed by `init_target`.
 fn add_target(targets_path: &Path, url: &str, i_own_this: bool) -> Result<(), CliError> {
-    let shown = baseline::display_url(url);
+    let shown = scan_url_text(url).map_err(config_err)?;
     if !i_own_this && !ask(&format!("Do you own or have permission to test {shown}?"))? {
         return Err(CliError::new(
             EXIT_DECLINED,
@@ -1206,9 +1224,15 @@ fn add_target(targets_path: &Path, url: &str, i_own_this: bool) -> Result<(), Cl
     Ok(())
 }
 
+/// Origin plus validated `base_path` of `url`, as `scan` takes it. Errors never repeat the path.
+fn scan_url_text(url: &str) -> Result<String, config::ConfigError> {
+    let (origin, base) = config::scan_key(url)?;
+    Ok(format!("{origin}{}", base.unwrap_or_default()))
+}
+
 fn init(args: &InitArgs) -> Result<(), CliError> {
     let url = args.url.trim();
-    config::validate_target_url(url).map_err(config_err)?;
+    let shown = scan_url_text(url).map_err(config_err)?;
     check_env_vars()?;
     let targets_path = settings::resolve_path(
         args.targets.as_deref(),
@@ -1221,11 +1245,7 @@ fn init(args: &InitArgs) -> Result<(), CliError> {
     if config::is_listed(&targets_path, url)
         .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?
     {
-        eprintln!(
-            "{} is already in {}.",
-            baseline::display_url(url),
-            targets_path.display()
-        );
+        eprintln!("{shown} is already in {}.", targets_path.display());
         return Ok(());
     }
     if !args.i_own_this && !interactive() {
@@ -1235,7 +1255,7 @@ fn init(args: &InitArgs) -> Result<(), CliError> {
         ));
     }
     add_target(&targets_path, url, args.i_own_this)?;
-    eprintln!("Next: sentihelx scan {}", baseline::display_url(url));
+    eprintln!("Next: sentihelx scan {shown}");
     Ok(())
 }
 

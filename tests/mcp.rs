@@ -766,6 +766,24 @@ fn plan_lists_the_paths_below_the_prefix_and_marks_a_check_that_would_leave_it()
 }
 
 #[test]
+fn the_report_of_a_scan_with_a_base_path_names_the_prefix() {
+    let t = target_server();
+    let (dir, path) = env_with_base_path(t.port);
+    let mut m = Mcp::start(dir.path(), &path);
+    m.handshake();
+    let with_prefix = format!("{}/app", url(&t));
+    let r = m.call(
+        2,
+        "scan",
+        json!({"target": with_prefix, "only": ["headers"]}),
+    );
+    assert!(!is_error(&r), "{r}");
+    let report: Value = serde_json::from_str(&text(&r, 1)).unwrap();
+    assert_eq!(report["target"]["url"], with_prefix);
+    m.finish();
+}
+
+#[test]
 fn the_url_list_targets_gives_names_the_prefixed_entry_and_another_path_is_not_listed() {
     let t = target_server();
     let (dir, path) = env_with_base_path(t.port);
@@ -788,6 +806,8 @@ fn the_url_list_targets_gives_names_the_prefixed_entry_and_another_path_is_not_l
         !paths.is_empty() && paths.iter().all(|p| p.starts_with("/app/")),
         "{plan}"
     );
+    // The plan names the prefix too, not only the origin.
+    assert_eq!(plan["target"], with_prefix);
     for tool in ["scan", "plan"] {
         let r = m.call(10, tool, json!({"target": format!("{}/other", url(&t))}));
         assert!(is_error(&r), "{tool}: {r}");

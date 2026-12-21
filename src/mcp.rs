@@ -177,7 +177,7 @@ impl Sentihelx {
                 })
                 .collect();
             let mut plan = json!({
-                "target": display_url(&target.url),
+                "target": display_url(&target.scan_url()),
                 "resolved_ip": prepared.addr.ip().to_string(),
                 "fingerprint": config::target_fingerprint(&target),
                 "checks": checks,
@@ -221,7 +221,7 @@ impl Sentihelx {
             Ok::<_, scan::ScanError>(render_json_with(
                 &out.findings,
                 &out.verdicts,
-                &target.url,
+                &target.scan_url(),
                 &out.fingerprint,
                 &out.generated_at,
                 &state.catalog.cwes(),

@@ -780,6 +780,13 @@ pub(crate) fn scan_key(url: &str) -> Result<(String, Option<String>), ConfigErro
     }
     let base = tail.strip_suffix('/').unwrap_or(tail);
     validate_base_path(&origin, base)?;
+    // The parser drops extra slashes (`https:///h/app` is `https://h/app`), so the raw tail must be its path.
+    if Url::parse(url).map_or(true, |u| u.path() != tail) {
+        return Err(ConfigError::InvalidBasePath {
+            url: origin,
+            detail: "the URL is not written as it is read; write it as scheme://host/path",
+        });
+    }
     Ok((origin, Some(base.to_owned())))
 }
 
@@ -1111,37 +1118,41 @@ fn read_or_empty(path: &Path) -> Result<String, ConfigError> {
     }
 }
 
-/// `true` if `existing` already lists `parsed`, however it is spelled.
-fn lists(existing: &str, parsed: &Url) -> Result<bool, ConfigError> {
-    let wanted = canonical_url(parsed);
+/// `true` if `existing` already lists the key (`scan_key`: canonical origin and `base_path`), however it is spelled.
+fn lists(existing: &str, key: &(String, Option<String>)) -> Result<bool, ConfigError> {
     for t in &load_targets(existing)?.targets {
-        if canonical_url(&validate_target_url(&t.url)?) == wanted {
+        if canonical_url(&validate_target_url(&t.url)?) == key.0 && t.base_path == key.1 {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// Whether `path` already lists `url`: read-only, so `init` can answer without asking anything.
+/// Whether `path` already lists `url` (its origin and, if it has a path, that `base_path`): read-only, so
+/// `init` can answer without asking anything.
 pub fn is_listed(path: &Path, url: &str) -> Result<bool, ConfigError> {
-    lists(&read_or_empty(path)?, &validate_target_url(url.trim())?)
+    lists(&read_or_empty(path)?, &scan_key(url.trim())?)
 }
 
 /// Appends a `[[target]]` for `url` to `path` (created if missing); the existing text is never rewritten.
-/// The result is validated with `load_targets` before anything is written. Writing is the caller's
-/// ownership decision: this does not ask.
+/// A URL with a path writes it as `base_path`. The result is validated with `load_targets` before anything is
+/// written. Writing is the caller's ownership decision: this does not ask.
 pub fn init_target(path: &Path, url: &str) -> Result<InitResult, ConfigError> {
-    let url = url.trim();
-    let parsed = validate_target_url(url)?;
+    let key = scan_key(url.trim())?;
+    let parsed = validate_target_url(&key.0)?;
     let existing = read_or_empty(path)?;
-    if lists(&existing, &parsed)? {
+    if lists(&existing, &key)? {
         return Ok(InitResult::AlreadyPresent);
     }
     let quote = |s: &str| toml::Value::String(s.to_owned()).to_string();
     let methods: Vec<String> = INIT_METHODS.iter().map(|m| quote(m)).collect();
+    let base = key
+        .1
+        .as_deref()
+        .map_or(String::new(), |b| format!("base_path = {}\n", quote(b)));
     let mut block = format!(
-        "[[target]]\nurl = {}\nowner = true\nallowed_methods = [{}]\n",
-        quote(&canonical_url(&parsed)),
+        "[[target]]\nurl = {}\n{base}owner = true\nallowed_methods = [{}]\n",
+        quote(&key.0),
         methods.join(", ")
     );
     if host_is_local(&parsed) {
@@ -2947,24 +2958,106 @@ resource_id = \"{b}\"
     }
 
     #[test]
-    fn init_writes_the_canonical_origin_and_rejects_path_query_and_fragment() {
+    fn init_writes_the_canonical_origin() {
         let (dir, r) = init_in_tmp(None, "HTTP://127.0.0.1:3000//");
         assert_eq!(r, Ok(InitResult::Added));
-        assert_eq!(
-            load_targets(&read_targets(&dir)).unwrap().targets[0].url,
-            "http://127.0.0.1:3000"
-        );
-        for url in [
-            "http://127.0.0.1:3000/app",
-            "http://127.0.0.1:3000/?a=1",
-            "http://127.0.0.1:3000/#x",
-        ] {
+        let t = &load_targets(&read_targets(&dir)).unwrap().targets[0];
+        assert_eq!(t.url, "http://127.0.0.1:3000");
+        assert_eq!(t.base_path, None);
+        assert!(!read_targets(&dir).contains("base_path"));
+    }
+
+    #[test]
+    fn init_writes_a_path_as_base_path_and_ignores_one_trailing_slash() {
+        for url in ["HTTP://127.0.0.1:3000/app", "http://127.0.0.1:3000/app/"] {
             let (dir, r) = init_in_tmp(None, url);
-            assert!(
-                matches!(r, Err(ConfigError::UrlHasPathQueryOrFragment { .. })),
+            assert_eq!(r, Ok(InitResult::Added), "{url}");
+            let t = &load_targets(&read_targets(&dir)).unwrap().targets[0];
+            assert_eq!(t.url, "http://127.0.0.1:3000", "{url}");
+            assert_eq!(t.base_path.as_deref(), Some("/app"), "{url}");
+            assert!(t.allow_private, "{url}");
+        }
+        let (dir, _) = init_in_tmp(None, "https://h.test/a/b%C3%B1");
+        let t = &load_targets(&read_targets(&dir)).unwrap().targets[0];
+        assert_eq!(t.base_path.as_deref(), Some("/a/b%C3%B1"));
+    }
+
+    #[test]
+    fn init_compares_the_origin_and_base_path_to_find_a_listed_target() {
+        let origin_only = "[[target]]\nurl = \"https://h.test\"\nowner = true\n";
+        let with_app = "[[target]]\nurl = \"https://h.test\"\nowner = true\nbase_path = \"/app\"\n";
+        for (existing, url, listed) in [
+            (origin_only, "https://h.test", true),
+            (origin_only, "https://H.test:443/", true),
+            (origin_only, "https://h.test/app", false),
+            (with_app, "https://h.test", false),
+            (with_app, "https://h.test/app", true),
+            (with_app, "https://h.test/app/", true),
+            (with_app, "https://h.test/other", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("targets.toml");
+            std::fs::write(&path, existing).unwrap();
+            assert_eq!(is_listed(&path, url), Ok(listed), "{existing} / {url}");
+            let r = init_target(&path, url).unwrap();
+            let want = if listed {
+                InitResult::AlreadyPresent
+            } else {
+                InitResult::Added
+            };
+            assert_eq!(r, want, "{existing} / {url}");
+            let after = std::fs::read_to_string(&path).unwrap();
+            assert!(after.starts_with(existing), "{after}");
+            assert_eq!(
+                load_targets(&after).unwrap().targets.len(),
+                if listed { 1 } else { 2 },
                 "{url}"
             );
+        }
+    }
+
+    #[test]
+    fn init_rejects_query_and_fragment_without_writing() {
+        for url in [
+            "http://127.0.0.1:3000/?a=1",
+            "http://127.0.0.1:3000/#x",
+            "http://127.0.0.1:3000/app?token=SECRETVALUE",
+            "http://127.0.0.1:3000/app#SECRETVALUE",
+        ] {
+            let (dir, r) = init_in_tmp(None, url);
+            let e = r.unwrap_err();
+            assert!(
+                matches!(e, ConfigError::UrlHasPathQueryOrFragment { .. }),
+                "{url}"
+            );
+            assert!(!e.to_string().contains("SECRETVALUE"), "{url}: {e}");
             assert!(!dir.path().join("targets.toml").exists(), "{url}");
+        }
+    }
+
+    #[test]
+    fn init_rejects_a_path_that_is_not_a_canonical_base_path_without_echoing_it() {
+        let ghp = format!("ghp_{}", "A".repeat(36));
+        for path in [
+            "AKIAIOSFODNN7EXAMPLE",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl",
+            ghp.as_str(),
+            "a/../SECRETVALUE",
+            "SECRETVALUE//x",
+        ] {
+            let url = format!("http://127.0.0.1:3000/{path}");
+            let (dir, r) = init_in_tmp(None, &url);
+            let e = r.unwrap_err();
+            assert!(
+                matches!(e, ConfigError::InvalidBasePath { .. }),
+                "{path}: {e}"
+            );
+            let msg = e.to_string();
+            assert!(!msg.contains(path), "{msg}");
+            assert!(!msg.contains("SECRETVALUE"), "{msg}");
+            assert!(!dir.path().join("targets.toml").exists(), "{path}");
+            let listed = is_listed(&dir.path().join("targets.toml"), &url).unwrap_err();
+            assert!(!listed.to_string().contains(path), "{path}");
         }
     }
 
@@ -3161,6 +3254,7 @@ resource_id = \"{b}\"
             ("https://h.test/app", "https://h.test", Some("/app")),
             ("https://h.test/app/", "https://h.test", Some("/app")),
             ("http://h.test:8080/a/b", "http://h.test:8080", Some("/a/b")),
+            ("https:h.test/app", "https://h.test", Some("/app")),
         ] {
             assert_eq!(
                 key(url),
@@ -3178,6 +3272,9 @@ resource_id = \"{b}\"
             ("https://h.test/SECRETVALUE//", "invalid base_path"),
             ("https://h.test/%2e%2e/SECRETVALUE", "invalid base_path"),
             ("https://u:SECRETVALUE@h.test/app", "user"),
+            // The parser drops the extra slashes: the raw text would give `/h.test/SECRETVALUE`.
+            ("https:///h.test/SECRETVALUE", "invalid base_path"),
+            ("https:/h.test/SECRETVALUE", "invalid base_path"),
         ] {
             let e = key(url).unwrap_err();
             assert!(e.contains(want), "{url}: {e}");

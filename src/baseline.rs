@@ -258,10 +258,21 @@ impl Comparison {
 }
 
 impl Baseline {
-    /// Same target: the redacted, normalized forms of both sides match.
-    pub fn check_target(&self, url: &str) -> Result<(), BaselineError> {
-        let current = display_url(url);
-        if self.url == current {
+    /// Same target: the redacted, normalized forms of both sides match. `scan_url` is the origin plus the
+    /// `base_path` (what the report carries now); `origin` is the url of a report written before that
+    /// (0.3.0 and older). Such a legacy baseline is accepted only for a target with a `base_path` and only when
+    /// its fingerprint, which includes the `base_path`, equals `fingerprint`: that proves the same prefix.
+    pub fn check_target(
+        &self,
+        scan_url: &str,
+        origin: &str,
+        fingerprint: &str,
+    ) -> Result<(), BaselineError> {
+        let current = display_url(scan_url);
+        let legacy = current != display_url(origin)
+            && self.url == display_url(origin)
+            && self.fingerprint == fingerprint;
+        if self.url == current || legacy {
             Ok(())
         } else {
             Err(BaselineError::TargetMismatch {
@@ -413,6 +424,40 @@ mod tests {
         }
     }
 
+    const FP: &str = "0123456789ab";
+
+    #[test]
+    fn check_target_takes_the_prefix_and_a_legacy_origin_baseline_only_with_the_same_fingerprint() {
+        let origin = "http://127.0.0.1:9";
+        let prefixed = |url: &str, fp: &str| {
+            parse(
+                &report("", "[]")
+                    .replace("http://127.0.0.1:9", url)
+                    .replace(FP, fp),
+            )
+            .unwrap()
+        };
+        // A report of the prefix carries the prefix.
+        let b = prefixed("http://127.0.0.1:9/app", FP);
+        assert!(b.check_target("http://127.0.0.1:9/app", origin, FP).is_ok());
+        assert!(b
+            .check_target("http://127.0.0.1:9/admin", origin, FP)
+            .is_err());
+        // Written by 0.3.0 or older: the origin. The same fingerprint proves the same prefix; another does not.
+        let legacy = prefixed(origin, FP);
+        assert!(legacy
+            .check_target("http://127.0.0.1:9/app", origin, FP)
+            .is_ok());
+        let other = "ba9876543210";
+        assert!(legacy
+            .check_target("http://127.0.0.1:9/app", origin, other)
+            .is_err());
+        // A target without a prefix compares only its url, whatever the fingerprint.
+        assert!(legacy.check_target(origin, origin, FP).is_ok());
+        assert!(legacy.check_target(origin, origin, other).is_ok());
+        assert!(b.check_target(origin, origin, FP).is_err());
+    }
+
     fn report(extra_target: &str, findings: &str) -> String {
         format!(
             r#"{{"schema":"sentihelx.report/1","target":{{"url":"http://127.0.0.1:9","fingerprint":"0123456789ab"{extra_target}}},"findings":{findings}}}"#
@@ -514,9 +559,10 @@ mod tests {
     #[test]
     fn check_target_compares_redacted_normalized_urls() {
         let b = parse(&report("", "[]")).unwrap();
-        assert!(b.check_target("http://127.0.0.1:9").is_ok());
-        assert!(b.check_target("http://127.0.0.1:9/").is_ok());
-        assert!(b.check_target("http://127.0.0.1:10").is_err());
+        let ok = |u: &str| b.check_target(u, u, FP);
+        assert!(ok("http://127.0.0.1:9").is_ok());
+        assert!(ok("http://127.0.0.1:9/").is_ok());
+        assert!(ok("http://127.0.0.1:10").is_err());
         // the baseline stores the already-redacted form: it must match the current one unredacted
         let url = "http://u:p@h.test/x?token=S1&a=1";
         let stored = display_url(url);
@@ -525,7 +571,7 @@ mod tests {
             "{stored}"
         );
         let src = report("", "[]").replace("http://127.0.0.1:9", &stored);
-        assert!(parse(&src).unwrap().check_target(url).is_ok());
+        assert!(parse(&src).unwrap().check_target(url, url, FP).is_ok());
         // redacting twice changes nothing
         assert_eq!(display_url(&stored), stored);
     }
@@ -534,7 +580,11 @@ mod tests {
     fn mismatch_message_names_both_redacted_urls() {
         let b = parse(&report("", "[]")).unwrap();
         let msg = b
-            .check_target("http://other.test/?token=S1")
+            .check_target(
+                "http://other.test/?token=S1",
+                "http://other.test/?token=S1",
+                FP,
+            )
             .unwrap_err()
             .to_string();
         assert!(
