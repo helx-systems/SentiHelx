@@ -582,7 +582,7 @@ pub fn load_catalog(src: &str) -> Result<Catalog, ConfigError> {
             });
         }
         // An id the redactor alters would come out different in the report and not match `--baseline`.
-        if crate::redact::redact_body(&t.id) != t.id {
+        if crate::redact::mask_id(&t.id) != t.id {
             return Err(ConfigError::InvalidTestId {
                 index,
                 detail: "contains text the redactor would mask",
@@ -598,7 +598,7 @@ pub fn load_catalog(src: &str) -> Result<Catalog, ConfigError> {
         if t.path
             .iter()
             .chain(&t.path_template)
-            .any(|p| crate::redact::redact_body(p) != *p)
+            .any(|p| crate::redact::mask_secrets(p) != *p)
         {
             return Err(ConfigError::MaskedCatalogPath {
                 test_id: t.id.clone(),
@@ -998,7 +998,7 @@ fn validate_base_path(url: &str, base: &str) -> Result<(), ConfigError> {
         return Err(invalid("must not contain '.' or '..' segments"));
     }
     // Like check ids: a token in the prefix would come out unmasked in every request line and report.
-    if crate::redact::redact_body(base) != base {
+    if crate::redact::mask_secrets(base) != base {
         return Err(invalid("contains text the redactor would mask"));
     }
     Ok(())
@@ -1300,7 +1300,7 @@ pub fn validate_path_overrides(target: &Target, catalog: &Catalog) -> Result<(),
         }
         // After the canonical-form check, which reports control characters better: the redactor strips them.
         // The request line prints the path: one the redactor alters would show masked, not as sent.
-        if crate::redact::redact_body(path) != *path {
+        if crate::redact::mask_secrets(path) != *path {
             return Err(invalid("contains text the redactor would mask".into()));
         }
     }
