@@ -4601,3 +4601,28 @@ fn a_gateway_error_is_degraded_and_never_counts_as_fixed() {
         );
     }
 }
+
+#[test]
+fn fail_on_refuses_to_overwrite_its_own_baseline() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    bl_ok(&bl_scan(&env, "json", "base.json", &[]));
+    let base = env.dir.path().join("base.json");
+    let before = std::fs::read(&base).unwrap();
+    let hits = t.hits.load(Ordering::SeqCst);
+    // Spelled two ways (relative and absolute): the files are compared, not the strings.
+    let o = bl_scan(
+        &env,
+        "json",
+        "base.json",
+        &["--fail-on", "low", "--baseline", "./base.json"],
+    );
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(
+        err(&o).contains("pass another file to --report"),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(t.hits.load(Ordering::SeqCst), hits);
+    assert_eq!(std::fs::read(&base).unwrap(), before);
+}

@@ -529,6 +529,11 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         })
         .transpose()
         .map_err(|e: baseline::BaselineError| config_err(e))?;
+    if args.fail_on.is_some() {
+        if let Some(path) = args.baseline.as_deref() {
+            reject_report_over_baseline(&report_paths[0], path)?;
+        }
+    }
 
     let catalog = read_catalog(&args.catalog, &file)?;
 
@@ -598,6 +603,26 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         return run_target(args, backend.as_ref(), &planned[0], baseline.as_ref());
     }
     run_batch(args, backend.as_ref(), &planned)
+}
+
+/// A gate that rewrites its own baseline turns this run's findings into `persisting` ones for the next.
+fn reject_report_over_baseline(report: &Path, baseline: &Path) -> Result<(), CliError> {
+    // `-` is stdout, not a file; a report that does not exist yet cannot be the baseline.
+    let same = report != Path::new("-")
+        && matches!(
+            (report.canonicalize(), baseline.canonicalize()),
+            (Ok(r), Ok(b)) if r == b
+        );
+    if same {
+        return Err(CliError::new(
+            EXIT_CONFIG,
+            format!(
+                "--fail-on with --baseline: the report would overwrite the baseline {}, so the next run would let these findings pass. Fix: pass another file to --report, or drop --fail-on to refresh the baseline",
+                baseline.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Checks that only make sense with several targets, before anything is sent: no `--report -` or `--baseline`.

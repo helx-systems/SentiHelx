@@ -120,6 +120,8 @@ sentihelx scan https://staging.example.com --yes --format json --report sentihel
   --baseline sentihelx-baseline.json --fail-on high
 ```
 
+With `--fail-on`, `--report` cannot be the baseline file: the run exits 1 before sending any request. Without `--fail-on` it is allowed, to refresh the baseline.
+
 The baseline decides what the gate lets through, so review a change to it like a change to code: a pull request that edits it can hide a finding. Regenerate it after you fix or accept findings.
 
 ### Baseline
