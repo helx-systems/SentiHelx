@@ -1,6 +1,6 @@
 # Report format
 
-`sentihelx scan` writes one report per run, in Markdown (default), JSON or SARIF. The MCP `scan` tool returns the JSON form. This page defines the JSON schema, `sentihelx.report/1`, and describes the SARIF output and what the reports mask.
+`sentihelx scan` writes one report per run, in Markdown (default), JSON or SARIF. The MCP `scan` tool returns the JSON form, shortened by default (`detail: "brief"`, see [MCP](mcp.md#scan)). This page defines the JSON schema, `sentihelx.report/1`, and describes the SARIF output and what the reports mask.
 
 ## Compatibility
 

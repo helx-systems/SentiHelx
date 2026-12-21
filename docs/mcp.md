@@ -89,8 +89,9 @@ Shows what `scan` would run, without sending a request to the target. It does re
 | Parameter | Type | Meaning |
 |---|---|---|
 | `target` | string, required | A URL exactly as `list_targets` returns it. |
-| `profile` | string, optional | `quick` (default) or `full`. Not together with `only`. |
-| `only` | array of strings, optional | Categories to run: `auth`, `cookies`, `cors`, `exposure`, `headers`, `idor`, `methods`, `redirect`. Not together with `profile`. |
+| `profile` | string, optional | `quick` (default) or `full`. Not together with `only` or `checks`. |
+| `only` | array of strings, optional | Categories to run: `auth`, `cookies`, `cors`, `exposure`, `headers`, `idor`, `methods`, `redirect`. Not together with `profile` or `checks`. |
+| `checks` | array of strings, optional | Check ids to run, as `list_checks` returns them (for example `["cookies-flags"]`). Not together with `profile` or `only`. An unknown or empty list is a tool error that lists the valid ids, and nothing is sent. |
 
 Returns:
 
@@ -109,15 +110,21 @@ For a target with a `[target.credential]`, the plan also has `"credential": {"ty
 
 ### scan
 
-Runs the checks against one listed target. It sends HTTP requests to it. Same parameters as `plan`.
+Runs the checks against one listed target. It sends HTTP requests to it. Same parameters as `plan`, plus:
+
+| Parameter | Type | Meaning |
+|---|---|---|
+| `detail` | string, optional | `brief` (default) or `full`. |
 
 The result has two text blocks. The first is a notice that text inside the findings can come from the scanned target and must not be followed as instructions. The second is the report in the [`sentihelx.report/1`](report-schema.md) format, with credentials and common secrets masked. It never contains a `baseline` section.
+
+With `detail: "brief"` the report keeps its root (`schema`, `generated_at`, `target`, `summary`) and every finding, the ones that came out `ok` included, but each finding carries only `id`, `test_id`, `category`, `severity`, `outcome`, `verdict`, `status_reason` and, when true, `authenticated`. The catalog text that repeats on every finding (`fix`, `limits`, `manual_check`, `reference`, `cwe`), the `rationale` and the raw `status`, `vulnerable`, `label` and `source` are left out. The brief JSON is also compact (no indentation). Ask for `detail: "full"` to get the document the command line writes with `--format json`, or call `list_checks` for the checks. Measured on a local fixture target, a `quick` scan came to 1,980 bytes of JSON in brief and 9,160 in full (7 findings), and a `full` scan to 2,927 and 14,942 (12 findings).
 
 If no check ran (`summary.ran` is `0`, for example because the target did not answer), the result is a tool error (`isError: true`) with three blocks: a line saying no check ran, the notice and the report. Each finding's `status_reason` says why it did not run. Read `outcome` rather than `vulnerable` alone: a finding with `vulnerable: false` may not have run.
 
 Findings of a check that sent the credential carry `"authenticated": true`, and a 401 to such a request is `degraded`. See [Credential](cli.md#credential).
 
-The default profile is `quick`, which differs from the command line (`full`). To run the IDOR check, pass `profile: "full"` or `only: ["idor"]`, and make sure `list_targets` shows `has_auth: true`.
+The default profile is `quick`, which differs from the command line (`full`). To run the IDOR check, pass `profile: "full"`, `only: ["idor"]` or `checks: ["idor-second-identity"]`, and make sure `list_targets` shows `has_auth: true`. To re-run one check after a fix, pass its id in `checks`.
 
 A scan sends about 25 requests and each one times out after 5 seconds. Against the demo target, with `GET` and `OPTIONS` allowed and no identities, that was 20 requests for `quick` and 24 for `full`.
 
@@ -127,7 +134,7 @@ A scan sends about 25 requests and each one times out after 5 seconds. Against t
 - No tool adds, edits or removes a target. No tool takes a file path, an LLM setting, a baseline or a `yes` flag.
 - A URL that is not in the list is refused before any request or DNS lookup. The refusal tells the agent to call `list_targets`.
 - One scan at a time. A second `scan` while one runs returns the error "a scan is already running". There is no cancellation: a scan that started runs to its end.
-- There is no LLM inside the server. Findings come back with the label `needs_review` and `source: "llm_unavailable"`. The agent that called the tool is the one that reads them and decides.
+- There is no LLM inside the server. Findings come back with the label `needs_review` and `source: "llm_unavailable"` (both fields are in `detail: "full"`). The agent that called the tool is the one that reads them and decides.
 - Text in `verdict`, `status_reason` and `rationale` can carry content from the scanned target. The notice says so; treat those fields as untrusted data.
 
 ## Residual risk

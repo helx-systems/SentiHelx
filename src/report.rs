@@ -334,6 +334,27 @@ pub fn render_json_with(
     cwes: &Cwes,
     comparison: Option<&Comparison>,
 ) -> String {
+    to_pretty(&json_doc(
+        findings,
+        verdicts,
+        target_url,
+        fingerprint,
+        generated_at,
+        cwes,
+        comparison,
+    ))
+}
+
+/// The `render_json_with` document before it is serialized.
+pub(crate) fn json_doc(
+    findings: &[Finding],
+    verdicts: &[Verdict],
+    target_url: &str,
+    fingerprint: &str,
+    generated_at: &str,
+    cwes: &Cwes,
+    comparison: Option<&Comparison>,
+) -> serde_json::Value {
     let mut doc = serde_json::json!({
         "schema": REPORT_SCHEMA,
         "generated_at": generated_at,
@@ -344,7 +365,28 @@ pub fn render_json_with(
     if let Some(c) = comparison {
         doc["baseline"] = comparison_json(c);
     }
-    to_pretty(&doc)
+    doc
+}
+
+/// Keys a brief finding keeps (MCP `detail: "brief"`): the rest is catalog text, repeated per finding.
+const BRIEF_KEYS: [&str; 8] = [
+    "id",
+    "test_id",
+    "category",
+    "severity",
+    "outcome",
+    "verdict",
+    "status_reason",
+    "authenticated",
+];
+
+/// Drops every finding key outside `BRIEF_KEYS`; the root and the OK findings stay.
+#[cfg_attr(not(feature = "mcp"), allow(dead_code))] // only the MCP server consumes it
+pub(crate) fn brief(doc: &mut serde_json::Value) {
+    let rows = doc["findings"].as_array_mut().into_iter().flatten();
+    for row in rows.filter_map(|r| r.as_object_mut()) {
+        row.retain(|k, _| BRIEF_KEYS.contains(&k.as_str()));
+    }
 }
 
 fn json_findings(

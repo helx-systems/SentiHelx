@@ -14,8 +14,16 @@ use crate::runner::{self, RunnerError};
 use crate::triage::{self, LlmFailure, TriageError};
 use crate::types::{Finding, Status, Verdict};
 
-/// Categories to run (`category` field of the catalog); `None` = every test.
-pub type CategoryFilter = Option<Vec<String>>;
+/// What to run: categories (`category` field of the catalog) or exact check ids (`id`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Selection {
+    Categories(Vec<String>),
+    #[cfg_attr(not(feature = "mcp"), allow(dead_code))] // only the MCP server consumes it
+    Checks(Vec<String>),
+}
+
+/// `None` = every test.
+pub type CheckFilter = Option<Selection>;
 
 /// What a plain `scan` runs. `Quick` is the categories that need no credentials and touch only public pages.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,11 +53,13 @@ pub fn resolve_filter(
     catalog: &Catalog,
     profile: Profile,
     only: Option<Vec<String>>,
-) -> Result<CategoryFilter, ConfigError> {
+) -> Result<CheckFilter, ConfigError> {
     let Some(only) = only else {
         return Ok(match profile {
             Profile::Full => None,
-            Profile::Quick => Some(QUICK_CATEGORIES.map(String::from).to_vec()),
+            Profile::Quick => Some(Selection::Categories(
+                QUICK_CATEGORIES.map(String::from).to_vec(),
+            )),
         });
     };
     let valid = categories(catalog);
@@ -66,7 +76,28 @@ pub fn resolve_filter(
             valid,
         });
     }
-    Ok(Some(only))
+    Ok(Some(Selection::Categories(only)))
+}
+
+/// Exact check ids (as `list_checks` shows them); an unknown or empty list is an error that lists the valid
+/// ids, before any request.
+#[cfg_attr(not(feature = "mcp"), allow(dead_code))] // only the MCP server consumes it
+pub fn resolve_checks(catalog: &Catalog, ids: Vec<String>) -> Result<CheckFilter, ConfigError> {
+    let valid: Vec<String> = catalog
+        .tests
+        .iter()
+        .filter(|t| t.enabled)
+        .map(|t| t.id.clone())
+        .collect();
+    let bad = if ids.is_empty() {
+        Some(String::new())
+    } else {
+        ids.iter().find(|i| !valid.contains(i)).cloned()
+    };
+    match bad {
+        Some(given) => Err(ConfigError::UnknownCheckId { given, valid }),
+        None => Ok(Some(Selection::Checks(ids))),
+    }
 }
 
 #[derive(Debug)]
@@ -166,14 +197,16 @@ pub struct Prepared {
 pub fn prepare(
     catalog: &Catalog,
     target: &Target,
-    filter: &CategoryFilter,
+    filter: &CheckFilter,
 ) -> Result<Prepared, ScanError> {
     config::validate_path_overrides(target, catalog).map_err(ScanError::PathOverrides)?;
     config::check_credential_fresh(target, OffsetDateTime::now_utc())
         .map_err(ScanError::CredentialExpired)?;
     let mut catalog = catalog.clone();
-    if let Some(categories) = filter {
-        catalog.tests.retain(|t| categories.contains(&t.category));
+    match filter {
+        Some(Selection::Categories(c)) => catalog.tests.retain(|t| c.contains(&t.category)),
+        Some(Selection::Checks(ids)) => catalog.tests.retain(|t| ids.contains(&t.id)),
+        None => {}
     }
     let addr = runner::resolve_target(target).map_err(ScanError::Resolve)?;
     Ok(Prepared { catalog, addr })
@@ -227,7 +260,7 @@ pub struct ScanOutcome {
 pub fn scan_core(
     catalog: &Catalog,
     target: &Target,
-    filter: &CategoryFilter,
+    filter: &CheckFilter,
     on_finding: &mut dyn FnMut(&Finding),
 ) -> Result<ScanOutcome, ScanError> {
     let prepared = prepare(catalog, target, filter)?;
@@ -439,7 +472,10 @@ mod tests {
         let (port, hits) = serve_ok();
         let target = local_target(port);
         let catalog = config::load_catalog(config::DEFAULT_CATALOG).unwrap();
-        let filter: CategoryFilter = Some(vec!["cookies".into(), "exposure".into()]);
+        let filter: CheckFilter = Some(Selection::Categories(vec![
+            "cookies".into(),
+            "exposure".into(),
+        ]));
         let expected: Vec<&str> = catalog
             .tests
             .iter()
@@ -476,7 +512,10 @@ mod tests {
     fn resolve_filter_full_is_everything_and_quick_is_the_public_categories() {
         let c = embedded();
         assert_eq!(resolve_filter(&c, Profile::Full, None), Ok(None));
-        let quick = resolve_filter(&c, Profile::Quick, None).unwrap().unwrap();
+        let Some(Selection::Categories(quick)) = resolve_filter(&c, Profile::Quick, None).unwrap()
+        else {
+            panic!("quick is a category selection");
+        };
         assert_eq!(quick, ["headers", "cors", "cookies", "exposure"]);
         // Quick never reaches a check that needs credentials.
         for t in c.tests.iter().filter(|t| quick.contains(&t.category)) {
@@ -493,7 +532,10 @@ mod tests {
         let c = embedded();
         assert_eq!(
             resolve_filter(&c, Profile::Quick, Some(vec!["idor".into(), "auth".into()])),
-            Ok(Some(vec!["idor".into(), "auth".into()]))
+            Ok(Some(Selection::Categories(vec![
+                "idor".into(),
+                "auth".into()
+            ])))
         );
         let e =
             resolve_filter(&c, Profile::Full, Some(vec!["cors".into(), "foo".into()])).unwrap_err();
@@ -511,6 +553,24 @@ mod tests {
         assert!(e.to_string().contains(
             "Valid categories: auth, cookies, cors, exposure, headers, idor, methods, redirect"
         ));
+    }
+
+    #[test]
+    fn resolve_checks_accepts_catalog_ids_and_lists_them_when_one_is_unknown_or_none_given() {
+        let c = embedded();
+        assert_eq!(
+            resolve_checks(&c, vec!["cookies-flags".into()]),
+            Ok(Some(Selection::Checks(vec!["cookies-flags".into()])))
+        );
+        for ids in [vec!["cookies-flags".into(), "cookies".into()], vec![]] {
+            let e = resolve_checks(&c, ids).unwrap_err();
+            assert!(matches!(e, ConfigError::UnknownCheckId { .. }), "{e}");
+            assert!(
+                e.to_string()
+                    .contains("Valid checks: headers-csp-script-unsafe"),
+                "{e}"
+            );
+        }
     }
 
     #[test]

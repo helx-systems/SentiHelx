@@ -243,7 +243,7 @@ fn url(s: &Server) -> String {
 }
 
 #[test]
-fn tools_list_has_exactly_the_four_tools_and_scan_takes_only_target_profile_only() {
+fn tools_list_has_exactly_the_four_tools_and_scan_takes_only_the_declared_parameters() {
     let t = target_server();
     let (dir, path) = env_for(t.port, false);
     let mut m = Mcp::start(dir.path(), &path);
@@ -264,11 +264,17 @@ fn tools_list_has_exactly_the_four_tools_and_scan_takes_only_target_profile_only
 
     let schema_of =
         |name: &str| tools.iter().find(|t| t["name"] == name).unwrap()["inputSchema"].clone();
-    for tool in ["plan", "scan"] {
+    for (tool, props) in [
+        ("plan", &["checks", "only", "profile", "target"][..]),
+        (
+            "scan",
+            &["checks", "detail", "only", "profile", "target"][..],
+        ),
+    ] {
         let s = schema_of(tool);
         assert_eq!(
             names(&s, "properties"),
-            BTreeSet::from(["only", "profile", "target"].map(String::from)),
+            props.iter().map(|p| p.to_string()).collect(),
             "{tool}"
         );
         assert_eq!(s["required"], json!(["target"]), "{tool}");
@@ -485,7 +491,11 @@ fn a_scan_with_credentials_returns_the_report_and_never_prints_them() {
     let mut m = Mcp::start(dir.path(), &path);
     m.handshake();
 
-    let r = m.call(2, "scan", json!({"target": url(&t), "profile": "full"}));
+    let r = m.call(
+        2,
+        "scan",
+        json!({"target": url(&t), "profile": "full", "detail": "full"}),
+    );
     assert!(!is_error(&r), "{r}");
     assert!(text(&r, 0).contains("untrusted data"), "{}", text(&r, 0));
     assert!(
@@ -606,6 +616,141 @@ fn plan_resolves_without_sending_a_request() {
     assert_eq!(t.hits.load(Ordering::SeqCst), 0);
 }
 
+/// Keys a brief finding may carry: the rest is catalog text.
+const BRIEF_KEYS: [&str; 8] = [
+    "id",
+    "test_id",
+    "category",
+    "severity",
+    "outcome",
+    "verdict",
+    "status_reason",
+    "authenticated",
+];
+
+#[test]
+fn a_scan_is_brief_by_default_and_full_keeps_the_catalog_text() {
+    let t = target_server();
+    let (dir, path) = env_for(t.port, false);
+    let mut m = Mcp::start(dir.path(), &path);
+    m.handshake();
+    let scan = |m: &mut Mcp, id: u64, extra: Value| {
+        let mut args = json!({"target": url(&t), "only": ["headers"]});
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let r = m.call(id, "scan", args);
+        assert!(!is_error(&r), "{r}");
+        assert!(text(&r, 0).contains("untrusted data"), "{}", text(&r, 0));
+        text(&r, 1)
+    };
+    let brief_text = scan(&mut m, 2, json!({}));
+    let explicit_text = scan(&mut m, 3, json!({"detail": "brief"}));
+    let full_text = scan(&mut m, 4, json!({"detail": "full"}));
+    let (brief, explicit, full): (Value, Value, Value) = (
+        serde_json::from_str(&brief_text).unwrap(),
+        serde_json::from_str(&explicit_text).unwrap(),
+        serde_json::from_str(&full_text).unwrap(),
+    );
+    assert_eq!(brief["schema"], "sentihelx.report/1");
+    assert_eq!(brief["target"]["url"], url(&t));
+    assert_eq!(brief["summary"]["ran"], full["summary"]["ran"]);
+    assert!(brief["generated_at"].is_string());
+    let rows = brief["findings"].as_array().unwrap();
+    assert_eq!(rows.len(), full["findings"].as_array().unwrap().len());
+    let outcomes: BTreeSet<&str> = rows
+        .iter()
+        .map(|f| f["outcome"].as_str().unwrap())
+        .collect();
+    assert!(
+        outcomes.contains("ok"),
+        "OK findings must stay: {outcomes:?}"
+    );
+    assert!(outcomes.contains("vulnerable"), "{outcomes:?}");
+    for row in rows {
+        for k in row.as_object().unwrap().keys() {
+            assert!(BRIEF_KEYS.contains(&k.as_str()), "{k} in a brief finding");
+        }
+        for k in [
+            "id", "test_id", "category", "severity", "outcome", "verdict",
+        ] {
+            assert!(row.get(k).is_some(), "{k} missing: {row}");
+        }
+    }
+    assert_eq!(explicit["findings"], brief["findings"]);
+    // Full is the CLI document: the catalog text is there for a vulnerable finding.
+    let vulnerable = full["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["outcome"] == "vulnerable")
+        .unwrap();
+    assert!(vulnerable["fix"].is_string(), "{vulnerable}");
+    assert!(vulnerable.get("status").is_some() && vulnerable.get("cwe").is_some());
+    assert!(
+        brief_text.len() < full_text.len() / 2,
+        "brief {} bytes, full {} bytes",
+        brief_text.len(),
+        full_text.len()
+    );
+    eprintln!(
+        "scan json bytes: brief {} full {}",
+        brief_text.len(),
+        full_text.len()
+    );
+
+    // An unknown detail is refused before any further request.
+    let before = t.hits.load(Ordering::SeqCst);
+    let r = m.call(
+        5,
+        "scan",
+        json!({"target": url(&t), "detail": "everything"}),
+    );
+    assert!(is_error(&r), "{r}");
+    assert!(text(&r, 0).contains("brief or full"), "{}", text(&r, 0));
+    m.finish();
+    assert_eq!(t.hits.load(Ordering::SeqCst), before);
+}
+
+#[test]
+fn checks_runs_exactly_the_given_ids_in_scan_and_plan() {
+    let t = echo_server();
+    let (dir, path) = env_for(t.port, false);
+    let mut m = Mcp::start(dir.path(), &path);
+    m.handshake();
+    let ids = |v: &Value, key: &str, field: &str| -> Vec<String> {
+        v[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f[field].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let plan = m.call(
+        2,
+        "plan",
+        json!({"target": url(&t), "checks": ["cookies-samesite", "cookies-flags"]}),
+    );
+    assert!(!is_error(&plan), "{plan}");
+    let plan: Value = serde_json::from_str(&text(&plan, 0)).unwrap();
+    assert_eq!(
+        ids(&plan, "checks", "id"),
+        ["cookies-flags", "cookies-samesite"]
+    );
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+
+    let r = m.call(
+        3,
+        "scan",
+        json!({"target": url(&t), "checks": ["cookies-flags"]}),
+    );
+    assert!(!is_error(&r), "{r}");
+    let report: Value = serde_json::from_str(&text(&r, 1)).unwrap();
+    assert_eq!(ids(&report, "findings", "test_id"), ["cookies-flags"]);
+    assert_eq!(report["summary"]["ran"], 1, "{report}");
+    m.finish();
+}
+
 #[test]
 fn bad_options_are_tool_errors_not_requests() {
     let t = target_server();
@@ -628,12 +773,28 @@ fn bad_options_are_tool_errors_not_requests() {
         ),
         // Empty list: must not mean "run nothing and report success".
         (json!({"target": target, "only": []}), "Valid categories"),
+        (
+            json!({"target": target, "checks": ["cookies-flags", "nope"]}),
+            "Valid checks: headers-csp-script-unsafe",
+        ),
+        (json!({"target": target, "checks": []}), "Valid checks"),
+        (
+            json!({"target": target, "checks": ["cookies-flags"], "only": ["cors"]}),
+            "not several",
+        ),
+        (
+            json!({"target": target, "checks": ["cookies-flags"], "profile": "quick"}),
+            "not several",
+        ),
     ];
     for (i, (args, expect)) in cases.into_iter().enumerate() {
         let r = m.call(10 + i as u64, "scan", args);
         assert!(is_error(&r), "{r}");
         assert!(text(&r, 0).contains(expect), "{}", text(&r, 0));
     }
+    // plan validates `checks` the same way, before resolving anything.
+    let r = m.call(30, "plan", json!({"target": target, "checks": ["nope"]}));
+    assert!(is_error(&r) && text(&r, 0).contains("Valid checks"), "{r}");
     // Parameters the tool does not declare are rejected by the schema, never silently honoured.
     m.send_call(
         20,
@@ -1016,7 +1177,7 @@ fn a_scan_behind_a_login_marks_the_checks_that_saw_it_and_never_leaks_the_creden
     assert_eq!(authenticated, 6, "{report}");
     let degraded = findings
         .iter()
-        .filter(|f| f["status"] == "degraded")
+        .filter(|f| f["outcome"] == "degraded")
         .count();
     assert_eq!(degraded, 0, "{report}");
     let (stdout, stderr) = m.finish();

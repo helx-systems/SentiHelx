@@ -300,6 +300,12 @@ pub enum ConfigError {
         given: String,
         valid: Vec<String>,
     },
+    /// `checks` names a check id the loaded catalog does not have (or is empty).
+    #[cfg_attr(not(feature = "mcp"), allow(dead_code))] // only the MCP server consumes it
+    UnknownCheckId {
+        given: String,
+        valid: Vec<String>,
+    },
     Io {
         path: String,
         detail: String,
@@ -430,6 +436,12 @@ impl fmt::Display for ConfigError {
             Self::UnknownCategory { given, valid } => write!(
                 f,
                 "unknown category '{}'. Valid categories: {}. Fix: pass one of them to --only (run `sentihelx checks` to see which check is in each)",
+                crate::redact::strip_ansi(given),
+                valid.join(", ")
+            ),
+            Self::UnknownCheckId { given, valid } => write!(
+                f,
+                "unknown check '{}'. Valid checks: {}. Fix: pass ids as list_checks shows them",
                 crate::redact::strip_ansi(given),
                 valid.join(", ")
             ),
