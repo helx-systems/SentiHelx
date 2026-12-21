@@ -78,7 +78,7 @@ A unit test in `src/report.rs` fixes the keys listed below. It fails if one is r
 | `test_id` | string | The check id, for example `cookies-flags`. |
 | `category` | string | `headers`, `cors`, `auth`, `idor`, `cookies`, `exposure`, `methods` or `redirect`. |
 | `severity` | string | `low`, `medium`, `high` or `critical`. Fixed by the catalog; the LLM never changes it. |
-| `status` | string | `ran`, `not_run`, `timed_out` or `degraded`. `degraded` means a network error (connection refused or cut, TLS failure, broken body), a 429 from the target, or a 401 to a request that carried `[target.credential]`. |
+| `status` | string | `ran`, `not_run`, `timed_out` or `degraded`. `degraded` means a network error (connection refused or cut, TLS failure, broken body), a 429, 502, 503 or 504 from the target, or a 401 to a request that carried `[target.credential]`. |
 | `status_reason` | string or null | Why the check did not complete. `null` when `status` is `ran`. |
 | `vulnerable` | boolean | `true` only if the check ran and its verdict starts with `VULNERABLE`. A check with `status` other than `ran` is never `vulnerable` and never clean: it has no verdict. |
 | `outcome` | string | `status` and `vulnerable` in one word: `vulnerable`, `ok`, `not_run`, `timed_out` or `degraded`. Added in 0.4.3. |

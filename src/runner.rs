@@ -580,7 +580,7 @@ impl<'a> Ctx<'a> {
         })
     }
 
-    /// Sends a request, records it redacted and stops on 429.
+    /// Sends a request, records it redacted and stops on 429, 502, 503 or 504.
     fn exec(
         &self,
         log: &mut Log,
@@ -661,6 +661,13 @@ impl<'a> Ctx<'a> {
             return Err(Stop::Degraded(
                 "the target answered 429 (rate limit)".into(),
             ));
+        }
+        // A gateway error page is not the app: judging it would report its findings as fixed.
+        if matches!(resp.status, 502..=504) {
+            return Err(Stop::Degraded(format!(
+                "the target answered {}",
+                resp.status
+            )));
         }
         // Only when the request carried the credential: a 401 to an anonymous check is that check's result.
         // A 403 is not this: it can be the finding.

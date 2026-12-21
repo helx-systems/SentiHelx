@@ -4561,3 +4561,43 @@ fn fail_on_with_a_connection_cut_mid_scan_exits_5() {
         err(&o)
     );
 }
+
+#[test]
+fn a_gateway_error_is_degraded_and_never_counts_as_fixed() {
+    let status = Arc::new(AtomicUsize::new(0));
+    let s = status.clone();
+    let t = serve(move |req| {
+        let line = req.lines().next().unwrap_or_default();
+        match s.load(Ordering::SeqCst) {
+            // The app behind the proxy: no security headers.
+            0 if line.starts_with("GET / ") => http("200 OK", "", "hello"),
+            0 => clean_response(line),
+            // The proxy's error page carries the headers, so reading it as the app would say "fixed".
+            code => clean_response("GET / ").replacen("200 OK", &format!("{code} Gateway"), 1),
+        }
+    });
+    let env = Env::new(t.port, false);
+    bl_ok(&bl_scan(&env, "json", "base.json", &[]));
+    let base = env.dir.path().join("base.json");
+    for code_sent in [502, 503, 504] {
+        status.store(code_sent, Ordering::SeqCst);
+        let o = bl_scan(
+            &env,
+            "json",
+            "now.json",
+            &["--fail-on", "low", "--baseline", base.to_str().unwrap()],
+        );
+        assert_eq!(code(&o), 5, "{code_sent}: {}", err(&o));
+        let v = read_json(&env.dir.path().join("now.json"));
+        assert_eq!(v["summary"]["ran"], 0, "{code_sent}: {v}");
+        assert!(
+            bl_classes(&v).iter().all(|(_, class)| class != "fixed"),
+            "{code_sent}: {v}"
+        );
+        assert!(
+            err(&o).contains(&format!("Degraded (the target answered {code_sent})")),
+            "{}",
+            err(&o)
+        );
+    }
+}

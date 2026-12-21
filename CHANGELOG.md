@@ -15,6 +15,7 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 ### Fixed
 
 - A network error during a scan (connection refused or cut, TLS failure, broken body) leaves the check `degraded` instead of `not_run`. With `--fail-on`, at or above the threshold that is exit 5; before, a probe lost mid-scan could exit 0.
+- A 502, 503 or 504 answer leaves the check `degraded`. Before, the check judged the gateway's error page: `--fail-on` could exit 0 and `--baseline` could report findings as `fixed`.
 
 ## [0.5.0] - 2026-12-21
 
