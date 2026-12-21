@@ -4,6 +4,10 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+### Changed
+
+- **`--fail-on` with `--baseline` fails only on findings that are not `persisting`.** Before, a check vulnerable in both runs exited 4 on every run, so a CI job on a target with a known, accepted finding could only drop the gate or lower the threshold. Now it is reported, the run prints how many were left out, and only `new` findings (including a regression from a passing check) exit 4. Exit 5 for an incomplete run does not change. Without `--baseline` nothing changes. Upgrading: a job that ran `--fail-on` with `--baseline` and relied on persisting findings to fail must drop `--baseline` from the gate.
+
 ## [0.4.0] - 2026-12-21
 
 ### Upgrading from 0.3.0
