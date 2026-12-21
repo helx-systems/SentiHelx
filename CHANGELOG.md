@@ -4,6 +4,14 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+### Added
+
+- The MCP tools declare annotations: `list_targets` and `list_checks` are read-only and closed-world; `plan` is read-only but open-world (it resolves the target's DNS name); `scan` is not read-only, not destructive and open-world, so a client asks before running it. Before, no tool had hints.
+
+### Security
+
+- Dependencies updated for RustSec advisories: `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650, -0659; -0650 is a stack overflow parsing untrusted input, which reaches the LLM answer, the baseline file and MCP requests) and `url` 2.5.9 (RUSTSEC-2026-0592). Yanked `serde`, `serde_core`, `serde_derive` and `pin-project-lite` versions replaced. `cargo audit` reports nothing.
+
 ## [0.4.1] - 2026-12-21
 
 ### Upgrading from 0.4.0
