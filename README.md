@@ -117,7 +117,7 @@ sentihelx init https://staging.example.com --i-own-this
 sentihelx scan https://staging.example.com --yes --format json --fail-on high
 ```
 
-If no check could run (for example, the target refuses the connection), `--fail-on` exits 5, so a CI job never passes without scanning.
+If no check could run (for example, the target refuses the connection), `--fail-on` exits 5, so a CI job never passes without scanning. With `--baseline`, `--fail-on` fails only on findings that are not in the baseline, so a known, accepted finding does not fail every run ([Failing a CI job](docs/cli.md#failing-a-ci-job)).
 
 To read a JSON report in a browser, open `tools/report-viewer.html` and drop the file on the page. It makes no network requests.
 
