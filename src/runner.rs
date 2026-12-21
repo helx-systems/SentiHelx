@@ -373,6 +373,8 @@ fn finish(
         response: scrub(&log.response, secrets),
         evidence: scrub(&evidence, secrets),
         fix: t.fix.clone(),
+        limits: t.limits.clone(),
+        manual_check: t.manual_check.clone(),
         reference: t.reference.clone(),
         authenticated: log.authenticated,
     }

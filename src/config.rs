@@ -36,6 +36,10 @@ pub struct TestDef {
     pub enabled: bool,
     pub reason: Option<String>,
     pub fix: Option<String>,
+    /// What the check cannot tell apart; fixed report text from the catalog (never from the LLM).
+    pub limits: Option<String>,
+    /// One manual step to confirm a finding; fixed report text from the catalog (never from the LLM).
+    pub manual_check: Option<String>,
     pub reference: Option<String>,
     /// `CWE-<n>`, optional; fixed report metadata from the catalog (never from the LLM).
     pub cwe: Option<String>,
@@ -1690,6 +1694,25 @@ allowed_methods = ["GET"]
         let cat = load_catalog(CATALOG).unwrap();
         for t in cat.tests.iter().filter(|t| t.enabled) {
             assert!(t.cwe.is_some(), "{} without cwe", t.id);
+        }
+    }
+
+    #[test]
+    fn config_real_catalog_declares_limits_and_manual_check_on_every_active_check() {
+        let cat = load_catalog(CATALOG).unwrap();
+        for t in cat.tests.iter().filter(|t| t.enabled) {
+            assert!(
+                t.limits.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                "{} without limits",
+                t.id
+            );
+            assert!(
+                t.manual_check
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()),
+                "{} without manual_check",
+                t.id
+            );
         }
     }
 

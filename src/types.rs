@@ -32,6 +32,8 @@ pub struct Finding {
     pub response: String, // already redacted
     pub evidence: String,
     pub fix: Option<String>,
+    pub limits: Option<String>,
+    pub manual_check: Option<String>,
     pub reference: Option<String>,
     /// At least one request of the check carried `[target.credential]`: its verdict is about what a logged-in
     /// client sees, not the login wall.

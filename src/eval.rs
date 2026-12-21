@@ -173,6 +173,8 @@ fn synthetic_finding(e: &Entry, order: usize) -> Finding {
         response: e.response.clone(),
         evidence: e.evidence.clone(),
         fix: None,
+        limits: None,
+        manual_check: None,
         reference: None,
         authenticated: false,
     }
@@ -553,6 +555,8 @@ mod tests {
             response: String::new(),
             evidence: String::new(),
             fix: None,
+            limits: None,
+            manual_check: None,
             reference: None,
             authenticated: false,
         };

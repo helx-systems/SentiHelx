@@ -183,6 +183,12 @@ pub fn render_report_with(
             if let Some(fix) = &f.fix {
                 out.push_str(&format!("- Suggested fix: {}\n", clean(fix)));
             }
+            if let Some(limits) = &f.limits {
+                out.push_str(&format!("- Limits: {}\n", clean(limits)));
+            }
+            if let Some(manual) = &f.manual_check {
+                out.push_str(&format!("- Manual check: {}\n", clean(manual)));
+            }
             if let Some(reference) = &f.reference {
                 out.push_str(&format!("- Reference: {}\n", clean(reference)));
             }
@@ -363,6 +369,8 @@ fn json_findings(
                 "source": v.map(|v| source_code(&v.source)),
                 "rationale": v.map(|v| strip_ansi(&v.rationale)),
                 "fix": opt_clean(&f.fix),
+                "limits": opt_clean(&f.limits),
+                "manual_check": opt_clean(&f.manual_check),
                 "reference": opt_clean(&f.reference),
                 "cwe": cwes.get(&f.test_id).map(|c| strip_ansi(c)),
             });
@@ -444,6 +452,12 @@ pub fn render_sarif_with(
         let mut help: Vec<String> = Vec::new();
         if let Some(fix) = opt_clean(&f.fix) {
             help.push(format!("Fix: {fix}"));
+        }
+        if let Some(limits) = opt_clean(&f.limits) {
+            help.push(format!("Limits: {limits}"));
+        }
+        if let Some(manual) = opt_clean(&f.manual_check) {
+            help.push(format!("Manual check: {manual}"));
         }
         let reference = opt_clean(&f.reference);
         if let Some(r) = &reference {
@@ -643,6 +657,8 @@ mod tests {
             response: "200 OK".to_string(),
             evidence: "evidence".to_string(),
             fix: None,
+            limits: None,
+            manual_check: None,
             reference: None,
             authenticated: false,
         }
@@ -803,11 +819,15 @@ mod tests {
         f_vuln.evidence = "VULNERABLE: header missing".into();
         f_vuln.fix = Some("Configure directive X".into());
         f_vuln.reference = Some("https://example.com/ref".into());
+        f_vuln.limits = Some("May be a login page".into());
+        f_vuln.manual_check = Some("Open it in a private window".into());
 
         let mut f_ok = finding(1, "T1#0", Status::Ran);
         f_ok.evidence = "OK: header present".into();
         f_ok.fix = Some("Must not appear".into());
         f_ok.reference = Some("https://example.com/no".into());
+        f_ok.limits = Some("Limits must not appear".into());
+        f_ok.manual_check = Some("Manual must not appear".into());
 
         let mut f_no_fix = finding(2, "T2#0", Status::Ran);
         f_no_fix.evidence = "VULNERABLE: another failure".into();
@@ -817,6 +837,12 @@ mod tests {
         assert!(out.contains("- Reference: https://example.com/ref"));
         assert!(!out.contains("Must not appear"));
         assert!(!out.contains("https://example.com/no"));
+        assert!(out.contains("- Limits: May be a login page"), "{out}");
+        assert!(
+            out.contains("- Manual check: Open it in a private window"),
+            "{out}"
+        );
+        assert!(!out.contains("must not appear"), "{out}");
     }
 
     #[test]
@@ -1091,6 +1117,8 @@ mod tests {
         vuln.severity = Severity::Critical;
         vuln.evidence = "VULNERABLE: header missing".into();
         vuln.fix = Some("Configure X".into());
+        vuln.limits = Some("May be a login page".into());
+        vuln.manual_check = Some("Open it in a private window".into());
         vuln.reference = Some("https://developer.mozilla.org/ref".into());
         let mut ok = finding(0, "T0#0", Status::Ran);
         ok.severity = Severity::Low;
@@ -1132,20 +1160,20 @@ mod tests {
         let expected = serde_json::json!([
             {"id":"T0#0","test_id":"T0","category":"cat","severity":"low","status":"ran",
              "status_reason":null,"vulnerable":false,"verdict":"OK: present",
-             "label":"likely_fp","source":"llm","rationale":"noise","fix":"n/a","reference":null,"cwe":null},
+             "label":"likely_fp","source":"llm","rationale":"noise","fix":"n/a","limits":null,"manual_check":null,"reference":null,"cwe":null},
             {"id":"T1#0","test_id":"T1","category":"cat","severity":"medium","status":"not_run",
              "status_reason":"no identity","vulnerable":false,"verdict":"evidence",
-             "label":"needs_review","source":"llm_unavailable","rationale":"","fix":null,"reference":null,"cwe":null},
+             "label":"needs_review","source":"llm_unavailable","rationale":"","fix":null,"limits":null,"manual_check":null,"reference":null,"cwe":null},
             {"id":"T2#0","test_id":"T2","category":"cat","severity":"critical","status":"ran",
              "status_reason":null,"vulnerable":true,"verdict":"VULNERABLE: header missing",
-             "label":"confirmed","source":"llm","rationale":"real","fix":"Configure X",
+             "label":"confirmed","source":"llm","rationale":"real","fix":"Configure X","limits":"May be a login page","manual_check":"Open it in a private window",
              "reference":"https://developer.mozilla.org/ref","cwe":null},
             {"id":"T3#0","test_id":"T3","category":"cat","severity":"high","status":"timed_out",
              "status_reason":"slow","vulnerable":false,"verdict":"evidence",
-             "label":"needs_review","source":"degraded_missing","rationale":"x","fix":null,"reference":null,"cwe":null},
+             "label":"needs_review","source":"degraded_missing","rationale":"x","fix":null,"limits":null,"manual_check":null,"reference":null,"cwe":null},
             {"id":"T4#0","test_id":"T4","category":"cat","severity":"high","status":"degraded",
              "status_reason":"429","vulnerable":false,"verdict":"evidence",
-             "label":"needs_review","source":"degraded_invalid","rationale":"y","fix":null,"reference":null,"cwe":null}
+             "label":"needs_review","source":"degraded_invalid","rationale":"y","fix":null,"limits":null,"manual_check":null,"reference":null,"cwe":null}
         ]);
         assert_eq!(v["findings"], expected);
     }
@@ -1215,7 +1243,7 @@ mod tests {
         assert_eq!(r2["fullDescription"]["text"], "T2 (cat)");
         assert_eq!(
             r2["help"]["text"],
-            "Fix: Configure X\nReference: https://developer.mozilla.org/ref"
+            "Fix: Configure X\nLimits: May be a login page\nManual check: Open it in a private window\nReference: https://developer.mozilla.org/ref"
         );
         assert_eq!(r2["helpUri"], "https://developer.mozilla.org/ref");
         assert_eq!(rules[0]["help"]["text"], "Fix: n/a");
@@ -1478,6 +1506,8 @@ mod tests {
                 "fix",
                 "id",
                 "label",
+                "limits",
+                "manual_check",
                 "rationale",
                 "reference",
                 "severity",

@@ -1520,6 +1520,8 @@ mod tests {
             response: String::new(),
             evidence: String::new(),
             fix: None,
+            limits: None,
+            manual_check: None,
             reference: None,
             authenticated: false,
         }

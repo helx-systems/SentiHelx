@@ -15,7 +15,7 @@ CRITIQUE  1) Dark + amber is "second generation": teal tells it apart, amber onl
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-umcET8SiRZa/+bXuoxx1qsge4IQnIlhPJcw/lfJxdMc='; style-src 'sha256-NZD5mBIr5F6IMARx6F/s9EiX4eXHglv7+WdoOR2RwyA='; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-z7IBnYa2GwvDz99A4tGcgO0JdDFoIR8yvlb1Il5ujqM='; style-src 'sha256-NZD5mBIr5F6IMARx6F/s9EiX4eXHglv7+WdoOR2RwyA='; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
 <!-- CSP: script and stylesheet are pinned by hash. After editing the script or the stylesheet, cargo test --test viewer prints the expected hash; put it in script-src or style-src. No unsafe-inline: there are no style attributes or script-written styles, and no report data reaches HTML. .gitattributes forces LF so the hash does not change with CRLF. -->
 <meta name="color-scheme" content="dark light">
 <title>sentihelx, report viewer</title>
@@ -340,7 +340,7 @@ function validate(d) {
       : !(isStr(f.severity) && Object.hasOwn(SEV, f.severity)) ? 'severity' : !STATUSES.includes(f.status) ? 'status'
       : typeof f.vulnerable !== 'boolean' ? 'vulnerable' : !isStr(f.verdict) ? 'verdict'
       : !(f.label === null || f.label === undefined || LABELS.includes(f.label)) ? 'label'
-      : !['source', 'rationale', 'fix', 'reference', 'status_reason', 'cwe'].every((k) => f[k] === undefined || isStrOrNull(f[k])) ? 'optional text'
+      : !['source', 'rationale', 'fix', 'limits', 'manual_check', 'reference', 'status_reason', 'cwe'].every((k) => f[k] === undefined || isStrOrNull(f[k])) ? 'optional text'
       : null;
     if (bad) return 'Finding ' + (i + 1) + ' does not meet the contract (field ' + bad + ').';
   }
@@ -604,6 +604,8 @@ function row(x) {
   else if (e.llmLabel) llmLabel = LABEL_WORD[e.llmLabel];
   else if (f.status === 'ran' && f.vulnerable) llmLabel = 'No LLM label.';
   pair('fixrow', 'How to fix', f.fix);
+  pair(null, 'What it cannot tell', f.limits);
+  pair(null, 'Check it by hand', f.manual_check);
   pair(null, 'Label', llmLabel);
   // Without an LLM the CLI fills `rationale` with its own notice: it is not repeated.
   pair(null, 'Rationale', e.isDegraded ? null : f.rationale);

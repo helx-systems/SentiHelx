@@ -4,6 +4,10 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+### Added
+
+- **What a check cannot tell, and how to confirm it by hand** (#28). Each catalog check now has `limits` (what its answer cannot tell apart, for example a login page behind a 2xx on `/admin`) and `manual_check` (one step to confirm a finding, such as opening the path in a private window). Markdown shows them under a vulnerable finding next to the fix; JSON carries `limits` and `manual_check` on every finding (additive to `sentihelx.report/1`); SARIF adds them to the rule's help; the viewer shows them in the detail. Like `fix`, they come from the catalog and never from the LLM.
+
 ## [0.4.2] - 2026-12-21
 
 ### Upgrading from 0.4.1
