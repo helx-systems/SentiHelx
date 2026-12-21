@@ -1,0 +1,52 @@
+name: SentiHelx security scan
+description: Run low-impact security checks against a target you own, listed in a targets.toml committed to your repository
+author: helx-systems
+branding:
+  icon: shield
+  color: gray-dark
+
+inputs:
+  url:
+    description: Target URL. It must already be listed in the targets file.
+    required: true
+  version:
+    description: SentiHelx release to run, for example 0.5.0
+    required: true
+  targets:
+    description: Path to the allowlist. Commit it and review changes to it; the action never creates it.
+    default: targets.toml
+  sha256:
+    description: Expected SHA-256 of this runner's release archive. Without it, the .sha256 file of the release is used.
+  fail-on:
+    description: Fail on findings at or above this severity (low, medium, high, critical). Empty never fails on findings.
+    default: high
+  baseline:
+    description: Earlier JSON report; findings already in it do not fail the run
+  format:
+    description: Report format (md, json or sarif)
+    default: md
+
+outputs:
+  report:
+    description: Path of the report file, relative to the workspace. Empty if none was written.
+    value: ${{ steps.scan.outputs.report }}
+  exit-code:
+    description: Exit code of the scan (0, 4 = findings, 5 = incomplete, other = error). Empty if the scan did not start.
+    value: ${{ steps.scan.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - id: scan
+      shell: bash
+      # Inputs reach the script only as environment variables, never as shell source.
+      env:
+        INPUT_URL: ${{ inputs.url }}
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_TARGETS: ${{ inputs.targets }}
+        INPUT_SHA256: ${{ inputs.sha256 }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        ACTION_TOKEN: ${{ github.token }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/action.sh"
