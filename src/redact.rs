@@ -405,10 +405,26 @@ fn secret_len(b: &[u8]) -> Option<usize> {
         i += 1;
         let payload = run(&b[i..], is_b64url);
         i += payload;
-        if payload == 0 || b.get(i) != Some(&b'.') {
+        if b.get(i) != Some(&b'.') {
             return None;
         }
-        return Some(i + 1 + run(&b[i + 1..], is_b64url));
+        i += 1;
+        let third = run(&b[i..], is_b64url);
+        i += third;
+        // A JWE has five segments; with direct key agreement the second one is empty.
+        let mut segments = 3;
+        for _ in 0..2 {
+            let n = match b.get(i) {
+                Some(b'.') => run(&b[i + 1..], is_b64url),
+                _ => 0,
+            };
+            if n == 0 {
+                break;
+            }
+            i += 1 + n;
+            segments += 1;
+        }
+        return (payload > 0 || segments == 5).then_some(i);
     }
     if b.starts_with(b"AKIA") || b.starts_with(b"ASIA") {
         let n = run(&b[4..], |c| c.is_ascii_uppercase() || c.is_ascii_digit());
@@ -983,6 +999,25 @@ y"
         // A secret split by an invisible character is still recognized.
         let split = format!("ghp_\u{200b}{}", "a".repeat(36));
         assert_eq!(mask_secrets(&split), MASK);
+    }
+
+    #[test]
+    fn jwt_with_an_empty_segment_or_five_segments_is_masked_whole() {
+        for token in [
+            "eyJhbGciOiJkaXIifQ..aXZpdml2.Y2lwaGVydGV4dA.dGFndGFn",
+            "eyJhbGciOiJSU0EifQ.a2V5a2V5.aXZpdml2.Y2lwaGVydGV4dA.dGFndGFn",
+        ] {
+            assert_eq!(mask_secrets(&format!("a {token} b")), format!("a {MASK} b"));
+        }
+        // A sentence period is not a segment.
+        assert_eq!(
+            mask_secrets(&format!("{JWT}. Next")),
+            format!("{MASK}. Next")
+        );
+        assert_eq!(
+            mask_secrets("eyJhbGciOiJkaXIifQ.. x"),
+            "eyJhbGciOiJkaXIifQ.. x"
+        );
     }
 
     #[test]
