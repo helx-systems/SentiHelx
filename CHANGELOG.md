@@ -4,6 +4,12 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-21
+
+### Upgrading from 0.4.1
+
+- Nothing to change in configuration or reports. MCP clients that honor tool annotations may now ask for confirmation before `scan`.
+
 ### Added
 
 - The MCP tools declare annotations: `list_targets` and `list_checks` are read-only and closed-world; `plan` is read-only but open-world (it resolves the target's DNS name); `scan` is not read-only, not destructive and open-world, so a client asks before running it. Before, no tool had hints.
@@ -124,6 +130,7 @@ First public release.
 - `scripts/demo_target.py`, a local server with deliberate flaws for trying the tool.
 - Binaries for Linux x86_64, macOS (arm64 and x86_64) and Windows x86_64 on the GitHub Releases page.
 
+[0.4.2]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.4.2
 [0.4.1]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.4.1
 [0.4.0]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.4.0
 [0.3.0]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.3.0
