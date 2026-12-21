@@ -966,6 +966,41 @@ fn implicit_config_with_a_targets_path_outside_the_directory_aborts_before_readi
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
 }
 
+/// `--dry-run` sends nothing, so a public literal IP stands for "not local" without any network access.
+#[test]
+fn the_plan_warns_when_a_credential_would_travel_over_plain_http() {
+    const WARNING: &str = "travels unencrypted";
+    let bearer = "[target.credential]\ntype = \"bearer\"\nvalue = \"cred-plain-123456\"\n";
+    let identities = "[target.auth.identity_a]\ntype = \"bearer\"\nvalue = \"tok-a-123456\"\nresource_id = \"r1\"\n\
+                      [target.auth.identity_b]\ntype = \"bearer\"\nvalue = \"tok-b-123456\"\nresource_id = \"r2\"\n";
+    let env = Env::new(1, false);
+    let plan = |url: &str, auth: &str, only: &str| {
+        std::fs::write(
+            env.dir.path().join("targets.toml"),
+            format!(
+                "[[target]]\nurl = \"{url}\"\nowner = true\nallow_private = true\nallowed_methods = [\"GET\", \"OPTIONS\"]\n{auth}"
+            ),
+        )
+        .unwrap();
+        let o = env.scan(url, &["--dry-run", "--only", only], &[]);
+        assert_eq!(code(&o), 0, "{url}: {}{}", out(&o), err(&o));
+        err(&o)
+    };
+    for (auth, only) in [(bearer, "cors"), (identities, "idor")] {
+        let e = plan("http://8.8.8.8", auth, only);
+        assert!(e.contains(WARNING), "{only}: {e}");
+        for url in ["https://8.8.8.8", "http://127.0.0.1:1", "http://10.0.0.1"] {
+            let e = plan(url, auth, only);
+            assert!(!e.contains(WARNING), "{url} {only}: {e}");
+        }
+    }
+    // No check of this plan sends the credential, or there is none.
+    for (auth, only) in [(bearer, "exposure"), (identities, "cors"), ("", "cors")] {
+        let e = plan("http://8.8.8.8", auth, only);
+        assert!(!e.contains(WARNING), "{only}: {e}");
+    }
+}
+
 #[test]
 fn flag_overrides_env_overrides_config_file_paths() {
     let t = target_server();

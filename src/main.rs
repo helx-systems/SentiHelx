@@ -1106,6 +1106,22 @@ fn print_plan(
             catalog.tests.len()
         );
     }
+    // `[target.credential]` or the identities of the IDOR check: either one is readable on the way.
+    let sends_secret = catalog.tests.iter().any(|t| {
+        runner::sends_credential(target, t)
+            || (target.auth.is_some()
+                && t.enabled
+                && runner::NEEDS_AUTH.contains(&t.check.as_str())
+                && config::method_allowed(target, &t.method))
+    });
+    if sends_secret
+        && config::validate_target_url(&target.url)
+            .is_ok_and(|u| u.scheme() == "http" && !config::host_is_local(&u))
+    {
+        eprintln!(
+            "Warning: the credential travels unencrypted: the target uses http:// and is not a local host"
+        );
+    }
     eprintln!(
         "LLM: {}",
         backend.map_or_else(|| "none".to_string(), Backend::describe)
