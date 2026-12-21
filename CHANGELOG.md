@@ -20,6 +20,7 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 ### Fixed
 
 - `scan` with several URLs finds duplicates by the entry each URL resolves to, after authorization. `scan https://h https://h/app` with only `/app` listed now says the target is given more than once, instead of failing later on a shared report file. A repeated unlisted URL is reported as not listed, and the message no longer prints its path.
+- A scan or `init` URL with extra or missing slashes after the scheme (`https:///h.test/app`, `https:/h.test/app`) is rejected. The URL parser reads it as `https://h.test/app`, but the prefix was cut from the raw text, so `init` wrote `base_path = "/h.test/app"`.
 
 ## [0.3.0] - 2026-12-21
 

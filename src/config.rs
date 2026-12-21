@@ -780,6 +780,13 @@ pub(crate) fn scan_key(url: &str) -> Result<(String, Option<String>), ConfigErro
     }
     let base = tail.strip_suffix('/').unwrap_or(tail);
     validate_base_path(&origin, base)?;
+    // The parser drops extra slashes (`https:///h/app` is `https://h/app`), so the raw tail must be its path.
+    if Url::parse(url).map_or(true, |u| u.path() != tail) {
+        return Err(ConfigError::InvalidBasePath {
+            url: origin,
+            detail: "the URL is not written as it is read; write it as scheme://host/path",
+        });
+    }
     Ok((origin, Some(base.to_owned())))
 }
 
@@ -3247,6 +3254,7 @@ resource_id = \"{b}\"
             ("https://h.test/app", "https://h.test", Some("/app")),
             ("https://h.test/app/", "https://h.test", Some("/app")),
             ("http://h.test:8080/a/b", "http://h.test:8080", Some("/a/b")),
+            ("https:h.test/app", "https://h.test", Some("/app")),
         ] {
             assert_eq!(
                 key(url),
@@ -3264,6 +3272,9 @@ resource_id = \"{b}\"
             ("https://h.test/SECRETVALUE//", "invalid base_path"),
             ("https://h.test/%2e%2e/SECRETVALUE", "invalid base_path"),
             ("https://u:SECRETVALUE@h.test/app", "user"),
+            // The parser drops the extra slashes: the raw text would give `/h.test/SECRETVALUE`.
+            ("https:///h.test/SECRETVALUE", "invalid base_path"),
+            ("https:/h.test/SECRETVALUE", "invalid base_path"),
         ] {
             let e = key(url).unwrap_err();
             assert!(e.contains(want), "{url}: {e}");
