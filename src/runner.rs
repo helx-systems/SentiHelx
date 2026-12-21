@@ -229,7 +229,7 @@ pub fn with_path_override<'a>(target: &Target, t: &'a TestDef) -> Cow<'a, TestDe
 }
 
 /// Forms in which a credential can reappear in the target: the whole value, each `n=v` pair of a
-/// `a=1; b=2` value, each `v` of 8 or more characters and the `%`-encoded forms of all that.
+/// `a=1; b=2` value, each `v` of 8 or more characters, their percent-decoded form and the `%`-encoded forms of all that.
 /// Longest first, so a secret contained in another leaves no remainder. A short `v` is only masked as a pair.
 // ponytail: base64 is not covered; JSON and \/ escapes are derived to avoid leaks if the target reflects them.
 fn secrets(target: &Target) -> Vec<String> {
@@ -260,6 +260,14 @@ fn secrets(target: &Target) -> Vec<String> {
                 }
             }
         }
+        // A target may decode a cookie before echoing it. Short results would mask ordinary text.
+        let decoded: Vec<String> = forms
+            .iter()
+            .map(|form| (form, redact::pct_decode(form)))
+            .filter(|(form, plain)| *form != plain && plain.chars().count() >= 8)
+            .map(|(_, plain)| plain)
+            .collect();
+        forms.extend(decoded);
         for form in forms.clone() {
             let encoded = percent_encode(&form);
             // Some servers re-encode with lowercase hex digits (`%2f`); only the escapes change, never the secret's letters.
@@ -2035,6 +2043,27 @@ mod tests {
                 f.response
             );
         }
+    }
+
+    #[test]
+    fn secrets_include_the_percent_decoded_form_of_each_value() {
+        let fx = spawn(|_| reply(302, &[("Location", "/u/s:FAKEVALUE/x+y")], ""));
+        let mut t = target(format!("http://{}", fx.addr), None);
+        t.credential = Some(config::Credential {
+            type_: config::CredentialType::Cookie,
+            name: None,
+            value: "sid=s%3AFAKEVALUE%2Fx%2By".into(),
+            expires_at: None,
+        });
+        let f = run(
+            &catalog("cookie_flags", "GET", "path = \"/\""),
+            &t,
+            fx.addr,
+            NOW,
+            &mut |_| {},
+        )
+        .remove(0);
+        assert!(!format!("{f:?}").contains("FAKEVALUE"), "{f:?}");
     }
 
     const IDOR_LINE: &str = "path_template = \"/api/resource/{id}\"";

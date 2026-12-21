@@ -40,7 +40,7 @@ const KV_KEYS: [&str; 13] = [
 ];
 
 /// Decodes `%XX` so that `sess%69on` does not dodge the pattern.
-fn pct_decode(s: &str) -> String {
+pub(crate) fn pct_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
