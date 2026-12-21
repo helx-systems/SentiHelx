@@ -4,6 +4,15 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-21
+
+### Upgrading from 0.2.0
+
+- **A scan URL with a path now selects an entry.** `scan https://host/app` used to exit 1 with "the url has a path"; now it scans the entry whose `base_path` is `/app`, or exits 1 as not listed. A URL with a query or fragment still exits 1.
+- **MCP `list_targets`** returns the `url` with the `base_path` appended for entries that have one (`http://host/app`). Agents that pass the origin of a target with a single entry keep working.
+- **Custom catalogs**: a `path` or `path_template` that holds text the redactor masks stops loading (#17), as the 0.2.0 notes already said. The embedded catalog is not affected.
+- Nothing in the report formats or the fingerprints changed. A `targets.toml` that loaded in 0.2.0 loads the same way.
+
 ### Added
 
 - Several `base_path` prefixes on one origin (#19). `targets.toml` now takes one entry per origin and `base_path`, so `/app` and `/admin-app` of the same host, and its root, are separate targets. `scan https://host/app` picks the entry with that prefix, `scan https://host` the one without a prefix (or the only entry of that origin, as before), and an origin with several prefixes and no root entry exits 1 listing the URLs to pass. `--all`, the batch headers and the summary name each entry with its prefix. In the MCP server, `list_targets` returns that URL and `scan` and `plan` take it. Fingerprints do not change: each entry already had its own, with its `base_path`. A path that no entry has is refused as not listed, without repeating it.
@@ -66,5 +75,6 @@ First public release.
 - `scripts/demo_target.py`, a local server with deliberate flaws for trying the tool.
 - Binaries for Linux x86_64, macOS (arm64 and x86_64) and Windows x86_64 on the GitHub Releases page.
 
+[0.3.0]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.3.0
 [0.2.0]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.2.0
 [0.1.0]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.1.0
