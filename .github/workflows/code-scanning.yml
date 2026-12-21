@@ -40,14 +40,49 @@ jobs:
           ./target/debug/sentihelx init http://127.0.0.1:3917 --i-own-this
           ./target/debug/sentihelx scan http://127.0.0.1:3917 --yes --format sarif --report sentihelx.sarif
 
-      - name: Upload the SARIF
+      - name: Write location variants (temporary)
+        run: python3 -I scripts/sarif_variants.py sentihelx.sarif
+
+      - name: Upload variant baseid
+        id: up_baseid
+        continue-on-error: true
         uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
-          sarif_file: sentihelx.sarif
-          category: sentihelx-demo
+          sarif_file: v-baseid.sarif
+          category: sentihelx-baseid
           wait-for-processing: true
 
-      - name: Check the alerts
+      - name: Upload variant relative
+        id: up_relative
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: v-relative.sarif
+          category: sentihelx-relative
+          wait-for-processing: true
+
+      - name: Upload variant logical
+        id: up_logical
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: v-logical.sarif
+          category: sentihelx-logical
+          wait-for-processing: true
+
+      - name: Upload variant none
+        id: up_none
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: v-none.sarif
+          category: sentihelx-none
+          wait-for-processing: true
+
+      - name: Variant outcomes and alerts
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -I scripts/check_code_scanning.py sentihelx.sarif
+        run: |
+          echo "baseid=${{ steps.up_baseid.outcome }} relative=${{ steps.up_relative.outcome }} logical=${{ steps.up_logical.outcome }} none=${{ steps.up_none.outcome }}"
+          gh api "repos/${GITHUB_REPOSITORY}/code-scanning/alerts?ref=${GITHUB_REF}&tool_name=sentihelx&per_page=100" \
+            --jq '.[] | [.most_recent_instance.category, .rule.id, .rule.severity, (.rule.security_severity_level // "-"), (.most_recent_instance.location | tostring), .html_url] | @tsv'
