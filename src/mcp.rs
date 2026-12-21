@@ -311,6 +311,21 @@ mod tests {
     }
 
     #[test]
+    fn the_url_list_targets_shows_names_its_entry_even_with_a_long_prefix() {
+        let base = format!("/{}", "a".repeat(300));
+        let s = server(&format!(
+            "{}base_path = \"{base}\"\n",
+            entry("https://a.test/")
+        ));
+        let shown = display_url(&s.state.targets.targets[0].scan_url());
+        assert_eq!(shown, format!("https://a.test{base}"));
+        assert_eq!(
+            s.listed(&shown).unwrap().base_path.as_deref(),
+            Some(base.as_str())
+        );
+    }
+
+    #[test]
     fn a_listed_origin_resolves_however_it_is_spelled() {
         let s = server(&(entry("https://a.test") + &entry("https://b.test/")));
         for given in ["https://a.test", "HTTPS://A.test:443//"] {
