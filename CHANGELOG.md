@@ -4,6 +4,13 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-21
+
+### Upgrading from 0.4.0
+
+- **`--fail-on` with `--baseline`** no longer fails on findings that are `persisting`. A job that counted on them to fail must run the gate without `--baseline`.
+- **SARIF**: the target URL moved from each result's `artifactLocation.uri` to `runs[0].originalUriBaseIds.TARGET.uri`; each location is now `.` relative to it. A tool that read the URL from the location must read it from the base.
+
 ### Changed
 
 - **`--fail-on` with `--baseline` fails only on findings that are not `persisting`.** Before, a check vulnerable in both runs exited 4 on every run, so a CI job on a target with a known, accepted finding could only drop the gate or lower the threshold. Now it is reported, the run prints how many were left out, and only `new` findings (including a regression from a passing check) exit 4. Exit 5 for an incomplete run does not change. Without `--baseline` nothing changes. Upgrading: a job that ran `--fail-on` with `--baseline` and relied on persisting findings to fail must drop `--baseline` from the gate.
@@ -109,6 +116,7 @@ First public release.
 - `scripts/demo_target.py`, a local server with deliberate flaws for trying the tool.
 - Binaries for Linux x86_64, macOS (arm64 and x86_64) and Windows x86_64 on the GitHub Releases page.
 
+[0.4.1]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.4.1
 [0.4.0]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.4.0
 [0.3.0]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.3.0
 [0.2.0]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.2.0
