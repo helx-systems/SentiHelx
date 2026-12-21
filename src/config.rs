@@ -2743,6 +2743,79 @@ resource_id = \"{b}\"
         }
     }
 
+    /// Adding a check means touching the README and two reference tables. Derive every expectation
+    /// from the embedded catalog so a doc that falls behind fails here and names what is missing.
+    #[test]
+    fn docs_name_every_active_check_and_category_of_the_catalog() {
+        let catalog = load_catalog(DEFAULT_CATALOG).unwrap();
+        let active: Vec<&TestDef> = catalog.tests.iter().filter(|t| t.enabled).collect();
+        let mut categories: Vec<&str> = active.iter().map(|t| t.category.as_str()).collect();
+        categories.sort_unstable();
+        categories.dedup();
+
+        // A Windows checkout may turn the line endings into CRLF.
+        let readme = include_str!("../README.md").replace("\r\n", "\n");
+        let cli = include_str!("../docs/cli.md").replace("\r\n", "\n");
+        let mcp = include_str!("../docs/mcp.md").replace("\r\n", "\n");
+        let line_with = |doc: &str, file: &str, anchor: &str| -> String {
+            doc.lines()
+                .find(|l| l.contains(anchor))
+                .unwrap_or_else(|| panic!("{file} has no line containing {anchor:?}"))
+                .to_owned()
+        };
+
+        // README: the count sentence and the checks table.
+        let n = active.len();
+        for needle in [
+            format!("runs {n} low-impact security checks"),
+            format!("## The {n} checks"),
+        ] {
+            assert!(
+                readme.contains(&needle),
+                "README.md does not say {needle:?} (the catalog has {n} active checks)"
+            );
+        }
+        let table = readme
+            .split("\n## The ")
+            .nth(1)
+            .and_then(|s| s.split("\n## ").next())
+            .expect("README.md has no `## The N checks` section");
+        let rows = table.lines().filter(|l| l.starts_with("| `")).count();
+        assert_eq!(
+            rows, n,
+            "README.md checks table has {rows} rows, the catalog has {n} active checks"
+        );
+        for t in &active {
+            assert!(
+                table.contains(&format!("| `{}` | {} |", t.id, t.category)),
+                "README.md checks table has no row for `{}` with category {}",
+                t.id,
+                t.category
+            );
+        }
+
+        // Category lists: README sentence, `--only` row of docs/cli.md, `only` row of docs/mcp.md.
+        let lists = [
+            (
+                "README.md",
+                line_with(&readme, "README.md", "The categories are"),
+            ),
+            (
+                "docs/cli.md",
+                line_with(&cli, "docs/cli.md", "| `--only <a,b>`"),
+            ),
+            ("docs/mcp.md", line_with(&mcp, "docs/mcp.md", "| `only` |")),
+        ];
+        for (file, line) in &lists {
+            for c in &categories {
+                assert!(
+                    line.contains(&format!("`{c}`")),
+                    "{file} does not name the category `{c}` in: {line}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn init_twice_is_already_present_and_leaves_the_file_untouched() {
         let (dir, r) = init_in_tmp(None, "http://localhost:3000");

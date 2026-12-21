@@ -401,7 +401,39 @@ fn a_target_with_a_path_query_or_fragment_is_refused_without_echoing_it_and_with
             }
         }
     }
-    m.finish();
+    let (stdout, stderr) = m.finish();
+    for secret in ["PSECRET", "QSECRET", "FSECRET"] {
+        assert!(!stdout.join("\n").contains(secret), "{secret} in stdout");
+        assert!(!stderr.contains(secret), "{secret} in stderr");
+    }
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+}
+
+/// A url with all three parts is refused at startup, before any request reaches a live server.
+#[test]
+fn startup_with_a_path_query_and_fragment_in_a_target_url_exits_1_without_a_request() {
+    let t = target_server();
+    let dir = tempfile::tempdir().unwrap();
+    let bad = dir.path().join("path-allowlist.toml");
+    std::fs::write(
+        &bad,
+        format!(
+            "[[target]]\nurl = \"http://127.0.0.1:{}/s/PSECRET?id=QSECRET#FSECRET\"\nowner = true\n\
+             allow_private = true\n",
+            t.port
+        ),
+    )
+    .unwrap();
+    let mut c = Mcp::command(dir.path());
+    c.arg("--targets").arg(&bad);
+    let o = c.stdin(Stdio::null()).output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{err}");
+    assert!(err.contains("the url has a path"), "{err}");
+    for secret in ["PSECRET", "QSECRET", "FSECRET"] {
+        assert!(!err.contains(secret), "{secret} in {err}");
+    }
+    assert!(o.stdout.is_empty());
     assert_eq!(t.hits.load(Ordering::SeqCst), 0);
 }
 
@@ -992,6 +1024,29 @@ fn a_scan_behind_a_login_marks_the_checks_that_saw_it_and_never_leaks_the_creden
         assert!(!stdout.join("\n").contains(secret), "{secret} in stdout");
         assert!(!stderr.contains(secret), "{secret} in stderr");
     }
+}
+
+/// Without `[target.auth]` and with TRACE not allowed, a full scan sends 23 requests plus the 6 `open-redirect-param`
+/// probes the login wall answers 401 (docs/cli.md); 8 of them carry the credential.
+#[test]
+fn a_full_scan_behind_a_login_sends_29_requests_and_8_carry_the_credential() {
+    let t = login_wall_server();
+    let (dir, path) =
+        env_with_credential(t.port, &format!("type = \"bearer\"\nvalue = \"{CRED}\""));
+    let mut m = Mcp::start(dir.path(), &path);
+    m.handshake();
+    let r = m.call(2, "scan", json!({"target": url(&t), "profile": "full"}));
+    assert!(!is_error(&r), "{r}");
+    m.finish();
+    let seen = t.seen.lock().unwrap();
+    let carried = seen
+        .iter()
+        .filter(|req| {
+            req.lines()
+                .any(|l| l == format!("authorization: Bearer {CRED}"))
+        })
+        .count();
+    assert_eq!((seen.len(), carried), (29, 8), "{seen:?}");
 }
 
 #[test]
