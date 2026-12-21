@@ -1597,6 +1597,15 @@ mod tests {
         .remove(0)
     }
 
+    /// `run_one` with a path set after `load_catalog`, which refuses one the redactor would mask (#17):
+    /// the runner still masks the request line as a second layer.
+    fn run_one_with_path(check: &str, path: &str, fx: &Fixture, auth: Option<Auth>) -> Finding {
+        let mut cat = catalog(check, "GET", "path = \"/\"");
+        cat.tests[0].path = Some(path.to_string());
+        let t = target(format!("http://{}", fx.addr), auth);
+        run(&cat, &t, fx.addr, NOW, &mut |_| {}).remove(0)
+    }
+
     fn csp_with(check: &str, value: Option<&'static str>) -> Finding {
         let fx = spawn(move |_| match value {
             Some(v) => reply(200, &[("Content-Security-Policy", v)], "ok"),
@@ -3992,10 +4001,9 @@ http_requests_total{user=\"u-secret\"} 7
                 &body,
             )
         });
-        let f = run_one(
+        let f = run_one_with_path(
             "security_headers",
-            "GET",
-            &format!("path = \"/hook/{}\"", cred_path),
+            &format!("/hook/{cred_path}"),
             &fx,
             Some(a),
         );
@@ -4011,13 +4019,7 @@ http_requests_total{user=\"u-secret\"} 7
     fn runner_masks_tokens_in_the_request_line() {
         let path = format!("/hook/ghp_{}", "A".repeat(36));
         let fx = spawn(|_| reply(200, &[], "ok"));
-        let f = run_one(
-            "security_headers",
-            "GET",
-            &format!("path = \"{path}\""),
-            &fx,
-            None,
-        );
+        let f = run_one_with_path("security_headers", &path, &fx, None);
         assert!(f.request.contains("/hook/[REDACTED]"), "{}", f.request);
         assert!(!f.request.contains("ghp_"), "{}", f.request);
     }

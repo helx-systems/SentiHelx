@@ -313,6 +313,34 @@ fn dry_run_prints_plan_and_sends_nothing() {
     assert!(!env.report().exists());
 }
 
+/// #17: a custom catalog path that holds a token-shaped value does not load, as a `[paths]` override does not:
+/// the plan would print it as written while the report masks it. The error names the check, never the value.
+#[test]
+fn a_custom_catalog_path_the_redactor_would_mask_does_not_load() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let token = format!("ghp_{}", "a1B2".repeat(9));
+    let cat = env.dir.path().join("catalog.toml");
+    let src = std::fs::read_to_string(&cat).unwrap();
+    std::fs::write(
+        &cat,
+        src.replacen(
+            "path = \"/admin\"",
+            &format!("path = \"/admin/{token}\""),
+            1,
+        ),
+    )
+    .unwrap();
+    for extra in [&["--dry-run"][..], &["--yes"][..]] {
+        let o = env.scan(&env.url(), extra, &[]);
+        assert_eq!(code(&o), 1, "{extra:?}: {}", err(&o));
+        assert!(err(&o).contains("auth-bypass-admin"), "{}", err(&o));
+        assert!(err(&o).contains("redactor would mask"), "{}", err(&o));
+        assert!(!err(&o).contains(&token), "{}", err(&o));
+    }
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn successful_run_with_cmd_llm() {
     let t = target_server();

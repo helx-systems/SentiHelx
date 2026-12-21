@@ -188,6 +188,10 @@ pub enum ConfigError {
         test_id: String,
         path_template: String,
     },
+    /// Catalog `path` or `path_template` the redactor would alter; the value is not repeated.
+    MaskedCatalogPath {
+        test_id: String,
+    },
     MissingIdPlaceholder {
         test_id: String,
         path_template: String,
@@ -308,6 +312,10 @@ impl fmt::Display for ConfigError {
             Self::InvalidTestId { index, detail } => {
                 write!(f, "catalog check #{index}: invalid id ({detail})")
             }
+            Self::MaskedCatalogPath { test_id } => write!(
+                f,
+                "check '{test_id}': its path contains text the redactor would mask; the plan and the report could not show it as sent"
+            ),
             Self::PlaceholderUnclosed { test_id, path_template } => write!(
                 f,
                 "check '{test_id}': path_template '{}' has an unclosed '{{' placeholder, missing '}}'",
@@ -586,6 +594,16 @@ pub fn load_catalog(src: &str) -> Result<Catalog, ConfigError> {
         }
         if let Some(tpl) = &t.path_template {
             check_template(&t.id, tpl)?;
+        }
+        // As for `[paths]` overrides: the request line prints the path, so a masked one would not show as sent.
+        if t.path
+            .iter()
+            .chain(&t.path_template)
+            .any(|p| crate::redact::redact_body(p) != *p)
+        {
+            return Err(ConfigError::MaskedCatalogPath {
+                test_id: t.id.clone(),
+            });
         }
         // Disabled checks too: a catalog never carries PUT, DELETE, PATCH, POST or any other write method.
         if !SAFE_METHODS.contains(&t.method.as_str()) {
@@ -2541,6 +2559,25 @@ resource_id = \"{b}\"
             load_catalog(test_extra),
             Err(ConfigError::Toml(_))
         ));
+    }
+
+    #[test]
+    fn a_catalog_path_or_template_the_redactor_would_mask_fails_without_repeating_it() {
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        for key in [
+            format!("path = \"/hook/{token}\""),
+            format!("path_template = \"/hook/{token}/{{id}}\""),
+        ] {
+            let src = format!(
+                "[[test]]\nid = \"t1\"\ncategory = \"c\"\nseverity = \"high\"\nmethod = \"GET\"\n{key}\ncheck = \"csp_script_unsafe_inline\"\ncriterion = \"x\"\n"
+            );
+            let e = load_catalog(&src).unwrap_err();
+            assert!(
+                matches!(&e, ConfigError::MaskedCatalogPath { test_id } if test_id == "t1"),
+                "{key}: {e:?}"
+            );
+            assert!(!e.to_string().contains(&token), "{e}");
+        }
     }
 
     #[test]

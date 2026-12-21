@@ -403,6 +403,21 @@ fn viewer_shows_optional_cwe_and_has_forced_colors_rules() {
     assert!(html.contains("@media (forced-colors:active)"));
 }
 
+/// #18: findings with `authenticated: true` carry a visible marker in both the grouped rows and the clean list.
+#[test]
+fn viewer_marks_findings_seen_through_the_credential() {
+    let html = viewer();
+    assert!(html.contains("function authNote(f)"));
+    assert!(
+        html.contains("authNote(f) ? el('span', 'why', authNote(f)) : null"),
+        "grouped rows do not show the marker"
+    );
+    assert!(
+        html.contains("(authNote(x.f) ? ' · ' + authNote(x.f) : '')"),
+        "the clean list does not show the marker"
+    );
+}
+
 #[test]
 fn viewer_blocks_dom_injection_and_navigation_apis() {
     let html = viewer();

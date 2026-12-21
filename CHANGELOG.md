@@ -4,6 +4,12 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+### Fixed
+
+- A custom catalog `path` or `path_template` that holds text the redactor masks no longer loads, as the 0.2.0 upgrade notes already said. Before, it loaded and `scan --dry-run` printed it unmasked (#17).
+- The HTML report viewer marks findings sent with `[target.credential]` ("Sent with the target credential") (#18).
+- The MCP and report schema docs describe the credential counts, the second date check before the first request and the SARIF notifications for a 401 (#20).
+
 ## [0.2.0] - 2026-12-20
 
 ### Upgrading from 0.1.0
