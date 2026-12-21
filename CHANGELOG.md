@@ -19,6 +19,7 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 - `--fail-on` with `--baseline` and `--report` on the same file now exits 1 before any request. Before, the run overwrote the baseline, so a finding that failed once passed as `persisting` on the next run.
 - A `--fail-on` threshold that no selected, enabled check can reach (for example `--only headers --fail-on high`) now exits 1 before any request, naming the highest severity of the selection. Before, it always exited 0.
 - A closed stderr no longer crashes a scan (exit 101, no report). Progress and warnings are dropped, the report is written and the exit code is the gate's.
+- The description of the MCP `scan` tool no longer says that `list_checks` returns the omitted catalog text; only `detail: "full"` does.
 
 ## [0.5.0] - 2026-12-21
 
