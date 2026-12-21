@@ -4,6 +4,10 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+### Added
+
+- `sentihelx init https://host/app` writes the entry with `base_path = "/app"` (a trailing `/` is ignored; `https://host/` is the origin). Before, `init` rejected a URL with a path and the entry had to be written by hand. "Already listed" compares the origin and the `base_path`, so `https://host/app` is not listed by an entry without a prefix. An interactive `scan` of an unlisted URL with a path now offers to add it, and without a terminal the message points to `sentihelx init <origin>/<base_path>` without repeating the path. A query, a fragment or a path that is not in the canonical form is still rejected without repeating it.
+
 ## [0.3.0] - 2026-12-21
 
 ### Upgrading from 0.2.0

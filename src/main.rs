@@ -1154,11 +1154,12 @@ fn init_command(url: &str, targets_path: &Path) -> String {
 }
 
 fn not_listed_msg(targets_path: &Path, url: &str) -> String {
-    // `init` writes origins only. The path is not repeated: it may hold a token the redactor does not recognize.
+    // The path is not repeated: it may hold a token the redactor does not recognize.
     if let Ok((origin, Some(_))) = config::scan_key(url) {
         return format!(
-            "{origin} with that path is not in {}. Ask the owner to add a [[target]] with url = \"{origin}\" and that path as base_path.",
-            targets_path.display()
+            "{origin} with that path is not in {}. Ask the owner to run `{}` in a terminal.",
+            targets_path.display(),
+            init_command(&format!("{origin}/<base_path>"), targets_path)
         );
     }
     format!(
@@ -1172,21 +1173,20 @@ fn not_listed_msg(targets_path: &Path, url: &str) -> String {
 /// `url` is not in the allowlist. In a terminal the owner is asked and the target is appended to the file;
 /// otherwise nothing is written (`--yes` never adds a target). Returns Ok once the file lists it.
 fn offer_to_add(targets_path: &Path, url: &str) -> Result<(), CliError> {
-    let shown = baseline::display_url(url);
-    // `init` cannot write a base_path, so a URL with one is never offered.
-    if !interactive() || matches!(config::scan_key(url), Ok((_, Some(_)))) {
+    // The path is shown only once `scan_key` has validated it; an invalid URL gets the no-echo message.
+    let (Ok(shown), true) = (scan_url_text(url), interactive()) else {
         return Err(CliError::new(
             EXIT_CONFIG,
             not_listed_msg(targets_path, url),
         ));
-    }
+    };
     eprintln!("{shown} is not in {}.", targets_path.display());
     add_target(targets_path, url, false)
 }
 
 /// Ownership question (skipped by `--i-own-this`) followed by `init_target`.
 fn add_target(targets_path: &Path, url: &str, i_own_this: bool) -> Result<(), CliError> {
-    let shown = baseline::display_url(url);
+    let shown = scan_url_text(url).map_err(config_err)?;
     if !i_own_this && !ask(&format!("Do you own or have permission to test {shown}?"))? {
         return Err(CliError::new(
             EXIT_DECLINED,
@@ -1206,9 +1206,15 @@ fn add_target(targets_path: &Path, url: &str, i_own_this: bool) -> Result<(), Cl
     Ok(())
 }
 
+/// Origin plus validated `base_path` of `url`, as `scan` takes it. Errors never repeat the path.
+fn scan_url_text(url: &str) -> Result<String, config::ConfigError> {
+    let (origin, base) = config::scan_key(url)?;
+    Ok(format!("{origin}{}", base.unwrap_or_default()))
+}
+
 fn init(args: &InitArgs) -> Result<(), CliError> {
     let url = args.url.trim();
-    config::validate_target_url(url).map_err(config_err)?;
+    let shown = scan_url_text(url).map_err(config_err)?;
     check_env_vars()?;
     let targets_path = settings::resolve_path(
         args.targets.as_deref(),
@@ -1221,11 +1227,7 @@ fn init(args: &InitArgs) -> Result<(), CliError> {
     if config::is_listed(&targets_path, url)
         .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?
     {
-        eprintln!(
-            "{} is already in {}.",
-            baseline::display_url(url),
-            targets_path.display()
-        );
+        eprintln!("{shown} is already in {}.", targets_path.display());
         return Ok(());
     }
     if !args.i_own_this && !interactive() {
@@ -1235,7 +1237,7 @@ fn init(args: &InitArgs) -> Result<(), CliError> {
         ));
     }
     add_target(&targets_path, url, args.i_own_this)?;
-    eprintln!("Next: sentihelx scan {}", baseline::display_url(url));
+    eprintln!("Next: sentihelx scan {shown}");
     Ok(())
 }
 

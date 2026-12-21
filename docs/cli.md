@@ -22,7 +22,7 @@ sentihelx scan --all    [same flags except --baseline]
 
 Steps, in order:
 
-1. Read `targets.toml`. If the URL is not listed, a terminal session asks "Do you own or have permission to test ...?" and adds it on yes. Without a terminal the command stops with exit 1 and prints the `sentihelx init` command to run instead.
+1. Read `targets.toml`. If the URL is not listed, a terminal session asks "Do you own or have permission to test ...?" and adds it on yes. Without a terminal the command stops with exit 1 and prints the `sentihelx init` command to run instead (for a URL with a path it shows `sentihelx init <origin>/<base_path>`, because the path is not repeated).
 2. Validate everything before the first request: the baseline file, `--only` names, `[target.paths]` overrides.
 3. Resolve the host once and pin that IP for the whole run. An address in a private, loopback, link-local or other reserved range needs `allow_private = true` on the target.
 4. Print the plan to stderr and ask "Send these checks to the target?". `--yes` skips the question.
@@ -154,7 +154,7 @@ The evidence comes from the target, so treat it as untrusted text. Backends:
 sentihelx init <url> [--i-own-this]
 ```
 
-Appends a `[[target]]` for the URL to `targets.toml` (created if missing) with `owner = true`, `allowed_methods = ["GET", "OPTIONS"]`, and `allow_private = true` when the host is `localhost` or a private or loopback IP. It never rewrites existing entries. If the URL is already listed, it says so and exits 0.
+Appends a `[[target]]` for the URL to `targets.toml` (created if missing) with `owner = true`, `allowed_methods = ["GET", "OPTIONS"]`, and `allow_private = true` when the host is `localhost` or a private or loopback IP. A URL with a path (`sentihelx init https://host/app`) writes the origin as `url` and the path as `base_path = "/app"` (one trailing `/` is ignored; the path must be in the canonical form of [base_path](#base_path), and a query or fragment is rejected). `https://host/` is the origin with no `base_path`. It never rewrites existing entries. A target is listed when an entry has the same origin and the same `base_path`, so `https://host/app` is not listed by an entry without `base_path`, and the origin alone is not listed by an entry with one. If the URL is already listed, it says so and exits 0.
 
 In a terminal it asks whether you own the target or have permission to test it. Without a terminal it exits 2 unless you pass `--i-own-this`. Hidden flag: `--targets <path>`.
 
@@ -326,13 +326,13 @@ Things to know:
 
 ### base_path
 
-An app mounted at `https://host/app/` cannot be scanned from its origin, because each check would request `/.env`, not `/app/.env`. Set `base_path = "/app"` on that `[[target]]` and every check requests below it: `/app/`, `/app/admin`, `/app/.env`, `/app/api/*`, the random baselines of `auth-bypass-admin` and `exposed-files` and the 11 probes of `exposed-files`. `url` stays the origin, and SentiHelx never derives the prefix from it.
+An app mounted at `https://host/app/` cannot be scanned from its origin, because each check would request `/.env`, not `/app/.env`. Set `base_path = "/app"` on that `[[target]]` and every check requests below it: `/app/`, `/app/admin`, `/app/.env`, `/app/api/*`, the random baselines of `auth-bypass-admin` and `exposed-files` and the 11 probes of `exposed-files`. `url` stays the origin, and SentiHelx never derives the prefix from it when it loads the file (`init` copies the path you give it into `base_path`).
 
 - Only the canonical form loads, and anything else is an error that does not repeat the value: it starts with `/`, is not `/` and does not end with `/` (to scan the root, omit the key), has no `//`, and is written with letters, digits, `.`, `_`, `~`, `-` and `/`. Case is kept (`/App` is not `/app`). A non-ASCII character is written as uppercase `%XX` bytes of valid UTF-8, such as `/%C3%B1`. A `.` or `..` segment, `;`, `?`, `#`, `\`, spaces, an encoded ASCII byte (`%2e`, `%2f`, `%3b`) and text the redactor would mask are rejected. The redactor does not recognize every token format, so never put a token in `base_path`.
 - A prefix cannot be left. A request whose path the URL parser would resolve outside the prefix (`/../x`, `/%2e%2e/x`), that has no leading `/`, or whose path (before any `?`) has a `;` or a `%XX` escape that is not a non-ASCII byte of valid UTF-8 (`%2e`, `%2f`, `%5c`, `%3b`, `%25`, `%20`, an overlong `%C0%AE`; a server may read them as a dot or a separator) is `not_run` with the reason `path leaves base_path`, and sends nothing. This applies to catalog checks, `[target.paths]` overrides and `resource_id`. The plan applies the same test, with the `resource_id` of identity A in the IDOR template.
 - Probes at the root of the host are not sent while a prefix is set: `/server-status`, `/metrics` and `/actuator/env` are requested as `/app/server-status` and so on. To check the root, use another entry without a prefix in another `targets.toml`.
 - One origin can have several entries, one per prefix (`/app` and `/admin-app`, and one without `base_path` for the root). `scan https://host/app` scans the entry whose `base_path` is `/app` (a trailing `/` is ignored; the path must be in the canonical form above). `scan https://host` scans the entry without `base_path`, or the only entry of that origin if it has just one; with several entries and none at the root it exits 1 and lists the URLs to pass. A path that no entry has is not listed, and the error does not repeat it. `--all` scans every entry, each with its own report (the slug includes the `base_path`).
-- `init` writes an origin only. Add an entry with a `base_path` by hand.
+- `sentihelx init https://host/app` writes the entry with `base_path = "/app"`; you can also write it by hand.
 - `base_path` is part of the allowlist fingerprint. A target without it keeps the fingerprint it had before the key existed.
 - The plan prints the composed path of each check and a `Base path:` line. A check the guard refuses shows its path as written and `[not run: path leaves base_path]`.
 

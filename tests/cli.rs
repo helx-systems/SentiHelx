@@ -2869,6 +2869,88 @@ fn init_rejects_userinfo_without_writing_or_echoing_the_password() {
 }
 
 #[test]
+fn init_with_a_path_writes_base_path_and_scan_of_that_url_is_authorized() {
+    let t = target_server();
+    let dir = tempfile::tempdir().unwrap();
+    let origin = format!("http://127.0.0.1:{}", t.port);
+    let url = format!("{origin}/app/");
+    let o = bin(dir.path())
+        .args(["init", &url, "--i-own-this"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(
+        err(&o).contains(&format!("Added {origin}/app to targets.toml.")),
+        "{}",
+        err(&o)
+    );
+    assert!(
+        err(&o).contains(&format!("Next: sentihelx scan {origin}/app\n")),
+        "{}",
+        err(&o)
+    );
+    let written = std::fs::read_to_string(dir.path().join("targets.toml")).unwrap();
+    assert!(written.contains("base_path = \"/app\""), "{written}");
+    assert!(
+        written.contains(&format!("url = \"{origin}\"")),
+        "{written}"
+    );
+    // The file is the only authorization: scan finds the entry by its prefix, and the plan is below it.
+    let o = bin(dir.path())
+        .args(["scan", &format!("{origin}/app"), "--dry-run"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(err(&o).contains("/app/"), "{}", err(&o));
+    // The same prefix again is already there; the origin alone is not the same entry.
+    let o = bin(dir.path())
+        .args(["init", &format!("{origin}/app"), "--i-own-this"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(
+        err(&o).contains(&format!("{origin}/app is already in targets.toml.")),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("targets.toml")).unwrap(),
+        written
+    );
+    let o = bin(dir.path())
+        .args(["init", &origin, "--i-own-this"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(
+        err(&o).contains(&format!("Added {origin} to")),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn init_rejects_a_bad_path_query_or_fragment_without_writing_or_echoing_it() {
+    for tail in [
+        "/app?token=SECRETVALUE",
+        "/app#SECRETVALUE",
+        "/a/../SECRETVALUE",
+        "/AKIAIOSFODNN7EXAMPLE",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let o = bin(dir.path())
+            .args(["init", &format!("http://127.0.0.1:9{tail}"), "--i-own-this"])
+            .output()
+            .unwrap();
+        assert_eq!(code(&o), 1, "{tail}: {}", err(&o));
+        assert!(!err(&o).contains("SECRETVALUE"), "{tail}: {}", err(&o));
+        assert!(!err(&o).contains("AKIA"), "{tail}: {}", err(&o));
+        assert!(!dir.path().join("targets.toml").exists(), "{tail}");
+    }
+}
+
+#[test]
 fn init_keeps_an_existing_target_with_credentials_byte_for_byte() {
     let t = target_server();
     let env = Env::new(t.port, true);
@@ -3360,14 +3442,14 @@ fn a_base_path_not_in_canonical_form_exits_1_before_any_request_without_echoing_
 }
 
 #[test]
-fn a_url_with_an_unlisted_path_points_to_base_path() {
+fn a_url_with_an_unlisted_path_points_to_init_without_repeating_the_path() {
     let t = target_server();
     let env = Env::new(t.port, false);
     let o = env.scan(&format!("{}/PSECRET", env.url()), &["--dry-run"], &[]);
     assert_eq!(code(&o), 1, "{}", err(&o));
     assert!(
         err(&o).contains(&format!(
-            "{0} with that path is not in targets.toml. Ask the owner to add a [[target]] with url = \"{0}\" and that path as base_path.",
+            "{0} with that path is not in targets.toml. Ask the owner to run `sentihelx init {0}/<base_path>` in a terminal.",
             env.url()
         )),
         "{}",

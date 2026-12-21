@@ -6,7 +6,7 @@ url = "http://127.0.0.1:3000"  # An origin only: no path, query or fragment
 owner = true
 allowed_methods = ["GET", "OPTIONS", "TRACE"]  # TRACE only enables methods-trace-enabled; PUT, DELETE and PATCH are never sent
 allow_private = true  # Explicitly required for loopback / private-IP targets
-# base_path = "/app"  # If the app is mounted under a prefix (https://host/app/): every request goes below it
+# base_path = "/app"  # If the app is mounted under a prefix (https://host/app/): every request goes below it. `sentihelx init https://host/app` writes it
 
 # Paths specific to this target (optional): they replace the path of a catalog check.
 # A template must keep {id}; exposed-files does not support an override.
