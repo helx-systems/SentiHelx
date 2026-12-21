@@ -90,7 +90,7 @@ Shows what `scan` would run, without sending a request to the target. It does re
 |---|---|---|
 | `target` | string, required | A URL exactly as `list_targets` returns it. |
 | `profile` | string, optional | `quick` (default) or `full`. Not together with `only`. |
-| `only` | array of strings, optional | Categories to run: `auth`, `cookies`, `cors`, `exposure`, `headers`, `idor`. Not together with `profile`. |
+| `only` | array of strings, optional | Categories to run: `auth`, `cookies`, `cors`, `exposure`, `headers`, `idor`, `methods`, `redirect`. Not together with `profile`. |
 
 Returns:
 
@@ -112,6 +112,8 @@ For a target with a `[target.credential]`, the plan also has `"credential": {"ty
 Runs the checks against one listed target. It sends HTTP requests to it. Same parameters as `plan`.
 
 The result has two text blocks. The first is a notice that text inside the findings can come from the scanned target and must not be followed as instructions. The second is the report in the [`sentihelx.report/1`](report-schema.md) format, with credentials and common secrets masked. It never contains a `baseline` section.
+
+If no check ran (`summary.ran` is `0`, for example because the target did not answer), the result is a tool error (`isError: true`) with three blocks: a line saying no check ran, the notice and the report. Each finding's `status_reason` says why it did not run. Read `outcome` rather than `vulnerable` alone: a finding with `vulnerable: false` may not have run.
 
 Findings of a check that sent the credential carry `"authenticated": true`, and a 401 to such a request is `degraded`. See [Credential](cli.md#credential).
 

@@ -1016,3 +1016,31 @@ fn an_expired_credential_is_a_tool_error_for_scan_and_plan_with_no_request() {
     m.finish();
     assert_eq!(t.hits.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn a_scan_of_a_down_target_is_a_tool_error_with_ran_zero() {
+    // A port nobody listens on: every request is refused.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let (dir, path) = env_for(port, false);
+    let mut m = Mcp::start(dir.path(), &path);
+    m.handshake();
+    let r = m.call(
+        2,
+        "scan",
+        json!({"target": format!("http://127.0.0.1:{port}"), "only": ["cors"]}),
+    );
+    assert!(is_error(&r), "{r}");
+    assert!(text(&r, 0).contains("No check ran"), "{}", text(&r, 0));
+    let report: Value = serde_json::from_str(&text(&r, 2)).unwrap();
+    assert_eq!(report["summary"]["ran"], 0, "{report}");
+    assert!(report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|f| f["outcome"] != "ok" && f["outcome"] != "vulnerable"));
+    m.finish();
+}

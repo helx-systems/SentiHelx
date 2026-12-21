@@ -23,6 +23,7 @@ A unit test in `src/report.rs` fixes the keys listed below. It fails if one is r
       "label": "needs_review",
       "limits": "Sends one preflight to one API path. ...",
       "manual_check": "From a terminal, send the same request with a foreign Origin ...",
+      "outcome": "ok",
       "rationale": "triage unavailable: no LLM configured",
       "reference": "https://owasp.org/www-community/attacks/CORS_OriginHeaderScrutiny",
       "severity": "high",
@@ -36,6 +37,14 @@ A unit test in `src/report.rs` fixes the keys listed below. It fails if one is r
   ],
   "generated_at": "2026-12-16T04:47:24.5613937Z",
   "schema": "sentihelx.report/1",
+  "summary": {
+    "degraded": 0,
+    "not_run": 0,
+    "ok": 1,
+    "ran": 1,
+    "timed_out": 0,
+    "vulnerable": 0
+  },
   "target": {
     "fingerprint": "aac91248c650",
     "url": "http://127.0.0.1:3000"
@@ -50,6 +59,7 @@ A unit test in `src/report.rs` fixes the keys listed below. It fails if one is r
 | `schema` | string | Always `"sentihelx.report/1"`. Check it before reading anything else. |
 | `generated_at` | string | When the run finished, RFC 3339 in UTC. |
 | `target` | object | The scanned target. |
+| `summary` | object | How many findings have each `outcome`: integers `vulnerable`, `ok`, `not_run`, `timed_out`, `degraded`, plus `ran` (`vulnerable` + `ok`). With `ran` at `0` the scan checked nothing, for example because the target was down. Added in 0.4.3. |
 | `findings` | array | One entry per check in the run, in catalog order. |
 | `baseline` | object | Present only when you passed `--baseline`. Never present in MCP results. |
 
@@ -71,6 +81,7 @@ A unit test in `src/report.rs` fixes the keys listed below. It fails if one is r
 | `status` | string | `ran`, `not_run`, `timed_out` or `degraded`. `degraded` means the target answered 429, or answered 401 to a request that carried `[target.credential]`. |
 | `status_reason` | string or null | Why the check did not complete. `null` when `status` is `ran`. |
 | `vulnerable` | boolean | `true` only if the check ran and its verdict starts with `VULNERABLE`. A check with `status` other than `ran` is never `vulnerable` and never clean: it has no verdict. |
+| `outcome` | string | `status` and `vulnerable` in one word: `vulnerable`, `ok`, `not_run`, `timed_out` or `degraded`. Added in 0.4.3. |
 | `verdict` | string | The check's own result text. For a check that ran it starts with `VULNERABLE` or `OK`, and may carry notes after ` | `. Empty if the check did not run. |
 | `label` | string or null | The triage label: `confirmed`, `likely_fp` or `needs_review`. Without an LLM it is `needs_review`. |
 | `source` | string or null | Where the label came from: `llm`, `llm_unavailable` (no LLM, or it failed to answer), `degraded_missing` (the LLM left this finding out) or `degraded_invalid` (the LLM gave an invalid label). |

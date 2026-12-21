@@ -7,6 +7,19 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 ### Added
 
 - **What a check cannot tell, and how to confirm it by hand** (#28). Each catalog check now has `limits` (what its answer cannot tell apart, for example a login page behind a 2xx on `/admin`) and `manual_check` (one step to confirm a finding, such as opening the path in a private window). Markdown shows them under a vulnerable finding next to the fix; JSON carries `limits` and `manual_check` on every finding (additive to `sentihelx.report/1`); SARIF adds them to the rule's help; the viewer shows them in the detail. Like `fix`, they come from the catalog and never from the LLM.
+- **`summary` and `outcome` in the JSON report**, additive to `sentihelx.report/1`. `summary` counts the findings per outcome and adds `ran`; each finding's `outcome` is `vulnerable`, `ok`, `not_run`, `timed_out` or `degraded`, so a reader no longer combines `status` and `vulnerable`.
+- **MCP `scan` is a tool error when no check ran** (`isError: true`, `summary.ran` 0), for example with the target down. Before, it came back as a success with every finding `vulnerable: false`, which an agent could read as clean.
+
+### Fixed
+
+- **`idor-second-identity` kept up to 2000 characters of identity A's resource** in the report and the LLM prompt: the body is now omitted like any credentialed response, and only status and size remain.
+- **A redirect on the checked path no longer reports missing headers.** The CSP checks and the page headers of `headers-security-basic` are `not_run` on a 3xx (point `[target.paths]` at the final page); HSTS and the version banner are still read.
+- **The same scan twice gives the same evidence.** The random probes of `open-redirect-param`, `auth-bypass-admin` and `exposed-files` echoed back in a `Location` are written as `<probe>`.
+- Docs: the MCP `only` list names `methods` and `redirect`; credential examples no longer expire on 2026-12-31.
+
+### CI
+
+- `cargo audit` on every push and weekly; Dependabot for Cargo and GitHub Actions; the tests also run without the `mcp` feature.
 
 ## [0.4.2] - 2026-12-21
 

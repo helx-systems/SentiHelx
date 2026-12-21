@@ -362,6 +362,11 @@ fn finish(
         }
         evidence.push_str(n);
     }
+    // A redirect note can echo a random probe back (`Location: /sentihelx-<nonce>/`): the same scan
+    // twice must give the same evidence, so the probe is written as a fixed word.
+    for p in &log.probes {
+        evidence = evidence.replace(p.as_str(), PROBE_SHOWN);
+    }
     Finding {
         id: format!("{}#1", t.id),
         test_id: t.id.clone(),
@@ -392,6 +397,8 @@ struct Log {
     request: String,
     response: String,
     notes: Vec<String>,
+    /// Random values the check sent; `finish` writes them as `PROBE_SHOWN` in the evidence.
+    probes: Vec<String>,
     /// The check is in `CREDENTIAL_CHECKS`: its requests may carry `[target.credential]`.
     credential: bool,
     /// A request of the check did carry it (`Finding.authenticated`).
@@ -418,6 +425,10 @@ impl Resp {
 
     fn is_2xx(&self) -> bool {
         (200..300).contains(&self.status)
+    }
+
+    fn is_redirect(&self) -> bool {
+        (300..400).contains(&self.status)
     }
 }
 
@@ -695,7 +706,11 @@ impl<'a> Ctx<'a> {
     /// own GET.
     // ponytail: two GET / per run (script and style); ceiling: 1 extra request. Improvement: cache Resp in Ctx.
     fn csp(&self, t: &TestDef, log: &mut Log, script: bool) -> Result<String, Stop> {
-        let r = self.exec(log, &t.method, path_of(t)?, vec![])?;
+        let path = path_of(t)?;
+        let r = self.exec(log, &t.method, path, vec![])?;
+        if r.is_redirect() {
+            return Err(redirect_not_run(path, r.status));
+        }
         let policies: Vec<&str> = r
             .headers_named("content-security-policy")
             .flat_map(|v| v.split(','))
@@ -786,6 +801,7 @@ impl<'a> Ctx<'a> {
 
     fn auth_bypass(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
         let random = nonce();
+        log.probes.push(random.clone());
         let protected = self.exec(log, &t.method, path_of(t)?, vec![])?;
         let baseline = self.exec(log, &t.method, &format!("/sentihelx-{random}"), vec![])?;
         let distinct = !baseline.is_2xx() || protected.body != baseline.body;
@@ -816,7 +832,14 @@ impl<'a> Ctx<'a> {
             .as_deref()
             .ok_or_else(|| Stop::NotRun("the check does not define path_template".into()))?;
         let path = tpl.replace("{id}", &auth.identity_a.resource_id);
-        let r = self.exec(log, &t.method, &path, vec![credential(&auth.identity_b)])?;
+        // A's resource is the personal data the check proves leaks: only its status and size reach the report.
+        let r = self.exec_with(
+            log,
+            &t.method,
+            &path,
+            vec![credential(&auth.identity_b)],
+            false,
+        )?;
         Ok(if r.is_2xx() && !r.body.trim().is_empty() {
             format!(
                 "VULNERABLE: identity B read identity A's resource ({})",
@@ -856,27 +879,33 @@ impl<'a> Ctx<'a> {
     }
 
     fn security_headers(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
-        let r = self.exec(log, &t.method, path_of(t)?, vec![])?;
+        let path = path_of(t)?;
+        let r = self.exec(log, &t.method, path, vec![])?;
+        // The browser renders no page from a redirect, so nosniff, Referrer-Policy and framing apply to the
+        // page it lands on; HSTS and a version banner apply to any response.
+        let redirect = r.is_redirect();
         let mut missing = Vec::new();
-        if !r.headers_named("x-content-type-options").any(|v| {
-            v.split(',')
-                .any(|p| p.trim().eq_ignore_ascii_case("nosniff"))
-        }) {
-            missing.push("X-Content-Type-Options: nosniff");
-        }
-        // Effective = the last recognized token across all headers (that is how the browser applies it).
-        let referrer = r
-            .headers_named("referrer-policy")
-            .flat_map(|v| v.split(','))
-            .map(|t| t.trim().to_ascii_lowercase())
-            .filter(|t| t == "unsafe-url" || VALID_REFERRER_POLICIES.contains(&t.as_str()))
-            .last();
-        if !referrer.is_some_and(|t| t != "unsafe-url") {
-            missing.push("Referrer-Policy");
-        }
-        let framing = framing_protected(&r);
-        if !framing {
-            missing.push("X-Frame-Options or frame-ancestors in the CSP");
+        if !redirect {
+            if !r.headers_named("x-content-type-options").any(|v| {
+                v.split(',')
+                    .any(|p| p.trim().eq_ignore_ascii_case("nosniff"))
+            }) {
+                missing.push("X-Content-Type-Options: nosniff");
+            }
+            // Effective = the last recognized token across all headers (that is how the browser applies it).
+            let referrer = r
+                .headers_named("referrer-policy")
+                .flat_map(|v| v.split(','))
+                .map(|t| t.trim().to_ascii_lowercase())
+                .filter(|t| t == "unsafe-url" || VALID_REFERRER_POLICIES.contains(&t.as_str()))
+                .last();
+            if !referrer.is_some_and(|t| t != "unsafe-url") {
+                missing.push("Referrer-Policy");
+            }
+            let framing = framing_protected(&r);
+            if !framing {
+                missing.push("X-Frame-Options or frame-ancestors in the CSP");
+            }
         }
         let mut issues = Vec::new();
         if !missing.is_empty() {
@@ -886,6 +915,12 @@ impl<'a> Ctx<'a> {
             issues.extend(hsts_issue(&r));
         }
         issues.extend(version_disclosure(&r, &self.secrets));
+        if redirect && issues.is_empty() {
+            return Err(redirect_not_run(path, r.status));
+        }
+        if redirect {
+            issues.push("(the page headers were not checked: the path answered a redirect)".into());
+        }
         Ok(if issues.is_empty() {
             "OK: X-Content-Type-Options, Referrer-Policy and anti-framing protection present".into()
         } else {
@@ -975,6 +1010,7 @@ impl<'a> Ctx<'a> {
             ));
         }
         let host = format!("{}.example.org", nonce().to_ascii_lowercase());
+        log.probes.push(host.clone());
         let payloads = [
             ("an absolute URL", format!("https://{host}/")),
             ("a protocol-relative URL", format!("//{host}/")),
@@ -1031,6 +1067,7 @@ impl<'a> Ctx<'a> {
     fn exposed_files(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
         let base = path_of(t)?.trim_end_matches('/');
         let random = nonce();
+        log.probes.push(random.clone());
         let baseline = self.exec(
             log,
             &t.method,
@@ -1398,6 +1435,14 @@ fn has_env_line(body: &str) -> bool {
 }
 
 /// Random 16-character suffix for paths that must not exist on the target.
+fn redirect_not_run(path: &str, status: u16) -> Stop {
+    Stop::NotRun(format!(
+        "{path} answered a redirect ({status}): point [target.paths] at the page it lands on"
+    ))
+}
+
+const PROBE_SHOWN: &str = "<probe>";
+
 fn nonce() -> String {
     rand::thread_rng()
         .sample_iter(&Alphanumeric)
@@ -1941,6 +1986,18 @@ mod tests {
         );
         assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
         assert!(f.request.contains("/api/resource/42"));
+        // A's data is what leaked: the report keeps its size, never the body.
+        for part in [&f.response, &f.evidence, &f.request] {
+            assert!(
+                !part.contains("a@x.test") && !part.contains("owner"),
+                "{part}"
+            );
+        }
+        assert!(
+            f.response.contains("(body omitted, 32 bytes)"),
+            "{}",
+            f.response
+        );
     }
 
     /// Server that records the received paths; answers 200 "panel" to `open` and 404 to the rest.
@@ -2370,6 +2427,62 @@ mod tests {
         );
         assert_eq!(dest.hits(), 0);
         assert!(f.evidence.contains(&loc), "{}", f.evidence);
+        // A redirect has no page for a CSP to protect: no verdict, never VULNERABLE.
+        assert!(
+            matches!(&f.status, Status::NotRun(r) if r.contains("answered a redirect (302)")),
+            "{:?}",
+            f.status
+        );
+    }
+
+    #[test]
+    fn runner_security_headers_on_a_redirect_checks_only_hsts_and_banner() {
+        let bare = spawn(|_| reply(302, &[("Location", "/login")], ""));
+        let f = run_one("security_headers", "GET", "path = \"/\"", &bare, None);
+        assert!(
+            matches!(&f.status, Status::NotRun(r) if r.contains("answered a redirect (302)")),
+            "{:?} {}",
+            f.status,
+            f.evidence
+        );
+        let banner = spawn(|_| reply(301, &[("Location", "/x"), ("Server", "nginx/1.18.0")], ""));
+        let f = run_one("security_headers", "GET", "path = \"/\"", &banner, None);
+        assert_eq!(f.status, Status::Ran);
+        assert!(
+            f.evidence.contains("nginx/1.18.0") || f.evidence.contains("version"),
+            "{}",
+            f.evidence
+        );
+        assert!(
+            !f.evidence.contains("missing X-Content-Type-Options"),
+            "{}",
+            f.evidence
+        );
+    }
+
+    #[test]
+    fn runner_random_probes_do_not_change_the_evidence_between_scans() {
+        // Echoes every probe back in a Location, the way a trailing-slash redirect does.
+        let fx = spawn(|r| {
+            let loc = format!("{}/", r.path.split('?').next().unwrap_or("/"));
+            let q = r.path.split_once('=').map(|(_, v)| v.to_owned());
+            reply(302, &[("Location", q.as_deref().unwrap_or(&loc))], "")
+        });
+        for check in [
+            "open_redirect_param",
+            "auth_bypass_baseline",
+            "exposed_files",
+        ] {
+            let line = if check == "open_redirect_param" {
+                "path = \"/login\""
+            } else {
+                "path = \"/\""
+            };
+            let a = run_one(check, "GET", line, &fx, None);
+            let b = run_one(check, "GET", line, &fx, None);
+            assert_eq!(a.evidence, b.evidence, "{check}");
+            assert_ne!(a.request, b.request, "{check}: the probes must differ");
+        }
     }
 
     /// Sets environment variables and restores them on exit, also if the test panics.
@@ -5245,7 +5358,8 @@ path_template = \"/r/{id}\"",
             let fx = spawn(move |_| reply(302, &[("Location", &to)], ""));
             let c = credential(CredentialType::Header, Some("X-Api-Key"), CANARY);
             let f = run_with(&fx, &c);
-            assert_eq!(f.status, Status::Ran);
+            // A 302 has no page for the check to judge: not_run, and its Location is still noted.
+            assert!(matches!(&f.status, Status::NotRun(r) if r.contains("redirect (302)")));
             assert!(
                 f.evidence.contains("redirect 302 not followed"),
                 "{}",
