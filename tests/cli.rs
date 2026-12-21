@@ -4626,3 +4626,22 @@ fn fail_on_refuses_to_overwrite_its_own_baseline() {
     assert_eq!(t.hits.load(Ordering::SeqCst), hits);
     assert_eq!(std::fs::read(&base).unwrap(), before);
 }
+
+#[test]
+fn fail_on_above_every_selected_check_exits_1_without_requests() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let o = env.scan(
+        &env.url(),
+        &["--yes", "--only", "headers", "--fail-on", "high"],
+        &[],
+    );
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(
+        err(&o).contains("the highest severity among the selected checks is medium"),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+    assert!(!env.report().exists());
+}

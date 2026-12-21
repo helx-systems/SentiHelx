@@ -572,6 +572,10 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
             })
         })
         .collect::<Result<Vec<_>, CliError>>()?;
+    if let Some(threshold) = args.fail_on {
+        // Every target got the same filtered catalog.
+        reject_unreachable_threshold(&planned[0].prepared.catalog, threshold.into())?;
+    }
 
     for (i, p) in planned.iter().enumerate() {
         if n > 1 {
@@ -623,6 +627,28 @@ fn reject_report_over_baseline(report: &Path, baseline: &Path) -> Result<(), Cli
         ));
     }
     Ok(())
+}
+
+/// A `--fail-on` above every selected, enabled check would always exit 0.
+fn reject_unreachable_threshold(catalog: &Catalog, threshold: Severity) -> Result<(), CliError> {
+    let highest = catalog
+        .tests
+        .iter()
+        .filter(|t| t.enabled)
+        .map(|t| t.severity)
+        .max();
+    match highest {
+        Some(highest) if highest < threshold => Err(CliError::new(
+            EXIT_CONFIG,
+            format!(
+                "--fail-on {0} can never fail: the highest severity among the selected checks is {1}. Fix: use --fail-on {1} or lower, or select more checks",
+                severity_text(threshold),
+                severity_text(highest)
+            ),
+        )),
+        // No enabled check at all: the gate exits 5 because nothing ran.
+        _ => Ok(()),
+    }
 }
 
 /// Checks that only make sense with several targets, before anything is sent: no `--report -` or `--baseline`.

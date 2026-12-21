@@ -105,6 +105,8 @@ These work on `scan` but do not show in `--help`.
 - Exit 5 if a check at or above the threshold timed out (`timed_out`) or is `degraded` (a network error, a 429, 502, 503 or 504, or its credential rejected with a 401), so the run is incomplete.
 - Otherwise exit 0.
 
+A threshold above every selected, enabled check (for example `--only headers --fail-on high`) exits 1 before any request, since that gate could never fail.
+
 A single `not_run` check does not change the exit code (for example, IDOR without `[target.auth]`). If no check ran at all, as with a target that refuses the connection, `--fail-on` exits 5. In CI, also look at the `status` of the findings or at the `Ran:` line in the Markdown report.
 
 With `--baseline`, exit 4 counts only findings that are not `persisting` (see [Baseline](#baseline)): a check vulnerable in both runs is reported but does not fail the job, and the run prints how many were left out. A `new` finding fails as before, and that includes a check that passed, had no verdict or did not exist in the baseline. Exit 5 does not change: a `timed_out` or `degraded` check at or above the threshold still makes the run incomplete, persisting or not.
