@@ -4525,3 +4525,146 @@ fn a_custom_report_path_gets_the_slug_before_its_extension() {
     }
     assert!(reports_in(&env).is_empty());
 }
+
+// ---- --fail-on must not pass on a scan that did not measure ----
+
+/// A clean target: nothing is vulnerable at any severity.
+fn clean_response(line: &str) -> String {
+    if line.starts_with("GET / ") {
+        http(
+            "200 OK",
+            "Content-Security-Policy: default-src 'self'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\n",
+            "ok",
+        )
+    } else if line.starts_with("OPTIONS ") {
+        http("204 No Content", "", "")
+    } else {
+        http("404 Not Found", "", "nothing")
+    }
+}
+#[test]
+fn fail_on_with_a_connection_cut_mid_scan_exits_5() {
+    let t = serve(|req| {
+        let line = req.lines().next().unwrap_or_default();
+        if line.starts_with("GET /.git/HEAD ") {
+            String::new() // the connection closes without an answer
+        } else {
+            clean_response(line)
+        }
+    });
+    let env = Env::new(t.port, false);
+    let o = env.scan(&env.url(), &["--yes", "--fail-on", "high"], &[]);
+    assert_eq!(code(&o), 5, "{}", err(&o));
+    assert!(
+        err(&o).contains("exposed-files... Degraded (network error"),
+        "{}",
+        err(&o)
+    );
+}
+
+#[test]
+fn a_gateway_error_is_degraded_and_never_counts_as_fixed() {
+    let status = Arc::new(AtomicUsize::new(0));
+    let s = status.clone();
+    let t = serve(move |req| {
+        let line = req.lines().next().unwrap_or_default();
+        match s.load(Ordering::SeqCst) {
+            // The app behind the proxy: no security headers.
+            0 if line.starts_with("GET / ") => http("200 OK", "", "hello"),
+            0 => clean_response(line),
+            // The proxy's error page carries the headers, so reading it as the app would say "fixed".
+            code => clean_response("GET / ").replacen("200 OK", &format!("{code} Gateway"), 1),
+        }
+    });
+    let env = Env::new(t.port, false);
+    bl_ok(&bl_scan(&env, "json", "base.json", &[]));
+    let base = env.dir.path().join("base.json");
+    for code_sent in [502, 503, 504] {
+        status.store(code_sent, Ordering::SeqCst);
+        let o = bl_scan(
+            &env,
+            "json",
+            "now.json",
+            &["--fail-on", "low", "--baseline", base.to_str().unwrap()],
+        );
+        assert_eq!(code(&o), 5, "{code_sent}: {}", err(&o));
+        let v = read_json(&env.dir.path().join("now.json"));
+        assert_eq!(v["summary"]["ran"], 0, "{code_sent}: {v}");
+        assert!(
+            bl_classes(&v).iter().all(|(_, class)| class != "fixed"),
+            "{code_sent}: {v}"
+        );
+        assert!(
+            err(&o).contains(&format!("Degraded (the target answered {code_sent})")),
+            "{}",
+            err(&o)
+        );
+    }
+}
+
+#[test]
+fn fail_on_refuses_to_overwrite_its_own_baseline() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    bl_ok(&bl_scan(&env, "json", "base.json", &[]));
+    let base = env.dir.path().join("base.json");
+    let before = std::fs::read(&base).unwrap();
+    let hits = t.hits.load(Ordering::SeqCst);
+    // Spelled two ways (relative and absolute): the files are compared, not the strings.
+    let o = bl_scan(
+        &env,
+        "json",
+        "base.json",
+        &["--fail-on", "low", "--baseline", "./base.json"],
+    );
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(
+        err(&o).contains("pass another file to --report"),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(t.hits.load(Ordering::SeqCst), hits);
+    assert_eq!(std::fs::read(&base).unwrap(), before);
+}
+
+#[test]
+fn fail_on_above_every_selected_check_exits_1_without_requests() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let o = env.scan(
+        &env.url(),
+        &["--yes", "--only", "headers", "--fail-on", "high"],
+        &[],
+    );
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(
+        err(&o).contains("the highest severity among the selected checks is medium"),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+    assert!(!env.report().exists());
+}
+
+#[test]
+fn a_closed_stderr_keeps_the_report_and_the_gate_exit_code() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sentihelx"))
+        .current_dir(env.dir.path())
+        .args(["scan", &env.url(), "--yes", "--fail-on", "low"])
+        .env_remove("SENTIHELX_LLM_CMD")
+        .env_remove("SENTIHELX_LLM")
+        .env_remove("SENTIHELX_TARGETS")
+        .env_remove("SENTIHELX_CATALOG")
+        .env_remove("SENTIHELX_REPORT")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Closes the read end: every later write to stderr fails.
+    drop(child.stderr.take());
+    assert_eq!(child.wait().unwrap().code(), Some(4));
+    assert!(env.report().exists());
+}

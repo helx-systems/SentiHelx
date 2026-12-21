@@ -4,9 +4,22 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+### Upgrading from 0.5.0
+
+- A CI job that is green today can turn red: `--fail-on` no longer exits 0 on several runs that did not measure what it was asked to gate (see Fixed).
+
 ### Security
 
 - Release archives carry a GitHub build attestation, which `gh attestation verify` checks. The release workflow builds with a read-only token and uploads from a separate job that runs no repository code; it refuses a tag that is not on `main` and never overwrites a published release.
+
+### Fixed
+
+- A network error during a scan (connection refused or cut, TLS failure, broken body) leaves the check `degraded` instead of `not_run`. With `--fail-on`, at or above the threshold that is exit 5; before, a probe lost mid-scan could exit 0.
+- A 502, 503 or 504 answer leaves the check `degraded`. Before, the check judged the gateway's error page: `--fail-on` could exit 0 and `--baseline` could report findings as `fixed`.
+- `--fail-on` with `--baseline` and `--report` on the same file now exits 1 before any request. Before, the run overwrote the baseline, so a finding that failed once passed as `persisting` on the next run.
+- A `--fail-on` threshold that no selected, enabled check can reach (for example `--only headers --fail-on high`) now exits 1 before any request, naming the highest severity of the selection. Before, it always exited 0.
+- A closed stderr no longer crashes a scan (exit 101, no report). Progress and warnings are dropped, the report is written and the exit code is the gate's.
+- The description of the MCP `scan` tool no longer says that `list_checks` returns the omitted catalog text; only `detail: "full"` does.
 
 ## [0.5.0] - 2026-12-21
 

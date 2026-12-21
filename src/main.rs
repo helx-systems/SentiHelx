@@ -3,6 +3,17 @@
 //! (plan, progress, prompts, hints) goes to stderr.
 #![deny(clippy::print_stdout)]
 
+/// Shadows std's `eprintln!`, which panics on a closed stderr: the report and the gate exit code must survive.
+/// Defined before the `mod` lines so it covers every module.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!("{}\n", format_args!($($arg)*)),
+        );
+    }};
+}
+
 mod baseline;
 mod config;
 mod eval;
@@ -529,6 +540,11 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         })
         .transpose()
         .map_err(|e: baseline::BaselineError| config_err(e))?;
+    if args.fail_on.is_some() {
+        if let Some(path) = args.baseline.as_deref() {
+            reject_report_over_baseline(&report_paths[0], path)?;
+        }
+    }
 
     let catalog = read_catalog(&args.catalog, &file)?;
 
@@ -567,6 +583,10 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
             })
         })
         .collect::<Result<Vec<_>, CliError>>()?;
+    if let Some(threshold) = args.fail_on {
+        // Every target got the same filtered catalog.
+        reject_unreachable_threshold(&planned[0].prepared.catalog, threshold.into())?;
+    }
 
     for (i, p) in planned.iter().enumerate() {
         if n > 1 {
@@ -598,6 +618,48 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         return run_target(args, backend.as_ref(), &planned[0], baseline.as_ref());
     }
     run_batch(args, backend.as_ref(), &planned)
+}
+
+/// A gate that rewrites its own baseline turns this run's findings into `persisting` ones for the next.
+fn reject_report_over_baseline(report: &Path, baseline: &Path) -> Result<(), CliError> {
+    // `-` is stdout, not a file; a report that does not exist yet cannot be the baseline.
+    let same = report != Path::new("-")
+        && matches!(
+            (report.canonicalize(), baseline.canonicalize()),
+            (Ok(r), Ok(b)) if r == b
+        );
+    if same {
+        return Err(CliError::new(
+            EXIT_CONFIG,
+            format!(
+                "--fail-on with --baseline: the report would overwrite the baseline {}, so the next run would let these findings pass. Fix: pass another file to --report, or drop --fail-on to refresh the baseline",
+                baseline.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// A `--fail-on` above every selected, enabled check would always exit 0.
+fn reject_unreachable_threshold(catalog: &Catalog, threshold: Severity) -> Result<(), CliError> {
+    let highest = catalog
+        .tests
+        .iter()
+        .filter(|t| t.enabled)
+        .map(|t| t.severity)
+        .max();
+    match highest {
+        Some(highest) if highest < threshold => Err(CliError::new(
+            EXIT_CONFIG,
+            format!(
+                "--fail-on {0} can never fail: the highest severity among the selected checks is {1}. Fix: use --fail-on {1} or lower, or select more checks",
+                severity_text(threshold),
+                severity_text(highest)
+            ),
+        )),
+        // No enabled check at all: the gate exits 5 because nothing ran.
+        _ => Ok(()),
+    }
 }
 
 /// Checks that only make sense with several targets, before anything is sent: no `--report -` or `--baseline`.
@@ -935,6 +997,21 @@ fn run_target(
                 ),
             ));
         }
+        // A CI gate must not pass when nothing was scanned (target down, or no check could run).
+        if !findings.iter().any(|f| matches!(f.status, Status::Ran)) {
+            let degraded = findings
+                .iter()
+                .any(|f| matches!(f.status, Status::TimedOut(_) | Status::Degraded(_)));
+            let also = if degraded {
+                ", and the TimedOut or Degraded ones"
+            } else {
+                ""
+            };
+            return Err(CliError::new(
+                EXIT_INCOMPLETE,
+                format!("scan incomplete: no check ran (see the NotRun reasons above){also}"),
+            ));
+        }
         let has_incomplete = findings.iter().any(|f| {
             f.severity >= min_sev && matches!(f.status, Status::TimedOut(_) | Status::Degraded(_))
         });
@@ -945,13 +1022,6 @@ fn run_target(
                     "scan incomplete for checks with severity >= {}",
                     severity_text(Severity::from(threshold))
                 ),
-            ));
-        }
-        // A CI gate must not pass when nothing was scanned (target down, every check NotRun).
-        if !findings.iter().any(|f| matches!(f.status, Status::Ran)) {
-            return Err(CliError::new(
-                EXIT_INCOMPLETE,
-                "scan incomplete: no check ran (see the NotRun reasons above)".to_string(),
             ));
         }
     }
