@@ -3,6 +3,17 @@
 //! (plan, progress, prompts, hints) goes to stderr.
 #![deny(clippy::print_stdout)]
 
+/// Shadows std's `eprintln!`, which panics on a closed stderr: the report and the gate exit code must survive.
+/// Defined before the `mod` lines so it covers every module.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!("{}\n", format_args!($($arg)*)),
+        );
+    }};
+}
+
 mod baseline;
 mod config;
 mod eval;

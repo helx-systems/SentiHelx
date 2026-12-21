@@ -4645,3 +4645,26 @@ fn fail_on_above_every_selected_check_exits_1_without_requests() {
     assert_eq!(t.hits.load(Ordering::SeqCst), 0);
     assert!(!env.report().exists());
 }
+
+#[test]
+fn a_closed_stderr_keeps_the_report_and_the_gate_exit_code() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sentihelx"))
+        .current_dir(env.dir.path())
+        .args(["scan", &env.url(), "--yes", "--fail-on", "low"])
+        .env_remove("SENTIHELX_LLM_CMD")
+        .env_remove("SENTIHELX_LLM")
+        .env_remove("SENTIHELX_TARGETS")
+        .env_remove("SENTIHELX_CATALOG")
+        .env_remove("SENTIHELX_REPORT")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Closes the read end: every later write to stderr fails.
+    drop(child.stderr.take());
+    assert_eq!(child.wait().unwrap().code(), Some(4));
+    assert!(env.report().exists());
+}
