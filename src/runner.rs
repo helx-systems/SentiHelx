@@ -1165,7 +1165,7 @@ const CSRF_COOKIES: [&str; 2] = ["XSRF-TOKEN", "csrftoken"];
 
 /// Name and lower-cased attributes of a `Set-Cookie` line. Without a valid `=` the first segment is the cookie's
 /// value: the name comes out as the mask and the value never reaches the evidence.
-fn cookie_parts(line: &str) -> (Cow<'_, str>, Vec<String>) {
+fn cookie_parts(line: &str) -> (String, Vec<String>) {
     let mut parts = line.split(';');
     let name = parts
         .next()
@@ -1173,7 +1173,10 @@ fn cookie_parts(line: &str) -> (Cow<'_, str>, Vec<String>) {
         .map(|(n, _)| n.trim())
         .filter(|n| redact::is_cookie_name(n))
         .unwrap_or(redact::MASK);
-    let name = shown_value(name);
+    let name = match shown_value(name) {
+        Cow::Owned(note) => note,
+        Cow::Borrowed(name) => redact::mask_secrets(name),
+    };
     (name, parts.map(|a| a.trim().to_ascii_lowercase()).collect())
 }
 
@@ -2116,6 +2119,14 @@ mod tests {
                 "{}",
                 f.evidence
             );
+        }
+    }
+
+    #[test]
+    fn cookie_verdicts_mask_a_token_shaped_cookie_name() {
+        let line = format!("ghp_{}=1", "a".repeat(36));
+        for v in [cookie_verdict(&[&line], true), samesite_verdict(&[&line])] {
+            assert!(v.contains("'[REDACTED]'") && !v.contains("ghp_"), "{v}");
         }
     }
 
