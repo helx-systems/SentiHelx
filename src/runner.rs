@@ -803,6 +803,17 @@ impl<'a> Ctx<'a> {
         let protected = self.exec(log, &t.method, path_of(t)?, vec![])?;
         let baseline = self.exec(log, &t.method, &format!("/sentihelx-{random}"), vec![])?;
         let distinct = !baseline.is_2xx() || protected.body != baseline.body;
+        // A catch-all that changes on every request differs from any baseline: a second random path tells.
+        if protected.is_2xx() && baseline.is_2xx() && distinct {
+            let random = nonce();
+            log.probes.push(random.clone());
+            let second = self.exec(log, &t.method, &format!("/sentihelx-{random}"), vec![])?;
+            if (second.status, &second.body) != (baseline.status, &baseline.body) {
+                return Err(Stop::NotRun(
+                    "two random paths answer differently, so content that differs from them proves nothing: open the path without a session and check by hand".into(),
+                ));
+            }
+        }
         Ok(if protected.is_2xx() && distinct {
             let password = has_password_field(&protected.body);
             // The LLM sees request and response only, not the verdict.
@@ -5601,5 +5612,27 @@ path_template = \"/r/{id}\"",
             assert!(!f.authenticated);
             assert_eq!(seen.lock().unwrap().len(), 0);
         }
+    }
+
+    #[test]
+    fn runner_auth_bypass_catch_all_that_changes_per_request_is_not_run() {
+        let n = Arc::new(AtomicUsize::new(0));
+        let fx = spawn(move |_| {
+            let nonce = n.fetch_add(1, Ordering::SeqCst);
+            reply(200, &[], &format!("<script nonce=\"{nonce}\"></script>"))
+        });
+        let f = run_one(
+            "auth_bypass_baseline",
+            "GET",
+            "path = \"/admin\"",
+            &fx,
+            None,
+        );
+        let Status::NotRun(why) = &f.status else {
+            panic!("{:?}: {}", f.status, f.evidence)
+        };
+        assert!(why.contains("two random paths"), "{why}");
+        assert!(f.evidence.is_empty(), "{}", f.evidence);
+        assert_eq!(fx.hits(), 3);
     }
 }

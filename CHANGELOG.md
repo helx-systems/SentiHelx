@@ -38,6 +38,8 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 - A closed stderr no longer crashes a scan (exit 101, no report). Progress and warnings are dropped, the report is written and the exit code is the gate's.
 - The description of the MCP `scan` tool no longer says that `list_checks` returns the omitted catalog text; only `detail: "full"` does.
 
+- `auth-bypass-admin` is `not_run`, not `VULNERABLE`, when two random paths answer differently (a single-page app with a nonce or a CSRF token in every page). It costs one more GET, only when the protected path and the baseline are both 2xx.
+
 ## [0.5.0] - 2026-12-21
 
 ### Upgrading from 0.4.3
