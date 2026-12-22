@@ -10,7 +10,7 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ### Changed
 
-- Dependencies: `sha2` 0.11.3, `toml` 1.2.3. `targets.toml`, `sentihelx.toml`, the catalog and `expected.toml` are now read as TOML 1.1, so inline tables may span lines or end in a comma, strings accept `\e` and `\xHH`, and seconds are optional in times. Parse error messages changed; quoted values are still masked.
+- Dependencies: `sha2` 0.11.3, `toml` 1.2.3, `rand` 0.10.3. `targets.toml`, `sentihelx.toml`, the catalog and `expected.toml` are now read as TOML 1.1, so inline tables may span lines or end in a comma, strings accept `\e` and `\xHH`, and seconds are optional in times. Parse error messages changed; quoted values are still masked.
 
 ## [0.5.0] - 2026-12-21
 
