@@ -1024,9 +1024,9 @@ impl<'a> Ctx<'a> {
             .chain(prefix.as_deref().map(|o| ("lookalike-prefix", o)))
             .chain(suffix.as_deref().map(|o| ("lookalike-suffix", o)))
             .collect();
-        // Every reflected origin, and the method of the requests that showed it.
+        // Every reflected origin, and the method of the request that showed the suffix reflected.
         let mut found: Vec<(&str, &str)> = Vec::new();
-        let mut method = t.method.as_str();
+        let mut suffix_method = t.method.as_str();
         // What a later failure left unasked. A failure before any finding stops the check.
         let mut unanswered: Vec<String> = Vec::new();
         let own = ask(log, &t.method, &self.origin)?;
@@ -1062,7 +1062,7 @@ impl<'a> Ctx<'a> {
                     "no preflight answered with CORS headers and GET is not in allowed_methods: allow it so the response itself can be read".into(),
                 ));
             }
-            method = "GET";
+            suffix_method = "GET";
             let mut route_exists = false;
             for &(key, origin) in &foreign {
                 let r = match ask(log, "GET", origin) {
@@ -1090,6 +1090,36 @@ impl<'a> Ctx<'a> {
                 }
                 route_exists = true;
             }
+        } else if !found.is_empty()
+            && unanswered.is_empty()
+            && !t.method.eq_ignore_ascii_case("GET")
+        {
+            // A server can answer the preflight from one rule and the request itself from another: what the
+            // preflight did not reflect is asked again by GET. Not after a probe that failed (a 429).
+            let missed: Vec<_> = foreign
+                .iter()
+                .filter(|(key, _)| !found.iter().any(|(k, _)| k == key))
+                .collect();
+            if !missed.is_empty() && !config::method_allowed(self.target, "GET") {
+                log.partial(Status::NotRun("GET is not in allowed_methods".into()));
+            } else {
+                for &&(key, origin) in &missed {
+                    let r = match ask(log, "GET", origin) {
+                        Ok(r) => r,
+                        Err(stop) => {
+                            unanswered.push(format!("GET Origin {origin} ({})", stop.reason()));
+                            log.partial(stop.status());
+                            break;
+                        }
+                    };
+                    if reflects_with_credentials(&r, origin) {
+                        found.push((key, origin));
+                        if key == "lookalike-suffix" {
+                            suffix_method = "GET";
+                        }
+                    }
+                }
+            }
         }
         if found.is_empty() {
             return Ok(
@@ -1105,7 +1135,7 @@ impl<'a> Ctx<'a> {
             let rest = host.as_deref().unwrap_or_default();
             match shared_parent(rest, &port, |origin| {
                 Ok(reflects_with_credentials(
-                    &ask(log, method, origin)?,
+                    &ask(log, suffix_method, origin)?,
                     origin,
                 ))
             }) {
@@ -1118,6 +1148,10 @@ impl<'a> Ctx<'a> {
                             "every subdomain of {parent} is allowed with credentials, and no other origin tried is: that is a finding only if someone else can publish on one of them"
                         )));
                     }
+                    // Dropped as the owner's choice, not seen refused: a baseline that had it is not fixed.
+                    log.partial(Status::NotRun(format!(
+                        "every subdomain of {parent} is allowed"
+                    )));
                 }
                 Ok(None) => {}
                 // The suffix stays unconfirmed; the other reflections are facts.
@@ -1322,6 +1356,11 @@ impl<'a> Ctx<'a> {
             .credential
             .as_ref()
             .is_some_and(|c| c.type_ == config::CredentialType::Cookie);
+        // The session cookie of the credential is normally not set again, and a redirect (a login wall) sets none of
+        // the page's cookies: what was not seen is not proof that it is fixed.
+        if cookie_credential || (lines.is_empty() && r.is_redirect()) {
+            log.partial(Status::NotRun("not every cookie was seen".into()));
+        }
         if lines.is_empty() && cookie_credential {
             // The session cookie came from targets.toml: its flags were never seen being set.
             verdict +=
@@ -1336,6 +1375,14 @@ impl<'a> Ctx<'a> {
         let lines = live_cookies(&r, now);
         if lines.is_empty() {
             return Err(Stop::NotRun("no cookies set".into()));
+        }
+        let cookie_credential = self
+            .target
+            .credential
+            .as_ref()
+            .is_some_and(|c| c.type_ == config::CredentialType::Cookie);
+        if cookie_credential {
+            log.partial(Status::NotRun("not every cookie was seen".into()));
         }
         Ok(samesite_verdict(&lines, &mut log.issues))
     }
@@ -1546,6 +1593,11 @@ impl<'a> Ctx<'a> {
             }
         }
         if !hits.is_empty() {
+            if forwarded {
+                log.partial(Status::NotRun(
+                    "a parameter went on to a page that was not asked".into(),
+                ));
+            }
             let mut verdict = format!("VULNERABLE: {}", hits.join("; "));
             if let Some(why) = unanswered {
                 verdict += &format!("; incomplete probes: {why}");
@@ -4625,6 +4677,182 @@ mod tests {
         } else {
             reply(404, &[], "no")
         }
+    }
+
+    fn allowing(origin: &str) -> Option<Reply> {
+        reply(
+            200,
+            &[
+                ("Access-Control-Allow-Origin", origin),
+                ("Access-Control-Allow-Credentials", "true"),
+            ],
+            "",
+        )
+    }
+
+    /// The preflight reflects `null` only; the GET answers for itself.
+    #[test]
+    fn runner_cors_asks_by_get_what_the_preflight_did_not_reflect() {
+        let split = || {
+            spawn(|r| match r.h("origin") {
+                Some(o) if r.method == "OPTIONS" && o == "null" => allowing(o),
+                Some(o) if r.method == "GET" && o == EVIL_ORIGIN => allowing(o),
+                _ => reply(204, &[], ""),
+            })
+        };
+        let fx = split();
+        let f = run_one("cors_matrix", "OPTIONS", "path = \"/api/*\"", &fx, None);
+        assert_eq!(f.issues, ["any-origin", "null-origin"], "{}", f.evidence);
+        assert_eq!(f.partial, None);
+        // Own origin and two foreign ones by preflight, then the one it did not reflect.
+        assert_eq!(fx.hits(), 4);
+        let fx = split();
+        let mut t = target(format!("http://{}", fx.addr), None);
+        t.allowed_methods = vec!["OPTIONS".into()];
+        let cat = catalog("cors_matrix", "OPTIONS", "path = \"/api/*\"");
+        let f = run(&cat, &t, fx.addr, NOW, &mut |_| {}).remove(0);
+        assert_eq!(f.issues, ["null-origin"]);
+        assert!(
+            matches!(f.partial, Some(Status::NotRun(_))),
+            "{:?}",
+            f.partial
+        );
+        assert_eq!(fx.hits(), 3);
+        // A GET that fails keeps the preflight's finding.
+        let fx = spawn(|r| match r.h("origin") {
+            _ if r.method == "GET" => reply(429, &[], "slow"),
+            Some(o) if o == "null" => allowing(o),
+            _ => reply(204, &[], ""),
+        });
+        let f = run_one("cors_matrix", "OPTIONS", "path = \"/api/*\"", &fx, None);
+        assert_eq!(f.issues, ["null-origin"], "{}", f.evidence);
+        assert!(
+            matches!(f.partial, Some(Status::Degraded(_))),
+            "{:?}",
+            f.partial
+        );
+        assert!(
+            f.evidence.contains("incomplete probes: GET Origin"),
+            "{}",
+            f.evidence
+        );
+    }
+
+    fn cors_on_a_domain(
+        answer: impl Fn(&str, &str) -> Option<Reply> + Send + Sync + 'static,
+    ) -> Finding {
+        let fx = spawn(move |r| answer(&r.method, r.h("origin").unwrap_or("")));
+        let cat = catalog("cors_matrix", "OPTIONS", "path = \"/api/*\"");
+        let t = target(format!("http://app.example.test:{}", fx.addr.port()), None);
+        run(&cat, &t, fx.addr, NOW, &mut |_| {}).remove(0)
+    }
+
+    /// The suffix lookalike reflected by one method only: the parents are asked about with that method.
+    #[test]
+    fn runner_cors_walks_the_parents_with_the_method_that_showed_the_suffix() {
+        let f = cors_on_a_domain(|method, o| {
+            let suffix = o.contains("//evilapp.");
+            let sibling = o.contains("sentihelx.example.test") || o.contains("evilexample.test");
+            match method {
+                "OPTIONS" if o == "null" => allowing(o),
+                "GET" if suffix || sibling => allowing(o),
+                _ => reply(204, &[], ""),
+            }
+        });
+        // The own origin and four foreign ones by preflight: the walk, by GET, adds none.
+        assert_eq!(f.request.matches("OPTIONS ").count(), 5, "{}", f.request);
+        assert!(
+            f.evidence.contains("'https://evilexample.test:"),
+            "{}",
+            f.evidence
+        );
+        assert_eq!(
+            f.issues,
+            ["lookalike-suffix", "null-origin"],
+            "{}",
+            f.evidence
+        );
+    }
+
+    #[test]
+    fn runner_cors_does_not_call_a_dropped_or_unconfirmed_suffix_fixed() {
+        // Every subdomain of example.test allowed on purpose, and `null` too.
+        let own = cors_on_a_domain(|_, o| {
+            if o == "null" || o.contains(".example.test") && !o.ends_with(".evil.example") {
+                allowing(o)
+            } else {
+                reply(204, &[], "")
+            }
+        });
+        assert_eq!(own.issues, ["null-origin"], "{}", own.evidence);
+        assert!(
+            matches!(own.partial, Some(Status::NotRun(_))),
+            "{:?}",
+            own.partial
+        );
+        // The parents cannot be asked about.
+        let cut = cors_on_a_domain(|_, o| {
+            if o.starts_with("https://sentihelx.") {
+                reply(429, &[], "slow")
+            } else if o == "null" || o.contains("//evilapp.") {
+                allowing(o)
+            } else {
+                reply(204, &[], "")
+            }
+        });
+        assert_eq!(cut.status, Status::Ran, "{}", cut.evidence);
+        assert_eq!(cut.issues, ["null-origin"], "{}", cut.evidence);
+        assert!(
+            matches!(cut.partial, Some(Status::Degraded(_))),
+            "{:?}",
+            cut.partial
+        );
+    }
+
+    #[test]
+    fn cookies_that_were_not_seen_are_not_called_fixed() {
+        let flags = |status: u16, set: &'static [(&'static str, &'static str)], session: bool| {
+            let fx = spawn(move |_| reply(status, set, ""));
+            let mut t = target(format!("http://{}", fx.addr), None);
+            if session {
+                t.credential = Some(config::Credential {
+                    type_: config::CredentialType::Cookie,
+                    name: None,
+                    value: "sid=SECRET-SESSION".into(),
+                    value_env: None,
+                    expires_at: None,
+                });
+            }
+            let cat = catalog("cookie_flags", "GET", "path = \"/\"");
+            run(&cat, &t, fx.addr, NOW, &mut |_| {}).remove(0)
+        };
+        const THEME: &[(&str, &str)] = &[("Set-Cookie", "theme=1; HttpOnly")];
+        const MOVED: &[(&str, &str)] = &[("Location", "/login")];
+        let marked = |f: Finding| matches!(f.partial, Some(Status::NotRun(_)));
+        assert!(!marked(flags(200, THEME, false)));
+        assert!(!marked(flags(200, &[], false)));
+        assert!(marked(flags(200, THEME, true)));
+        assert!(marked(flags(200, &[], true)));
+        assert!(marked(flags(302, MOVED, false)));
+    }
+
+    #[test]
+    fn a_forwarded_parameter_next_to_a_hit_is_not_called_fixed() {
+        let fx = login_server(|param, value| {
+            if param == "redirect" {
+                redirect_to(&format!("/auth?redirect={value}"))
+            } else {
+                redirect_to(value)
+            }
+        });
+        let f = open_redirect(&fx);
+        assert_eq!(f.issues, ["next", "return_to"], "{}", f.evidence);
+        assert!(
+            matches!(f.partial, Some(Status::NotRun(_))),
+            "{:?}",
+            f.partial
+        );
+        assert!(!f.evidence.contains("incomplete"), "{}", f.evidence);
     }
 
     #[test]

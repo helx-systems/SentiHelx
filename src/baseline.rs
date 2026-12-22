@@ -16,7 +16,7 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::config::{id_has_invalid_shape, MAX_ID_BYTES};
-use crate::redact::{mask_id, redact_urls, strip_ansi};
+use crate::redact::{mask_id, mask_secrets, redact_urls, strip_ansi};
 use crate::report::{is_vulnerable_ran, REPORT_SCHEMA};
 use crate::types::{Finding, Status};
 
@@ -127,6 +127,8 @@ fn is_issue_key(key: &str) -> bool {
         && hash.is_none_or(|h| {
             h.len() == 12 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         })
+        // Keys reach the new report: nothing shaped like a secret is one.
+        && mask_secrets(key) == key
 }
 
 /// The sorted keys of an `issues` value, or `None` if it is not a list of them.
@@ -955,6 +957,37 @@ mod tests {
                     "{msg}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn parse_rejects_a_secret_shaped_key_and_no_real_one() {
+        let with = |key: &str| {
+            parse(&report(
+                "",
+                &format!(
+                    r#"[{{"test_id":"a","status":"ran","vulnerable":true,"issues":["{key}"]}}]"#
+                ),
+            ))
+        };
+        let token = format!("ghp_{}", "a".repeat(36));
+        let msg = with(&token).unwrap_err().to_string();
+        assert!(
+            msg.contains("issues is not a list") && !msg.contains("ghp_"),
+            "{msg}"
+        );
+        let fixed = "missing unrestricted inline inline-attr eval any-source any-origin null-origin \
+            lookalike-prefix lookalike-suffix reachable cross-read nosniff referrer-policy framing \
+            hsts-missing hsts-weak server-version x-powered-by-version /.git/HEAD /.git/config /.env \
+            /.DS_Store /backup.zip /actuator/env /openapi.json /swagger.json /api-docs /metrics \
+            /server-status TRACE TRACK PUT DELETE trace-echo next redirect return_to";
+        let hashed = ["no-httponly", "no-secure", "none-insecure", "invalid"]
+            .map(|k| format!("{k}:34b36454cab2"));
+        for key in fixed
+            .split_whitespace()
+            .chain(hashed.iter().map(String::as_str))
+        {
+            assert!(with(key).is_ok(), "{key}");
         }
     }
 

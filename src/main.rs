@@ -1079,12 +1079,12 @@ fn run_target(
                 format!("scan incomplete: no check ran (see the NotRun reasons above){also}"),
             ));
         }
-        // A persisting finding is excused, but not the probes it could not send: a new problem may be behind them.
+        // A finding may be excused (by the baseline or `--trust-llm-fp`), but not the probes its check could not send:
+        // a new problem may be behind them.
         let has_incomplete = findings.iter().any(|f| {
-            f.severity >= min_sev && matches!(f.status, Status::TimedOut(_) | Status::Degraded(_))
-        }) || persisting
-            .iter()
-            .any(|f| matches!(f.partial, Some(Status::TimedOut(_) | Status::Degraded(_))));
+            let cut = |s: &Status| matches!(s, Status::TimedOut(_) | Status::Degraded(_));
+            f.severity >= min_sev && (cut(&f.status) || f.partial.as_ref().is_some_and(cut))
+        });
         if has_incomplete {
             return Err(CliError::new(
                 EXIT_INCOMPLETE,

@@ -156,5 +156,5 @@ The `.sha256` comes from the same release as the archive, so it detects a broken
 | Exit | Meaning |
 |---|---|
 | 4 | A finding at or above `--fail-on` that is not in the baseline. |
-| 5 | The scan is incomplete: a check at or above the threshold timed out or is `degraded`, a finding the baseline excuses left probes without an answer, or no check ran. Look for a down staging, an expired token, a certificate from an internal CA (`ca_file`) or a slow start (`--timeout`). |
+| 5 | The scan is incomplete: a check at or above the threshold timed out or is `degraded`, a check left probes without an answer after finding something (even if the baseline or `--trust-llm-fp` excuses the finding), or no check ran. Look for a down staging, an expired token, a certificate from an internal CA (`ca_file`) or a slow start (`--timeout`). |
 | 1 | Configuration, before any request: for example `SENTIHELX_CRED_STAGING` is not set, which is what happens on a branch that cannot read a protected secret. |

@@ -115,7 +115,7 @@ The report holds no raw request or response. `verdict`, `status_reason` and `rat
 | `methods-trace-enabled` | `trace-echo` |
 | `open-redirect-param` | `next`, `redirect`, `return_to` |
 
-`<h>` is the first 12 hex digits of the SHA-256 of the cookie name as the report shows it; the verdict prints it next to the name (`'sid' [34b36454cab2]`). Names that are masked share the hash of `[REDACTED]`. It is an identifier, not a secret. A cookie with a random name (`ASPSESSIONID...`) gets a new key on every run.
+`<h>` is the first 12 hex digits of the SHA-256 of the cookie name as the report shows it; the verdict prints it next to the name (`'sid' [34b36454cab2]`). Names that are masked share the hash of `[REDACTED]`, so a second masked cookie with the same problem adds no key and does not fail the gate (names with brackets, common in PHP, are masked). It is an identifier, not a secret. A cookie with a random name (`ASPSESSIONID...`) gets a new key on every run.
 
 When a probe of `cors-reflected-credentials` or `open-redirect-param` fails after something was already found, the finding keeps it and the verdict ends with `; incomplete probes: ...`.
 

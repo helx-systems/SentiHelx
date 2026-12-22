@@ -2632,6 +2632,32 @@ fn a_known_problem_that_could_not_be_probed_is_not_fixed_and_the_run_is_incomple
 }
 
 #[test]
+fn a_dismissed_finding_with_unanswered_probes_still_makes_the_run_incomplete() {
+    let (t, flags, _) = keys_server();
+    let env = Env::new(t.port, false);
+    flags.store(ANY_ORIGIN, Ordering::SeqCst);
+    let base = keys_base(&env, "cors", "base.json");
+    flags.store(ANY_ORIGIN | NULL_429, Ordering::SeqCst);
+    let llm = env.cmd_printing(
+        r#"{"verdicts":[{"finding_id":"cors-reflected-credentials#1","label":"likely_fp","rationale":"x"}]}"#,
+    );
+    let mut args = vec![
+        "--only",
+        "cors",
+        "--fail-on",
+        "low",
+        "--trust-llm-fp",
+        "--llm-cmd",
+        &llm,
+    ];
+    let o = bl_scan(&env, "json", "now.json", &args);
+    assert_eq!(code(&o), 5, "{}", err(&o));
+    args.extend(["--baseline", base.to_str().unwrap()]);
+    let o = bl_scan(&env, "json", "now.json", &args);
+    assert_eq!(code(&o), 5, "{}", err(&o));
+}
+
+#[test]
 fn what_a_check_stopped_judging_is_not_fixed() {
     let (t, _, root) = keys_server();
     let env = Env::new(t.port, false);
@@ -2648,7 +2674,14 @@ fn what_a_check_stopped_judging_is_not_fixed() {
         "Server: nginx/1.18.0\r\nContent-Security-Policy: script-src 'unsafe-inline'; style-src 'unsafe-inline'\r\n",
     );
     let weak_csp = keys_base(&env, "headers", "weak.json");
-    let (_, v) = keys_scan(&env, "headers", &without_csp);
+    let (o, v) = keys_scan(&env, "headers", &without_csp);
+    // The style check had nothing to judge without a CSP: its inline styles are new.
+    assert_eq!(code(&o), 4, "{}", err(&o));
+    assert_entry(
+        &v,
+        style,
+        serde_json::json!({"class": "new", "new": ["inline"]}),
+    );
     assert_eq!(bl_entry(&v, script)["class"], "persisting", "{v}");
     assert_eq!(
         bl_entry(&v, script)["fixed"],
