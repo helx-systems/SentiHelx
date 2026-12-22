@@ -129,7 +129,7 @@ Complete GitHub Actions and GitLab CI workflows are in [docs/ci.md](docs/ci.md).
 
 The repository is also an action. It downloads one release for the runner (Linux x86_64, macOS, Windows x86_64), checks its SHA-256 (and, from 0.5.1 on, its build attestation), scans one URL and writes the result to the job summary.
 
-First commit a targets file that lists that URL with `owner = true`, and review changes to it like code. The action never creates it: authorizing a target is a person's decision. Leave credentials out of a committed file: `value_env` reads them from the environment ([docs/ci.md](docs/ci.md)).
+First commit a targets file that lists that URL with `owner = true`, and review changes to it like code. The action never creates it: authorizing a target is a person's decision. Leave credentials out of a committed file: from 0.6.0 on, `value_env` reads them from the environment ([docs/ci.md](docs/ci.md)).
 
 ```toml
 # .github/sentihelx-targets.toml
@@ -251,7 +251,7 @@ Intervals are Clopper-Pearson. With 20 cases they overlap almost entirely, so th
 - CSP analysis is best effort. `Content-Security-Policy-Report-Only` and `style-src-attr` are not evaluated.
 - Redirects are never followed. The check evaluates the 3xx answer. The two CSP checks and the page headers of `headers-security-basic` (nosniff, Referrer-Policy, framing) are `not_run` on a 3xx, since a browser renders no page from it; HSTS and the version banner are still read. Point `[target.paths]` at the page the redirect lands on. `open-redirect-param` therefore does not see a redirect that follows a login by POST, and with no 3xx on `/login` (a single-page app, a WAF's 403, a 404) it is `not_run`, never `OK`. Set another path with `[target.paths]`.
 - `methods-trace-enabled` is `OK` only on a 405 or 501. A 403, a 404 or a 200 without the echo cannot tell whether TRACE is on, so it is `not_run`.
-- Each request is cut at about 5 seconds, body included (10 at worst; `scan --timeout` raises it to at most 60), and reads at most 1 MiB of the body.
+- Each request is cut at about 5 seconds, body included, and at twice that at worst (`scan --timeout` sets another limit, up to 60 seconds). It reads at most 1 MiB of the body.
 - Several targets run one after another, never in parallel.
 - `--baseline` matches checks by id. A renamed check shows as new.
 - SARIF uploads to GitHub Code Scanning (checked in CI on every pull request), but an alert's location shows as `.`: Code Scanning has no place for a URL. See [SARIF](docs/report-schema.md#sarif).

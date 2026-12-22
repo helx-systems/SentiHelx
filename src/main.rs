@@ -856,7 +856,15 @@ fn run_batch(
                     .collect();
                 eprintln!("  {url}  {}  exit {code}{why}", files.join(", "));
             }
-            Some((code, why)) => eprintln!("  {url}  no report  exit {code}: {}", strip_ansi(why)),
+            Some((code, why)) => {
+                // With several formats, those before the one that failed are written.
+                let state = if p.reports.len() > 1 {
+                    "reports incomplete"
+                } else {
+                    "no report"
+                };
+                eprintln!("  {url}  {state}  exit {code}: {}", strip_ansi(why));
+            }
             None => eprintln!("  {url}  not run"),
         }
     }

@@ -2599,6 +2599,7 @@ mod tests {
             type_: config::CredentialType::Cookie,
             name: None,
             value: "sid=s%3AFAKEVALUE%2Fx%2By".into(),
+            value_env: None,
             expires_at: None,
         });
         let f = run(

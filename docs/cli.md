@@ -181,7 +181,7 @@ The evidence comes from the target, so treat it as untrusted text. Backends:
 | Backend | How | Notes |
 |---|---|---|
 | Preset | `--llm claude` runs `claude -p --tools ""`. `--llm ollama:<model>` runs `ollama run <model>`. | Text-only, no tools. The model name accepts `A-Z a-z 0-9 . _ : / -` and cannot start with `-`. |
-| Command | `--llm-cmd "<command>"` | Your command may have tools, so SentiHelx prints a warning. Use it only for CLIs you have set to text-only mode. The command runs without `SENTIHELX_LLM_KEY` in its environment. On Windows a bare name is looked up on `PATH`, not in the current directory. |
+| Command | `--llm-cmd "<command>"` | Your command may have tools, so SentiHelx prints a warning. Use it only for CLIs you have set to text-only mode. The command runs without `SENTIHELX_LLM_KEY` or any `SENTIHELX_CRED_*` in its environment. On Windows a bare name is looked up on `PATH`, not in the current directory. |
 | HTTP | `--llm-url <url> --llm-model <name>` | OpenAI-compatible chat completions. Put an optional key in `SENTIHELX_LLM_KEY`; it goes out as a Bearer token. With a key, `http://` is accepted only for `127.0.0.1`, `::1` and `localhost`. |
 
 `--llm claude` sends the evidence to Claude through the Claude Code CLI. `--llm ollama:<model>` stays on your machine if Ollama does.
@@ -342,7 +342,7 @@ expires_at = "2099-12-31T00:00:00Z"   # optional, RFC 3339
 |---|---|
 | `type` | `bearer` (sent as `Authorization: Bearer <value>`), `cookie` (`value` is the `Cookie` header, such as `sid=abc; theme=dark`) or `header` (sent as `<name>: <value>`). |
 | `name` | Required with `header`, forbidden with the other two types. An HTTP header name. These are rejected because the HTTP layer or the checks set them: `Cookie` (use `type = "cookie"`), `Host`, `Origin`, `Content-Length`, `Transfer-Encoding`, `Connection`, `TE`, `Upgrade`, `Expect`, `Keep-Alive`, `Trailer`, `Proxy-Authorization`, `Accept-Encoding` and any `Access-Control-*`. `Authorization` is allowed, for Basic and other schemes. |
-| `value` or `value_env` | The credential, 8 to 4096 printable ASCII characters. Set exactly one: `value` writes it in the file, `value_env` names the environment variable it is read from. See [Credentials from the environment](#credentials-from-the-environment). |
+| `value` or `value_env` | The credential, 8 to 4096 printable ASCII characters with no space at either end. Set exactly one: `value` writes it in the file, `value_env` names the environment variable it is read from. See [Credentials from the environment](#credentials-from-the-environment). |
 | `expires_at` | Optional, RFC 3339. |
 
 A bad value, a wrong `name` or an unknown key aborts the load with exit 1. No message repeats the `value` or the `name`.

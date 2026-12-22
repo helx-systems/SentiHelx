@@ -74,13 +74,15 @@ const BEARER_ENV: &str =
 
 #[test]
 fn value_env_credential_is_sent_masked_and_named_in_the_plan() {
-    // The target echoes the request, so an unmasked value would reach the report.
+    // The target echoes the value in a header, which only the Markdown report shows.
     let server = serve(|req| http("200 OK", &format!("X-Echo: {SECRET}\r\n"), req));
     let url = url_of(&server);
     let dir = project(&url, BEARER_ENV);
-    let out = scan_json(
+    let out = run(
         dir.path(),
-        &url,
+        &[
+            "scan", &url, "--yes", "--only", "headers", "--format", "md", "--report", "-",
+        ],
         &[("SENTIHELX_CRED_STAGING", SECRET.as_ref())],
     );
     let err = stderr(&out);
@@ -91,6 +93,7 @@ fn value_env_credential_is_sent_masked_and_named_in_the_plan() {
         "{sent}"
     );
     let report = String::from_utf8_lossy(&out.stdout);
+    assert!(report.to_lowercase().contains("x-echo"), "{report}");
     assert!(!report.contains(SECRET), "{report}");
     assert!(!err.contains(SECRET), "{err}");
     assert!(
@@ -230,11 +233,84 @@ fn value_env_gets_the_same_validation_as_value() {
         "value must be printable ASCII",
         "line-two",
     );
+    // The target would echo it without the space, and the mask would not match.
+    refused(
+        BEARER_ENV,
+        &[("SENTIHELX_CRED_STAGING", "env-TOKEN-5e1f9a ".as_ref())],
+        "value must not start or end with a space",
+        "env-TOKEN",
+    );
+}
+
+#[test]
+fn identity_values_that_would_escape_the_mask_or_break_the_header_are_refused() {
+    let identities = |a: &str| {
+        format!(
+            "[target.auth.identity_a]\ntype = \"bearer\"\n{a}\nresource_id = \"1\"\n\
+             [target.auth.identity_b]\ntype = \"bearer\"\nvalue = \"bravo\"\nresource_id = \"2\"\n"
+        )
+    };
+    for bad in [
+        "alpha-TOKEN ",
+        " alpha-TOKEN",
+        "alpha-TOKEN\n",
+        "alpha\tTOKEN",
+    ] {
+        refused(
+            &identities("value_env = \"SENTIHELX_CRED_A\""),
+            &[("SENTIHELX_CRED_A", bad.as_ref())],
+            "identity_a: value has a space at either end",
+            "TOKEN",
+        );
+    }
+    refused(
+        &identities("value = \"alpha-TOKEN \""),
+        &[],
+        "identity_a: value has a space at either end",
+        "TOKEN",
+    );
+}
+
+#[test]
+fn an_llm_command_never_receives_the_credential_variables() {
+    let server = ok_server();
+    let url = url_of(&server);
+    let dir = project(&url, BEARER_ENV);
+    let cmd = if cfg!(windows) {
+        "set > seen.txt"
+    } else {
+        "env > seen.txt"
+    };
+    let out = run(
+        dir.path(),
+        &["scan", &url, "--yes", "--only", "headers", "--llm-cmd", cmd],
+        &[
+            ("SENTIHELX_CRED_STAGING", SECRET.as_ref()),
+            ("SENTIHELX_CRED_OTHER", "other-TOKEN-1".as_ref()),
+            ("KEPT_VARIABLE", "kept".as_ref()),
+        ],
+    );
+    let seen = std::fs::read_to_string(dir.path().join("seen.txt"))
+        .unwrap_or_else(|e| panic!("{e}: {}", stderr(&out)));
+    assert!(seen.contains("KEPT_VARIABLE=kept"), "{seen}");
+    assert!(!seen.contains("SENTIHELX_CRED_"), "{seen}");
+    assert!(!seen.contains(SECRET), "{seen}");
 }
 
 #[test]
 fn value_env_identities_are_sent_masked_and_named_in_the_plan() {
-    let server = serve(|req| http("200 OK", "", req));
+    // Any signed-in user reads any resource, so the report carries the answers, and each one echoes both tokens in
+    // a header.
+    let server = serve(|req| {
+        if !req.to_lowercase().contains("authorization: bearer") {
+            return http("401 Unauthorized", "", "sign in");
+        }
+        http(
+            "200 OK",
+            "X-Echo: alpha-TOKEN-91ab33 bravo-TOKEN-77cd10\r\n",
+            req.lines().next().unwrap_or(""),
+        )
+    });
     let url = url_of(&server);
     let dir = project(
         &url,
@@ -244,7 +320,7 @@ fn value_env_identities_are_sent_masked_and_named_in_the_plan() {
     let out = run(
         dir.path(),
         &[
-            "scan", &url, "--yes", "--only", "idor", "--format", "json", "--report", "-",
+            "scan", &url, "--yes", "--only", "idor", "--format", "md", "--report", "-",
         ],
         &[
             ("SENTIHELX_CRED_A", "alpha-TOKEN-91ab33".as_ref()),
@@ -256,7 +332,9 @@ fn value_env_identities_are_sent_masked_and_named_in_the_plan() {
     let sent = server.seen.lock().unwrap().join("\n");
     assert!(sent.contains("bravo-TOKEN-77cd10"), "{sent}");
     let report = String::from_utf8_lossy(&out.stdout);
+    assert!(report.to_lowercase().contains("x-echo"), "{report}");
     assert!(!report.contains("bravo-TOKEN-77cd10"), "{report}");
+    assert!(!report.contains("alpha-TOKEN-91ab33"), "{report}");
     assert!(
         err.contains(&format!(
             "identity_b value: read from the environment variable SENTIHELX_CRED_B, sent to {url}"
@@ -414,6 +492,8 @@ fn ca_file_is_trusted_only_for_its_own_target() {
 
 #[test]
 fn a_bad_ca_file_stops_before_any_request() {
+    // A second CA after the limit would be ignored without a word.
+    let too_big = format!("{CA}{}{OTHER_CA}", "#\n".repeat(512 * 1024));
     let bad_block =
         "-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydGlmaWNhdGU=\n-----END CERTIFICATE-----\n";
     for (content, message) in [
@@ -428,6 +508,7 @@ fn a_bad_ca_file_stops_before_any_request() {
             Some(bad_block),
             "ca_file: ca.pem is not a valid certificate",
         ),
+        (Some(&too_big), "ca_file: ca.pem is larger than 1 MiB"),
     ] {
         let server = ok_server();
         let url = url_of(&server);
@@ -437,10 +518,23 @@ fn a_bad_ca_file_stops_before_any_request() {
         }
         let out = scan_json(dir.path(), &url, &[]);
         let err = stderr(&out);
-        assert_eq!(out.status.code(), Some(1), "{content:?}: {err}");
-        assert!(err.contains(message), "{content:?}: {err}");
+        assert_eq!(out.status.code(), Some(1), "{message}: {err}");
+        assert!(err.contains(message), "{message}: {err}");
         assert_eq!(server.hits.load(Ordering::SeqCst), 0);
     }
+    refused(
+        "ca_file = \".\"\n",
+        &[],
+        "ca_file: . is not a file",
+        "cannot read",
+    );
+    #[cfg(windows)]
+    refused(
+        "ca_file = \"CON\"\n",
+        &[],
+        "ca_file: CON is not a file",
+        "cannot read",
+    );
     // Absolute paths are refused: the file is named from targets.toml, not from the machine it runs on.
     refused(
         "ca_file = \"/etc/ssl/ca.pem\"\n",

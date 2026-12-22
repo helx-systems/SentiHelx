@@ -120,7 +120,7 @@ fn no_value() -> String {
 
 /// `value_env` may only name these. Without the prefix, the `targets.toml` of a cloned repository could send any
 /// variable of the environment (a cloud key, the LLM key) to a server that the same file declares.
-const VALUE_ENV_PREFIX: &str = "SENTIHELX_CRED_";
+pub const VALUE_ENV_PREFIX: &str = "SENTIHELX_CRED_";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -936,6 +936,9 @@ pub fn load_targets(src: &str) -> Result<Targets, ConfigError> {
                 ("identity_b", &auth.identity_b),
             ] {
                 check_value_source(&t.url, identity, &id.value, id.value_env.as_deref())?;
+                if id.value_env.is_none() {
+                    validate_identity_value(&t.url, identity, &id.value)?;
+                }
                 if let Some(detail) = resource_id_error(&id.resource_id) {
                     return Err(ConfigError::InvalidResourceId {
                         url: t.url.clone(),
@@ -1041,7 +1044,24 @@ fn validate_credential_value(url: &str, value: &str) -> Result<(), ConfigError> 
             "value must be printable ASCII (no CR, LF, tab, control or non-ASCII characters)",
         ));
     }
+    // A server trims the header, so what it echoes would not match the value to mask.
+    if value.trim() != value {
+        return Err(invalid("value must not start or end with a space"));
+    }
     Ok(())
+}
+
+/// Same reasons as in `validate_credential_value`: the header must parse, and an echo must match what is masked.
+fn validate_identity_value(url: &str, field: &'static str, value: &str) -> Result<(), ConfigError> {
+    if value.trim() == value && !value.chars().any(char::is_control) {
+        return Ok(());
+    }
+    Err(ConfigError::Source {
+        url: url.to_owned(),
+        field,
+        detail: "value has a space at either end, or a control character such as a line break"
+            .into(),
+    })
 }
 
 /// Exactly one of `value` and `value_env`, the latter a name with the credential prefix. The name is not
@@ -1120,10 +1140,23 @@ fn read_ca_file(url: &str, dir: &Path, path: &str) -> Result<CaFile, ConfigError
             "must be a path relative to the directory of targets.toml".into(),
         ));
     }
+    let cannot_read = |e: std::io::Error| invalid(format!("cannot read {path}: {}", e.kind()));
+    let file = dir.join(path);
+    // Before opening it: a device or a pipe would wait for input.
+    let device = cfg!(windows)
+        && Path::new(path)
+            .file_name()
+            .is_some_and(|name| crate::settings::is_device_name(&name.to_string_lossy()));
+    if device || !std::fs::metadata(&file).map_err(cannot_read)?.is_file() {
+        return Err(invalid(format!("{path} is not a file")));
+    }
     let mut pem = Vec::new();
-    std::fs::File::open(dir.join(path))
-        .and_then(|f| f.take(MAX_CA_FILE_BYTES).read_to_end(&mut pem))
-        .map_err(|e| invalid(format!("cannot read {path}: {}", e.kind())))?;
+    std::fs::File::open(&file)
+        .and_then(|f| f.take(MAX_CA_FILE_BYTES + 1).read_to_end(&mut pem))
+        .map_err(cannot_read)?;
+    if pem.len() as u64 > MAX_CA_FILE_BYTES {
+        return Err(invalid(format!("{path} is larger than 1 MiB")));
+    }
     let bad = || invalid(format!("{path} is not a valid certificate"));
     let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| bad())?;
     if certs.is_empty() {
@@ -1180,6 +1213,7 @@ pub fn load_allowlist(
             ] {
                 if let Some(name) = &id.value_env {
                     id.value = read_value_env(&t.url, field, name, env)?;
+                    validate_identity_value(&t.url, field, &id.value)?;
                 }
             }
         }

@@ -9,10 +9,11 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 - Verdicts change in both directions, so a CI job that uses `--fail-on` can turn red or green without a change in your app. Read the entries below for the checks you gate on.
 - With the default path `/api/*`, `cors-reflected-credentials` is `not_run` on an app that answers no CORS headers there and has no such route. It used to say `OK` without having seen an API route.
 - A full scan sends about 30 requests instead of 25.
+- A credential or identity `value` with a space at either end, or an identity `value` with a control character, exits 1. The target could echo it without the space, and the report would then show it unmasked.
 
 ### Added
 
-- `value_env` in `[target.credential]` and in the `[target.auth]` identities reads the credential from an environment variable, so `targets.toml` can be committed without secrets. It only accepts names that start with `SENTIHELX_CRED_`, and the plan says which variable is sent to which URL. It works in `scan` and `mcp`.
+- `value_env` in `[target.credential]` and in the `[target.auth]` identities reads the credential from an environment variable, so `targets.toml` can be committed without secrets. It only accepts names that start with `SENTIHELX_CRED_`, and the plan says which variable is sent to which URL. An LLM command never gets these variables. It works in `scan` and `mcp`.
 - `ca_file` per target: a PEM bundle of certificate authorities added to the built-in roots, for that target only, so a staging signed by an internal CA can be scanned. Verification stays on. The certificates are part of the fingerprint.
 - `scan --timeout <seconds>` (1 to 60, default 5) sets how long each request waits, for a staging that answers slowly.
 - `scan --format json,sarif` writes several report formats from one scan, one file each under the default names; `--report` is for a single format.
