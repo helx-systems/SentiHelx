@@ -126,7 +126,7 @@ Findings of a check that sent the credential carry `"authenticated": true`, and 
 
 The default profile is `quick`, which differs from the command line (`full`). To run the IDOR check, pass `profile: "full"`, `only: ["idor"]` or `checks: ["idor-second-identity"]`, and make sure `list_targets` shows `has_auth: true`. To re-run one check after a fix, pass its id in `checks`.
 
-A scan sends about 25 requests and each one times out after 5 seconds. Against the demo target, with `GET` and `OPTIONS` allowed and no identities, that was 20 requests for `quick` and 24 for `full`.
+A scan sends about 30 requests and each one is cut at about 5 seconds (`exposed-files` as a whole after about 30). Against the demo target, with `GET` and `OPTIONS` allowed and no identities, that was 22 requests for `quick` and 26 for `full`, and 31 for `full` against its `--fixed` mode, where every redirect probe is sent.
 
 ## Rules the server enforces
 

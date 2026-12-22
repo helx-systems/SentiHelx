@@ -182,8 +182,8 @@ Intervals are Clopper-Pearson. With 20 cases they overlap almost entirely, so th
 |---|---|---|---|
 | `headers-csp-script-unsafe` | headers | medium | No CSP, or `script-src` or `default-src` allows `'unsafe-inline'` or `'unsafe-eval'`, or scripts may come from anywhere (`*`, `https:`, `data:`) |
 | `headers-csp-style-unsafe` | headers | low | `style-src` or `default-src` allows `'unsafe-inline'` |
-| `cors-reflected-credentials` | cors | high | A foreign or `null` origin is reflected together with `Access-Control-Allow-Credentials: true` |
-| `auth-bypass-admin` | auth | critical | `/admin` answers 2xx with different content than a random nonexistent path |
+| `cors-reflected-credentials` | cors | high | A foreign, `null` or lookalike origin is reflected together with `Access-Control-Allow-Credentials: true` |
+| `auth-bypass-admin` | auth | critical | `/admin` answers 2xx with different content than a random nonexistent path next to it |
 | `idor-second-identity` | idor | critical | A second identity gets the same body as the first on the first one's resource. Needs two identities in `targets.toml` |
 | `cookies-flags` | cookies | medium | A cookie without `HttpOnly`, or on https without `Secure` |
 | `cookies-samesite` | cookies | low | `SameSite=None` without `Secure` (on http too), or a `SameSite` value other than `Strict`, `Lax` or `None`. A cookie with no `SameSite` is listed, not flagged |
@@ -195,7 +195,7 @@ Intervals are Clopper-Pearson. With 20 cases they overlap almost entirely, so th
 
 ## Known limits
 
-- Twelve low-impact checks: a few GET and OPTIONS requests each, one TRACE if you allow it, and up to six GETs to probe a redirect. No exploitation or fuzzing, and PUT, DELETE and PATCH are never sent, whatever `allowed_methods` says. They look at what the server sends back; they do not test your application logic. A clean run covers only what each check probes.
+- Twelve low-impact checks: a few GET and OPTIONS requests each (five CORS preflights, eleven paths and a baseline for exposed files), one TRACE if you allow it, and up to six GETs to probe a redirect: about 30 requests for a full scan. No exploitation or fuzzing, and PUT, DELETE and PATCH are never sent, whatever `allowed_methods` says. They look at what the server sends back; they do not test your application logic. A clean run covers only what each check probes.
 - Reports never hold a response body. They mask common secret shapes in headers and URLs, but not every one: an opaque token with no recognizable prefix or loose hex or base64 passes through. Read a report before you share it.
 - `cookies-flags` cannot judge `Secure` on an `http://` target and skips it (`cookies-samesite` does flag `SameSite=None` without `Secure` on http). It exempts `XSRF-TOKEN` and `csrftoken` from `HttpOnly`, and no other cookie.
 - `auth-bypass-admin` cannot tell a login page from an admin page. It flags any 2xx that differs from the random path, says when the body has a password field, and asks to verify by hand.
