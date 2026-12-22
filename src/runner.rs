@@ -667,6 +667,16 @@ impl<'a> Ctx<'a> {
         Ok(resp)
     }
 
+    /// Whether `r` redirects to another origin, which the scan is not allowed to follow.
+    fn leaves_origin(&self, r: &Resp) -> bool {
+        r.is_redirect()
+            && r.header("location").is_some_and(|location| {
+                Url::parse(&self.origin)
+                    .and_then(|base| base.join(location))
+                    .is_ok_and(|to| to.origin().ascii_serialization() != self.origin)
+            })
+    }
+
     /// A 401 or a 500 that a second, unrelated page answers too is the whole site's answer (an access wall, a
     /// broken deploy): the check cannot see the app. `path` is the one that answered `status`.
     fn site_wide(
@@ -807,6 +817,7 @@ impl<'a> Ctx<'a> {
         let mut found = None;
         let mut preflight_cors = false;
         let mut preflight_status = 0;
+        let mut preflight_left = false;
         // Lookalikes of the own origin: what an `endsWith(host)` or `startsWith(origin)` allowlist lets in.
         let host = self.origin.split_once("://").map_or("", |(_, host)| host);
         let suffix = format!("https://evil{host}");
@@ -825,11 +836,15 @@ impl<'a> Ctx<'a> {
             let r = self.exec(log, &t.method, path, headers)?;
             preflight_cors |= r.header("access-control-allow-origin").is_some();
             preflight_status = r.status;
+            preflight_left = self.leaves_origin(&r);
             if origin != self.origin && reflects_with_credentials(&r, origin) && found.is_none() {
                 found = Some(origin.to_string());
             }
         }
         if found.is_none() {
+            if preflight_left {
+                return Err(off_origin_not_run(path, preflight_status));
+            }
             // With an Origin, like every request of this check, so no other header takes its name.
             let origin = vec![("Origin".into(), self.origin.clone())];
             self.site_wide(log, path, preflight_status, origin)?;
@@ -864,6 +879,9 @@ impl<'a> Ctx<'a> {
         let random = nonce();
         log.probes.push(random.clone());
         let protected = self.exec(log, &t.method, path_of(t)?, vec![])?;
+        if self.leaves_origin(&protected) {
+            return Err(off_origin_not_run(path_of(t)?, protected.status));
+        }
         let baseline = self.exec(log, &t.method, &format!("/sentihelx-{random}"), vec![])?;
         if protected.status == baseline.status {
             self.site_wide(log, path_of(t)?, protected.status, vec![])?;
@@ -975,6 +993,9 @@ impl<'a> Ctx<'a> {
         let lines: Vec<&str> = r.headers_named("set-cookie").collect();
         // Cookies that an error page does set are facts; their absence says nothing about the app.
         if lines.is_empty() {
+            if self.leaves_origin(&r) {
+                return Err(off_origin_not_run(path_of(t)?, r.status));
+            }
             self.site_wide(log, path_of(t)?, r.status, vec![])?;
         }
         let mut verdict = cookie_verdict(&lines, self.origin.starts_with("https://"));
@@ -1165,13 +1186,17 @@ impl<'a> Ctx<'a> {
                 locations.next(),
                 locations.next(),
             ) {
-                redirects += 1;
                 if lands_on(&self.origin, location, &host) {
                     return Ok(format!(
                         "VULNERABLE: ?{param}= with {kind} redirects ({}) to the host it was given",
                         r.status
                     ));
                 }
+                // The same route on another origin is the site moving (apex to www, http to https): it says
+                // nothing about what that route does with the parameter.
+                let moved = self.leaves_origin(&r)
+                    && Url::parse(location).is_ok_and(|to| to.path() == path);
+                redirects += u32::from(!moved);
             }
         }
         if redirects == 0 {
@@ -1248,6 +1273,9 @@ impl<'a> Ctx<'a> {
         }
         if found.is_empty() {
             let asked = format!("{base}/sentihelx-{random}");
+            if self.leaves_origin(&baseline) {
+                return Err(off_origin_not_run(&format!("{base}/"), baseline.status));
+            }
             self.site_wide(log, &asked, baseline.status, vec![])?;
         }
         Ok(if found.is_empty() {
@@ -1583,6 +1611,12 @@ fn has_env_line(body: &str) -> bool {
 }
 
 /// Random 16-character suffix for paths that must not exist on the target.
+fn off_origin_not_run(path: &str, status: u16) -> Stop {
+    Stop::NotRun(format!(
+        "{path} redirects ({status}) to another origin, which the scan does not follow: list the origin it lands on in targets.toml and scan that one"
+    ))
+}
+
 fn redirect_not_run(path: &str, status: u16) -> Stop {
     Stop::NotRun(format!(
         "{path} answered a redirect ({status}): point [target.paths] at the page it lands on"
@@ -6003,5 +6037,41 @@ path_template = \"/r/{id}\"",
             None,
         );
         assert!(f.evidence.starts_with("VULNERABLE"), "{:?}", f.status);
+    }
+
+    #[test]
+    fn runner_a_redirect_to_another_origin_is_not_run() {
+        let fx = spawn(|r| {
+            let to = format!("https://www.example.test{}", r.path);
+            reply(301, &[("Location", &to)], "")
+        });
+        for (check, method, path) in SITE_CHECKS
+            .into_iter()
+            .chain([("cors_matrix", "OPTIONS", "path = \"/api/*\"")])
+            .chain([("open_redirect_param", "GET", "path = \"/login\"")])
+        {
+            let f = run_one(check, method, path, &fx, None);
+            assert!(
+                matches!(f.status, Status::NotRun(_)),
+                "{check}: {:?} {}",
+                f.status,
+                f.evidence
+            );
+        }
+    }
+
+    #[test]
+    fn runner_a_local_redirect_to_login_is_still_ok() {
+        let fx = spawn(|r| match r.path.as_str() {
+            "/login" => reply(200, &[], "sign in"),
+            _ => reply(302, &[("Location", "/login")], ""),
+        });
+        for (check, path) in [
+            ("auth_bypass_baseline", "path = \"/admin\""),
+            ("exposed_files", "path = \"/\""),
+        ] {
+            let f = run_one(check, "GET", path, &fx, None);
+            assert!(f.evidence.starts_with("OK"), "{check}: {:?}", f.status);
+        }
     }
 }
