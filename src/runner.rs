@@ -1627,6 +1627,10 @@ fn json_has_key(body: &str, key: &str) -> bool {
 
 /// Any `KEY=...` line with a valid identifier (allows `export`).
 fn has_env_line(body: &str) -> bool {
+    // HTML with one attribute per line (Prettier) reads as `name=value` lines.
+    if body.trim_start().starts_with('<') {
+        return false;
+    }
     body.lines().any(|l| {
         let l = l.trim_start();
         let l = l.strip_prefix("export ").unwrap_or(l).trim_start();
@@ -6155,5 +6159,18 @@ path_template = \"/r/{id}\"",
             why.contains("[target.paths] auth-bypass-admin = \"/admin/\""),
             "{why}"
         );
+    }
+
+    #[test]
+    fn runner_exposed_files_html_with_one_attribute_per_line_is_not_an_env_file() {
+        let fx = spawn(|r| {
+            if r.path == "/.env" {
+                reply(200, &[], "\n<form\n  method=\"post\"\n>\n</form>")
+            } else {
+                reply(404, &[], "nf")
+            }
+        });
+        let f = exposed(&fx);
+        assert!(f.evidence.starts_with("OK"), "{}", f.evidence);
     }
 }

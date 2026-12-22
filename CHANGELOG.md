@@ -45,6 +45,7 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 - A redirect to another origin (apex to www, http to https) is no longer an `OK`: `auth-bypass-admin`, `cors-reflected-credentials`, `cookies-flags` and `exposed-files` are `not_run` and ask for that origin in `targets.toml`, and `open-redirect-param` does not count a move of the same route. A local redirect to `/login` is still `OK`.
 - `idor-second-identity` is `not_run` for a public resource: before `VULNERABLE` it asks for it without a credential (a fourth GET, only then). The demo target's IDOR now requires a signed-in user.
 - `auth-bypass-admin` is `not_run` when the path redirects to itself with a trailing slash (`/admin` to `/admin/`), where an open panel was reported as `OK`; set that path in `[target.paths]`.
+- `exposed-files` no longer takes an HTML page whose attributes sit one per line for an exposed `.env`.
 
 ## [0.5.0] - 2026-12-21
 
