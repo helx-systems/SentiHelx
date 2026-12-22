@@ -3,6 +3,17 @@
 //! (plan, progress, prompts, hints) goes to stderr.
 #![deny(clippy::print_stdout)]
 
+/// Shadows std's `eprintln!`, which panics on a closed stderr: the report and the gate exit code must survive.
+/// Defined before the `mod` lines so it covers every module.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!("{}\n", format_args!($($arg)*)),
+        );
+    }};
+}
+
 mod baseline;
 mod config;
 mod eval;
@@ -166,6 +177,14 @@ enum Format {
 }
 
 impl Format {
+    fn name(self) -> &'static str {
+        match self {
+            Format::Md => "md",
+            Format::Json => "json",
+            Format::Sarif => "sarif",
+        }
+    }
+
     fn default_report(self) -> &'static str {
         match self {
             Format::Md => "sentihelx-report.md",
@@ -197,6 +216,9 @@ struct ScanArgs {
     /// Run only these categories, comma-separated (see `sentihelx checks`)
     #[arg(long, value_delimiter = ',', conflicts_with = "profile")]
     only: Option<Vec<String>>,
+    /// Seconds each request waits for the target before its check is timed_out (1 to 60)
+    #[arg(long, value_name = "SECONDS", default_value_t = runner::REQUEST_TIMEOUT.as_secs(), value_parser = clap::value_parser!(u64).range(1..=60))]
+    timeout: u64,
     /// Print the plan and exit without sending any request
     #[arg(long)]
     dry_run: bool,
@@ -212,9 +234,9 @@ struct ScanArgs {
     /// Defaults to `sentihelx-report.md`, `sentihelx-report.json` or `sentihelx-report.sarif` depending on --format (or env SENTIHELX_REPORT, or [paths]); `-` writes the report to stdout and creates no file
     #[arg(long)]
     report: Option<PathBuf>,
-    /// Report format: md (humans), json or sarif 2.1.0 (CI)
-    #[arg(long, value_enum, default_value = "md")]
-    format: Format,
+    /// Report format: md (humans), json or sarif 2.1.0 (CI). Several, comma-separated, write one file each under the default names (no --report)
+    #[arg(long, value_enum, value_delimiter = ',', default_value = "md")]
+    format: Vec<Format>,
     /// Compare with a previous JSON report (sentihelx.report/1) of the same target
     #[arg(long)]
     baseline: Option<PathBuf>,
@@ -271,14 +293,8 @@ fn check_env_vars() -> Result<(), CliError> {
 
 /// Catalog shared by `scan` and `eval`: flag > SENTIHELX_CATALOG > [paths] > the catalog embedded in the binary.
 fn read_catalog(flag: &Option<PathBuf>, file: &settings::FileConfig) -> Result<Catalog, CliError> {
-    // Empty default: without an explicit path no file is read from the cwd.
-    let path = settings::resolve_path(
-        flag.as_deref(),
-        "SENTIHELX_CATALOG",
-        &env_var,
-        file.paths.as_ref().and_then(|p| p.catalog.as_deref()),
-        "",
-    );
+    // Empty path: no file is read from the cwd.
+    let path = settings::resolve_catalog(flag.as_deref(), &env_var, file).map_err(config_err)?;
     if path.as_os_str().is_empty() {
         return config::load_catalog(config::DEFAULT_CATALOG)
             .map_err(|e| CliError::new(EXIT_CONFIG, format!("embedded catalog: {e}")));
@@ -389,7 +405,14 @@ fn main() -> ExitCode {
 struct Planned<'a> {
     target: &'a Target,
     prepared: scan::Prepared,
-    report_path: PathBuf,
+    /// One per `--format`, in the order given.
+    reports: Vec<(Format, PathBuf)>,
+}
+
+/// The allowlist as a scan uses it: the environment it may read and the directory `ca_file` is relative to.
+fn load_allowlist(src: &str, path: &Path) -> Result<config::Targets, config::ConfigError> {
+    let dir = path.parent().unwrap_or(Path::new(""));
+    config::load_allowlist(src, dir, &|k| std::env::var_os(k))
 }
 
 fn scan(args: &ScanArgs) -> Result<(), CliError> {
@@ -408,36 +431,18 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     check_env_vars()?;
     let file = settings::load(args.llm.config.as_deref()).map_err(config_err)?;
     let backend = args.llm.backend(&file)?;
-    let from_file = file.paths.as_ref();
-    let path_of = |flag: &Option<PathBuf>, key, file: Option<&PathBuf>, default| {
-        settings::resolve_path(
-            flag.as_deref(),
-            key,
-            &env_var,
-            file.map(PathBuf::as_path),
-            default,
-        )
-    };
-    let targets_path = path_of(
-        &args.targets,
-        "SENTIHELX_TARGETS",
-        from_file.and_then(|p| p.targets.as_ref()),
-        "targets.toml",
-    );
+    let targets_path =
+        settings::resolve_targets(args.targets.as_deref(), &env_var, &file).map_err(config_err)?;
     // A cloned repository's implicit file may choose the allowlist to read, never one to create or append to.
     let targets_from_implicit = file.implicit
         && args.targets.is_none()
         && env_var("SENTIHELX_TARGETS").is_none_or(|v| v.is_empty())
-        && from_file.is_some_and(|p| p.targets.is_some());
-    let report_path = settings::resolve_report(
-        args.report.as_deref(),
-        &env_var,
-        &file,
-        args.format.default_report(),
-    )
-    .map_err(config_err)?;
+        && file.paths.as_ref().is_some_and(|p| p.targets.is_some());
+    let bases = report_bases(args, &file)?;
+    // Read here so that a refused or broken catalog stops the run before `offer_to_add` writes anything.
+    let catalog = read_catalog(&args.catalog, &file)?;
     let mut targets = match std::fs::read_to_string(&targets_path) {
-        Ok(src) => config::load_targets(&src)
+        Ok(src) => load_allowlist(&src, &targets_path)
             .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?,
         // A missing file is an empty allowlist: the same "not listed" path below applies.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => config::Targets { targets: vec![] },
@@ -467,7 +472,8 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     };
     let n = urls.len();
     if n > 1 {
-        check_batch(args, &report_path)?;
+        // `-` only gets here with one format.
+        check_batch(args, &bases[0].1)?;
     } else if let Err(e) = scan::authorize(&targets, &urls[0]) {
         if matches!(e, scan::AuthError::Ambiguous { .. }) {
             return Err(CliError::new(EXIT_CONFIG, e.to_string()));
@@ -480,7 +486,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
                 format!("could not read {}: {e}", targets_path.display()),
             )
         })?;
-        targets = config::load_targets(&src)
+        targets = load_allowlist(&src, &targets_path)
             .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?;
     }
     // All or nothing: a URL that is not listed stops the whole run before the first request.
@@ -514,7 +520,11 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     if n > 1 {
         reject_repeated_entries(&selected)?;
     }
-    let report_paths = report_paths(&report_path, &selected)?;
+    // Per format, the path of each target.
+    let by_format = bases
+        .iter()
+        .map(|(format, base)| Ok((*format, report_paths(base, &selected)?)))
+        .collect::<Result<Vec<_>, CliError>>()?;
 
     // The baseline (one target only, see `check_batch`) is read and validated in full before resolving DNS or
     // sending anything (and before writing the report, which may be the same file).
@@ -529,8 +539,13 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         })
         .transpose()
         .map_err(|e: baseline::BaselineError| config_err(e))?;
-
-    let catalog = read_catalog(&args.catalog, &file)?;
+    if args.fail_on.is_some() {
+        if let Some(path) = args.baseline.as_deref() {
+            for (_, paths) in &by_format {
+                reject_report_over_baseline(&paths[0], path)?;
+            }
+        }
+    }
 
     let filter =
         scan::resolve_filter(&catalog, args.profile, args.only.clone()).map_err(config_err)?;
@@ -544,9 +559,9 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     // Every target is prepared (credential freshness, path overrides, DNS pin) before the first request.
     let planned = selected
         .iter()
-        .zip(report_paths)
-        .map(|(&target, report_path)| {
-            let prepared = scan::prepare(&catalog, target, &filter).map_err(|e| {
+        .enumerate()
+        .map(|(i, &target)| {
+            let mut prepared = scan::prepare(&catalog, target, &filter).map_err(|e| {
                 let msg = match e {
                     scan::ScanError::PathOverrides(e) => {
                         format!("{}: {e}", targets_path.display())
@@ -560,13 +575,21 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
                 };
                 CliError::new(EXIT_CONFIG, msg)
             })?;
+            prepared.timeout = Duration::from_secs(args.timeout);
             Ok(Planned {
                 target,
                 prepared,
-                report_path,
+                reports: by_format
+                    .iter()
+                    .map(|(format, paths)| (*format, paths[i].clone()))
+                    .collect(),
             })
         })
         .collect::<Result<Vec<_>, CliError>>()?;
+    if let Some(threshold) = args.fail_on {
+        // Every target got the same filtered catalog.
+        reject_unreachable_threshold(&planned[0].prepared.catalog, threshold.into())?;
+    }
 
     for (i, p) in planned.iter().enumerate() {
         if n > 1 {
@@ -598,6 +621,82 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         return run_target(args, backend.as_ref(), &planned[0], baseline.as_ref());
     }
     run_batch(args, backend.as_ref(), &planned)
+}
+
+/// The report file of each format before the per-target suffix. One format keeps `--report`, the environment
+/// and `[paths]`; with several, one path cannot name them all, so each takes its default name.
+fn report_bases(
+    args: &ScanArgs,
+    file: &settings::FileConfig,
+) -> Result<Vec<(Format, PathBuf)>, CliError> {
+    let resolve = |default: &str| {
+        settings::resolve_report(args.report.as_deref(), &env_var, file, default)
+            .map_err(config_err)
+    };
+    if let [format] = args.format[..] {
+        return Ok(vec![(format, resolve(format.default_report())?)]);
+    }
+    for (i, format) in args.format.iter().enumerate() {
+        if args.format[..i].contains(format) {
+            return Err(config_err(format!(
+                "--format names {} twice. Fix: list each format once",
+                format.name()
+            )));
+        }
+    }
+    // With no default, anything resolved was chosen by the operator or a file.
+    if args.report.is_some() || !resolve("")?.as_os_str().is_empty() {
+        return Err(config_err(
+            "--format with several formats writes one file per format, under its default name. Fix: drop --report (also SENTIHELX_REPORT and [paths].report), or ask for one format",
+        ));
+    }
+    Ok(args
+        .format
+        .iter()
+        .map(|&f| (f, PathBuf::from(f.default_report())))
+        .collect())
+}
+
+/// A gate that rewrites its own baseline turns this run's findings into `persisting` ones for the next.
+fn reject_report_over_baseline(report: &Path, baseline: &Path) -> Result<(), CliError> {
+    // `-` is stdout, not a file; a report that does not exist yet cannot be the baseline.
+    let same = report != Path::new("-")
+        && matches!(
+            (report.canonicalize(), baseline.canonicalize()),
+            (Ok(r), Ok(b)) if r == b
+        );
+    if same {
+        return Err(CliError::new(
+            EXIT_CONFIG,
+            format!(
+                "--fail-on with --baseline: the report would overwrite the baseline {}, so the next run would let these findings pass. Fix: pass another file to --report, or drop --fail-on to refresh the baseline",
+                baseline.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// A `--fail-on` above every selected, enabled check would always exit 0.
+fn reject_unreachable_threshold(catalog: &Catalog, threshold: Severity) -> Result<(), CliError> {
+    let highest = catalog
+        .tests
+        .iter()
+        .filter(|t| t.enabled)
+        .map(|t| t.severity)
+        .max();
+    match highest {
+        Some(highest) if highest < threshold => Err(CliError::new(
+            EXIT_CONFIG,
+            format!(
+                "--fail-on {0} can never fail: the highest severity among the selected checks is {1}. Fix: use --fail-on {1} or lower, or select more checks",
+                severity_text(threshold),
+                severity_text(highest)
+            ),
+        )),
+        // No enabled check at all: the gate exits 5 because nothing ran.
+        _ => Ok(()),
+    }
 }
 
 /// Checks that only make sense with several targets, before anything is sent: no `--report -` or `--baseline`.
@@ -750,9 +849,22 @@ fn run_batch(
                 } else {
                     format!(": {}", strip_ansi(why))
                 };
-                eprintln!("  {url}  {}  exit {code}{why}", p.report_path.display());
+                let files: Vec<String> = p
+                    .reports
+                    .iter()
+                    .map(|(_, path)| path.display().to_string())
+                    .collect();
+                eprintln!("  {url}  {}  exit {code}{why}", files.join(", "));
             }
-            Some((code, why)) => eprintln!("  {url}  no report  exit {code}: {}", strip_ansi(why)),
+            Some((code, why)) => {
+                // With several formats, those before the one that failed are written.
+                let state = if p.reports.len() > 1 {
+                    "reports incomplete"
+                } else {
+                    "no report"
+                };
+                eprintln!("  {url}  {state}  exit {code}: {}", strip_ansi(why));
+            }
             None => eprintln!("  {url}  not run"),
         }
     }
@@ -783,7 +895,7 @@ fn run_target(
     let Planned {
         target,
         prepared,
-        report_path,
+        reports,
     } = planned;
     let fingerprint = config::target_fingerprint(target);
     let catalog = &prepared.catalog;
@@ -830,48 +942,48 @@ fn run_target(
     }
 
     let cwes = catalog.cwes();
-    let writer = AtomicFileWriter {
-        path: report_path.clone(),
-    };
     // `--report -` (also via env or [paths]): the report goes to stdout and no file is created.
-    let to_stdout = report_path.as_path() == Path::new("-");
-    triage::publish(
-        &findings,
-        &outcome.verdicts,
-        || match args.format {
-            Format::Md => {
-                let mut md = render_report_with(&findings, &outcome.verdicts, &now, &cwes);
-                if let Some(c) = &comparison {
-                    md.push_str(&render_comparison(c));
+    let to_stdout = |path: &Path| path == Path::new("-");
+    for (format, path) in reports {
+        let writer = AtomicFileWriter { path: path.clone() };
+        triage::publish(
+            &findings,
+            &outcome.verdicts,
+            || match format {
+                Format::Md => {
+                    let mut md = render_report_with(&findings, &outcome.verdicts, &now, &cwes);
+                    if let Some(c) = &comparison {
+                        md.push_str(&render_comparison(c));
+                    }
+                    md
                 }
-                md
-            }
-            Format::Json => render_json_with(
-                &findings,
-                &outcome.verdicts,
-                &target.scan_url(),
-                &fingerprint,
-                &now,
-                &cwes,
-                comparison.as_ref(),
-            ),
-            Format::Sarif => render_sarif_with(
-                &findings,
-                &outcome.verdicts,
-                &target.scan_url(),
-                &cwes,
-                comparison.as_ref(),
-            ),
-        },
-        &|content| {
-            if to_stdout {
-                write_stdout(content)
-            } else {
-                writer.write_report(content)
-            }
-        },
-    )
-    .map_err(|e| CliError::new(e.exit_code() as u8, e))?;
+                Format::Json => render_json_with(
+                    &findings,
+                    &outcome.verdicts,
+                    &target.scan_url(),
+                    &fingerprint,
+                    &now,
+                    &cwes,
+                    comparison.as_ref(),
+                ),
+                Format::Sarif => render_sarif_with(
+                    &findings,
+                    &outcome.verdicts,
+                    &target.scan_url(),
+                    &cwes,
+                    comparison.as_ref(),
+                ),
+            },
+            &|content| {
+                if to_stdout(path) {
+                    write_stdout(content)
+                } else {
+                    writer.write_report(content)
+                }
+            },
+        )
+        .map_err(|e| CliError::new(e.exit_code() as u8, e))?;
+    }
 
     if backend.is_none() {
         eprintln!(
@@ -888,10 +1000,12 @@ fn run_target(
     if let Some(c) = &comparison {
         eprintln!("{}", c.summary());
     }
-    if to_stdout {
-        eprintln!("Report: written to stdout");
-    } else {
-        eprintln!("Report: {}", report_path.display());
+    for (_, path) in reports {
+        if to_stdout(path) {
+            eprintln!("Report: written to stdout");
+        } else {
+            eprintln!("Report: {}", path.display());
+        }
     }
 
     if let Some(threshold) = args.fail_on {
@@ -935,6 +1049,21 @@ fn run_target(
                 ),
             ));
         }
+        // A CI gate must not pass when nothing was scanned (target down, or no check could run).
+        if !findings.iter().any(|f| matches!(f.status, Status::Ran)) {
+            let degraded = findings
+                .iter()
+                .any(|f| matches!(f.status, Status::TimedOut(_) | Status::Degraded(_)));
+            let also = if degraded {
+                ", and the TimedOut or Degraded ones"
+            } else {
+                ""
+            };
+            return Err(CliError::new(
+                EXIT_INCOMPLETE,
+                format!("scan incomplete: no check ran (see the NotRun reasons above){also}"),
+            ));
+        }
         let has_incomplete = findings.iter().any(|f| {
             f.severity >= min_sev && matches!(f.status, Status::TimedOut(_) | Status::Degraded(_))
         });
@@ -945,13 +1074,6 @@ fn run_target(
                     "scan incomplete for checks with severity >= {}",
                     severity_text(Severity::from(threshold))
                 ),
-            ));
-        }
-        // A CI gate must not pass when nothing was scanned (target down, every check NotRun).
-        if !findings.iter().any(|f| matches!(f.status, Status::Ran)) {
-            return Err(CliError::new(
-                EXIT_INCOMPLETE,
-                "scan incomplete: no check ran (see the NotRun reasons above)".to_string(),
             ));
         }
     }
@@ -1040,6 +1162,12 @@ fn print_plan(
         "Allowlist fingerprint: {}",
         config::target_fingerprint(target)
     );
+    if let Some(ca) = &target.ca_file {
+        eprintln!(
+            "CA file: {} (trusted for this target, besides the built-in roots)",
+            strip_ansi(&ca.path)
+        );
+    }
     if let Some(c) = &target.credential {
         let sent = catalog
             .tests
@@ -1054,6 +1182,43 @@ fn print_plan(
             "Credential: {}{name}, sent by {sent} of {} checks",
             c.type_.as_str(),
             catalog.tests.len()
+        );
+    }
+    let sends_identities = target.auth.is_some()
+        && catalog.tests.iter().any(|t| {
+            t.enabled
+                && runner::NEEDS_AUTH.contains(&t.check.as_str())
+                && config::method_allowed(target, &t.method)
+        });
+    let sends_credential = catalog
+        .tests
+        .iter()
+        .any(|t| runner::sends_credential(target, t));
+    // Which variable of this environment goes to which host: what to read before confirming.
+    let from_env = |label: &str, name: &Option<String>, sent: bool| {
+        let Some(name) = name else { return };
+        let to = if sent {
+            format!("sent to {}", baseline::display_url(&target.url))
+        } else {
+            "not sent by the selected checks".to_owned()
+        };
+        eprintln!("{label} value: read from the environment variable {name}, {to}");
+    };
+    if let Some(c) = &target.credential {
+        from_env("Credential", &c.value_env, sends_credential);
+    }
+    if let Some(a) = &target.auth {
+        from_env("identity_a", &a.identity_a.value_env, sends_identities);
+        from_env("identity_b", &a.identity_b.value_env, sends_identities);
+    }
+    // `[target.credential]` or the identities of the IDOR check: either one is readable on the way.
+    let sends_secret = sends_credential || sends_identities;
+    if sends_secret
+        && config::validate_target_url(&target.url)
+            .is_ok_and(|u| u.scheme() == "http" && !config::host_is_local(&u))
+    {
+        eprintln!(
+            "Warning: the credential travels unencrypted: the target uses http:// and is not a local host"
         );
     }
     eprintln!(

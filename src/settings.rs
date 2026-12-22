@@ -3,7 +3,7 @@
 //! only via `SENTIHELX_LLM_KEY` (a file that carries it is rejected).
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -60,6 +60,8 @@ pub enum SettingsError {
     ImplicitCmd,
     ImplicitHttp,
     ImplicitReport,
+    ImplicitCatalog,
+    ImplicitTargets,
     Preset(PresetError),
 }
 
@@ -93,6 +95,14 @@ impl fmt::Display for SettingsError {
             Self::ImplicitReport => write!(
                 f,
                 "the [paths] report from {DEFAULT_CONFIG} (discovered in the current directory) is not used without explicit confirmation, because the scan would overwrite that file: review the path and pass --config {DEFAULT_CONFIG}, or use --report"
+            ),
+            Self::ImplicitCatalog => write!(
+                f,
+                "the [paths] catalog from {DEFAULT_CONFIG} (discovered in the current directory) is not used without explicit confirmation, because it chooses the requests the scan sends: review that file and pass it with --catalog or SENTIHELX_CATALOG"
+            ),
+            Self::ImplicitTargets => write!(
+                f,
+                "the [paths] targets from {DEFAULT_CONFIG} (discovered in the current directory) is not used without explicit confirmation, because it is not a plain relative path (it is absolute, names a network share or device, or has `..`): review it and pass --config {DEFAULT_CONFIG}, or use --targets"
             ),
             Self::Preset(e) => write!(f, "{e}"),
         }
@@ -230,8 +240,8 @@ pub fn resolve_path(
 
 /// The report path: flag > environment > file > `default`. A `[paths].report` that would come from the
 /// implicit file is refused like its `[llm] cmd`: a cloned repository must not choose which file a scan overwrites.
-/// `targets` and `catalog` stay allowed: `catalog` is only read, and `scan` never offers to add a target to an
-/// implicit `targets` (see `targets_from_implicit` in main.rs).
+/// `targets` stays allowed: `scan` never offers to add a target to an implicit one (see `targets_from_implicit`
+/// in main.rs).
 pub fn resolve_report(
     flag: Option<&Path>,
     env: &dyn Fn(&str) -> Option<String>,
@@ -245,6 +255,60 @@ pub fn resolve_report(
         return Err(SettingsError::ImplicitReport);
     }
     Ok(resolve_path(flag, KEY, env, from_file, default))
+}
+
+/// The catalog path: flag > environment > file; empty means the embedded catalog. The implicit file cannot
+/// choose it: the catalog decides which paths receive the operator's credential and what `--fail-on` can see.
+pub fn resolve_catalog(
+    flag: Option<&Path>,
+    env: &dyn Fn(&str) -> Option<String>,
+    file: &FileConfig,
+) -> Result<PathBuf, SettingsError> {
+    const KEY: &str = "SENTIHELX_CATALOG";
+    let from_file = file.paths.as_ref().and_then(|p| p.catalog.as_deref());
+    let overridden = flag.is_some() || env(KEY).is_some_and(|v| !v.is_empty());
+    if file.implicit && from_file.is_some() && !overridden {
+        return Err(SettingsError::ImplicitCatalog);
+    }
+    Ok(resolve_path(flag, KEY, env, from_file, ""))
+}
+
+/// The allowlist path: flag > environment > file > `targets.toml`. The implicit file may only name a path that
+/// stays below the current directory by its spelling: opening `\\host\share` or `\\.\pipe` already talks to it.
+pub fn resolve_targets(
+    flag: Option<&Path>,
+    env: &dyn Fn(&str) -> Option<String>,
+    file: &FileConfig,
+) -> Result<PathBuf, SettingsError> {
+    const KEY: &str = "SENTIHELX_TARGETS";
+    let from_file = file.paths.as_ref().and_then(|p| p.targets.as_deref());
+    let overridden = flag.is_some() || env(KEY).is_some_and(|v| !v.is_empty());
+    let plain = |p: &Path| {
+        p.components().all(|c| match c {
+            Component::Normal(name) => !(cfg!(windows) && is_device_name(&name.to_string_lossy())),
+            c => c == Component::CurDir,
+        })
+    };
+    if file.implicit && !overridden && from_file.is_some_and(|p| !plain(p)) {
+        return Err(SettingsError::ImplicitTargets);
+    }
+    Ok(resolve_path(flag, KEY, env, from_file, "targets.toml"))
+}
+
+/// Windows opens a device for these names in any directory and with any extension; reading `COM1` blocks.
+pub fn is_device_name(name: &str) -> bool {
+    let stem = name.split(['.', ':']).next().unwrap_or_default();
+    let stem = stem.trim_end().to_ascii_uppercase();
+    let port = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"));
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || port.is_some_and(|n| {
+        let mut n = n.chars();
+        matches!(n.next(), Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}')) && n.next().is_none()
+    })
 }
 
 #[cfg(test)]
@@ -379,6 +443,37 @@ preset = \"claude\"",
             resolve_report(None, &none, &g, "r.md").unwrap(),
             PathBuf::from("r.md")
         );
+    }
+
+    #[test]
+    fn implicit_targets_must_be_a_plain_relative_path() {
+        let none = env_of(&[]);
+        let resolve = |path: &str| {
+            let mut f = file(&format!("[paths]\ntargets = '{path}'"));
+            f.implicit = true;
+            resolve_targets(None, &none, &f)
+        };
+        for ok in ["targets.toml", "./targets.toml", "conf/targets.toml"] {
+            assert_eq!(resolve(ok).unwrap(), PathBuf::from(ok), "{ok}");
+        }
+        let mut bad = vec!["/etc/targets.toml", "../targets.toml", "a/../../t.toml"];
+        if cfg!(windows) {
+            bad.extend([
+                r"\\host\share\x",
+                r"\\.\pipe\x",
+                "//host/share/x",
+                r"C:\t.toml",
+                "C:t.toml",
+                r"\t.toml",
+                "COM1",
+                "aux.toml",
+                "conf/nul .toml",
+                "CONIN$",
+            ]);
+        }
+        for path in bad {
+            assert_eq!(resolve(path), Err(SettingsError::ImplicitTargets), "{path}");
+        }
     }
 
     #[test]

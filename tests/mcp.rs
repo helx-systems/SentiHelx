@@ -191,7 +191,10 @@ fn names(v: &Value, key: &str) -> BTreeSet<String> {
 
 fn target_server() -> Server {
     serve(|req| {
-        if req.starts_with("GET / ") {
+        // The CORS check reads this GET when its preflights carry no CORS headers.
+        if req.starts_with("GET /api/* ") {
+            http("200 OK", "", "{}")
+        } else if req.starts_with("GET / ") {
             http(
                 "200 OK",
                 "Content-Security-Policy: default-src 'self'\r\n",
@@ -523,6 +526,11 @@ fn a_scan_with_credentials_returns_the_report_and_never_prints_them() {
     // The target allows GET and OPTIONS only, so TRACE stays unrun; it never redirects, so open-redirect-param cannot tell.
     for f in findings {
         match f["test_id"].as_str().unwrap() {
+            // The target echoes the request: B's answer on A's resource is neither A's nor its own, and two
+            // random paths never answer alike.
+            "idor-second-identity" | "auth-bypass-admin" => {
+                assert_eq!(f["status"], "not_run", "{f}")
+            }
             "methods-trace-enabled" => assert_eq!(f["status_reason"], "method not allowed", "{f}"),
             "open-redirect-param" => assert!(
                 f["status_reason"]
@@ -1190,7 +1198,7 @@ fn a_scan_behind_a_login_marks_the_checks_that_saw_it_and_never_leaks_the_creden
 /// Without `[target.auth]` and with TRACE not allowed, a full scan sends 23 requests plus the 6 `open-redirect-param`
 /// probes the login wall answers 401 (docs/cli.md); 8 of them carry the credential.
 #[test]
-fn a_full_scan_behind_a_login_sends_29_requests_and_8_carry_the_credential() {
+fn a_full_scan_behind_a_login_sends_33_requests_and_10_carry_the_credential() {
     let t = login_wall_server();
     let (dir, path) =
         env_with_credential(t.port, &format!("type = \"bearer\"\nvalue = \"{CRED}\""));
@@ -1207,7 +1215,7 @@ fn a_full_scan_behind_a_login_sends_29_requests_and_8_carry_the_credential() {
                 .any(|l| l == format!("authorization: Bearer {CRED}"))
         })
         .count();
-    assert_eq!((seen.len(), carried), (29, 8), "{seen:?}");
+    assert_eq!((seen.len(), carried), (33, 10), "{seen:?}");
 }
 
 #[test]
@@ -1259,4 +1267,52 @@ fn a_scan_of_a_down_target_is_a_tool_error_with_ran_zero() {
         .iter()
         .all(|f| f["outcome"] != "ok" && f["outcome"] != "vulnerable"));
     m.finish();
+}
+
+#[test]
+fn value_env_credential_is_resolved_at_startup_and_never_returned() {
+    let server = serve(|req| http("200 OK", &format!("X-Echo: {SECRET_A}\r\n"), req));
+    let dir = tempfile::tempdir().unwrap();
+    let targets = dir.path().join("targets.toml");
+    std::fs::write(
+        &targets,
+        format!(
+            "[[target]]\nurl = \"http://127.0.0.1:{}\"\nowner = true\nallow_private = true\nallowed_methods = [\"GET\", \"OPTIONS\"]\n\
+             [target.credential]\ntype = \"bearer\"\nvalue_env = \"SENTIHELX_CRED_MCP\"\n",
+            server.port
+        ),
+    )
+    .unwrap();
+
+    let out = Mcp::command(dir.path())
+        .arg("--targets")
+        .arg(&targets)
+        .env_remove("SENTIHELX_CRED_MCP")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("environment variable SENTIHELX_CRED_MCP is not set"),
+        "{err}"
+    );
+
+    let mut c = Mcp::command(dir.path());
+    c.arg("--targets")
+        .arg(&targets)
+        .env("SENTIHELX_CRED_MCP", SECRET_A);
+    let mut mcp = Mcp::spawn(c);
+    mcp.handshake();
+    let url = format!("http://127.0.0.1:{}", server.port);
+    let plan = mcp.call(2, "plan", json!({"target": url}));
+    let plan: Value = serde_json::from_str(&text(&plan, 0)).unwrap();
+    assert_eq!(plan["credential"]["value_env"], "SENTIHELX_CRED_MCP");
+    let scan = mcp.call(3, "scan", json!({"target": url, "detail": "full"}));
+    assert!(!is_error(&scan), "{scan}");
+    let (stdout, err) = mcp.finish();
+    assert!(!stdout.join("\n").contains(SECRET_A), "{stdout:?}");
+    assert!(!err.contains(SECRET_A), "{err}");
+    let sent = server.seen.lock().unwrap().join("\n");
+    assert!(sent.contains(SECRET_A), "{sent}");
 }

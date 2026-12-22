@@ -15,7 +15,7 @@ pub enum Status {
     Ran,
     NotRun(String),
     TimedOut(String),
-    /// e.g. a 429 from the target: never counts as "check passed"
+    /// e.g. a network error or a 429 from the target: never counts as "check passed"
     Degraded(String),
 }
 

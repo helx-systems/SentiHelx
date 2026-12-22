@@ -15,7 +15,8 @@ SentiHelx sends requests only to URLs listed in `targets.toml` with `owner = tru
 
 ```
 sentihelx scan <url>... [--profile quick|full | --only <categories>] [--dry-run] [--yes]
-                        [--format md|json|sarif] [--report <path>] [--baseline <file>]
+                        [--format md|json|sarif[,...]] [--report <path>] [--baseline <file>]
+                        [--timeout <seconds>]
                         [--llm <preset>] [--fail-on <severity>]
 sentihelx scan --all    [same flags except --baseline]
 ```
@@ -41,11 +42,25 @@ Plan, progress and the summary go to stderr. The only things written to stdout a
 | `--only <a,b>` | Run only these categories, comma-separated. Valid names: `auth`, `cookies`, `cors`, `exposure`, `headers`, `idor`, `methods`, `redirect`. An unknown name exits 1 and lists the valid ones. |
 | `--dry-run` | Print the plan and exit 0 without sending a request. |
 | `--yes` | Skip the confirmation before the requests. It never adds a target to `targets.toml`. |
-| `--format md\|json\|sarif` | Report format. Default `md`. |
+| `--format md\|json\|sarif` | Report format. Default `md`. Several, comma-separated, write one report each: see [Several formats](#several-formats). |
 | `--report <path>` | Where to write the report. Default `sentihelx-report.md`, `sentihelx-report.json` or `sentihelx-report.sarif`, by format. `-` writes the report to stdout and creates no file. An existing file is replaced. |
+| `--timeout <seconds>` | How long each request waits for the target, a whole number from 1 to 60. Default 5. A check whose request runs out is `timed_out`, which with `--fail-on` exits 5 at or above the threshold. Raise it for a staging that starts cold or sits behind a VPN. |
 | `--baseline <file>` | Compare this run with an earlier `--format json` report of the same target. See [Baseline](#baseline). |
 | `--llm <preset>` | Label findings with an LLM: `claude` or `ollama:<model>`. See [LLM triage](#llm-triage). |
 | `--fail-on <severity>` | Exit 4 or 5 when findings reach `low`, `medium`, `high` or `critical`. See [Failing a CI job](#failing-a-ci-job). |
+
+### Several formats
+
+`--format json,sarif` scans once and writes one report per format, so a CI job can upload the SARIF and keep the JSON for the baseline without scanning twice:
+
+```bash
+sentihelx scan https://staging.example.com --yes --format json,sarif
+# writes sentihelx-report.json and sentihelx-report.sarif
+```
+
+- Each file takes the default name of its format, in the current directory. One path cannot name several files, so `--report` (including `-`), `SENTIHELX_REPORT` and `[paths].report` exit 1 with more than one format. Listing a format twice also exits 1. All of this happens before any request.
+- With [several targets](#several-targets), each file gets the target's slug: `sentihelx-report-<slug>.json`, `sentihelx-report-<slug>.sarif`.
+- With `--baseline` and `--fail-on`, none of the files may be the baseline: keep it under another name, such as `sentihelx-baseline.json`.
 
 ### Several targets
 
@@ -102,12 +117,16 @@ These work on `scan` but do not show in `--help`.
 `--fail-on <severity>` sets the exit code after the report is written:
 
 - Exit 4 if a check that ran came out `VULNERABLE` with severity at or above the threshold. An LLM `likely_fp` label does not excuse it, because the target controls the text the LLM reads. `--trust-llm-fp` turns that off.
-- Exit 5 if a check at or above the threshold timed out, hit a 429 or had its credential rejected with a 401 (`timed_out`, `degraded`), so the run is incomplete.
+- Exit 5 if a check at or above the threshold timed out (`timed_out`) or is `degraded` (a network error, a 429, 502, 503 or 504, or its credential rejected with a 401), so the run is incomplete.
 - Otherwise exit 0.
+
+A threshold above every selected, enabled check (for example `--only headers --fail-on high`) exits 1 before any request, since that gate could never fail.
+
+When a check gets a 401 or a 500, it asks a second page; if that one answers the same, the whole site is behind a wall or broken and the check is `not_run`.
 
 A single `not_run` check does not change the exit code (for example, IDOR without `[target.auth]`). If no check ran at all, as with a target that refuses the connection, `--fail-on` exits 5. In CI, also look at the `status` of the findings or at the `Ran:` line in the Markdown report.
 
-With `--baseline`, exit 4 counts only findings that are not `persisting` (see [Baseline](#baseline)): a check vulnerable in both runs is reported but does not fail the job, and the run prints how many were left out. A `new` finding fails as before, and that includes a check that passed, had no verdict or did not exist in the baseline. Exit 5 does not change: a timeout or a 429 at or above the threshold still makes the run incomplete, persisting or not.
+With `--baseline`, exit 4 counts only findings that are not `persisting` (see [Baseline](#baseline)): a check vulnerable in both runs is reported but does not fail the job, and the run prints how many were left out. A `new` finding fails as before, and that includes a check that passed, had no verdict or did not exist in the baseline. Exit 5 does not change: a `timed_out` or `degraded` check at or above the threshold still makes the run incomplete, persisting or not.
 
 A CI job that tolerates known findings and fails on anything new:
 
@@ -119,6 +138,10 @@ sentihelx scan https://staging.example.com --yes --format json --report sentihel
 sentihelx scan https://staging.example.com --yes --format json --report sentihelx-report.json \
   --baseline sentihelx-baseline.json --fail-on high
 ```
+
+With `--fail-on`, `--report` cannot be the baseline file: the run exits 1 before sending any request. Without `--fail-on` it is allowed, to refresh the baseline.
+
+Complete GitHub Actions and GitLab CI workflows are in [ci.md](ci.md).
 
 The baseline decides what the gate lets through, so review a change to it like a change to code: a pull request that edits it can hide a finding. Regenerate it after you fix or accept findings.
 
@@ -149,7 +172,7 @@ The first Ctrl+C stops the run and writes no report. The second ends the process
 
 ### LLM triage
 
-Without an LLM, every finding gets the label `needs_review` and the run prints a notice. With one, SentiHelx sends the redacted evidence of each finding and the check's `criterion` to the model in one call. The model returns a label per finding: `confirmed`, `likely_fp` or `needs_review`. It never sets severity; severity comes from the catalog.
+Without an LLM, every finding gets the label `needs_review` and the run prints a notice. With one, SentiHelx sends the redacted evidence of each finding and the check's `criterion` to the model in one call. The evidence is the request and the response headers; response bodies are not sent. The model returns a label per finding: `confirmed`, `likely_fp` or `needs_review`. It never sets severity; severity comes from the catalog.
 
 The call times out after 50 seconds. If the model fails, times out or answers out of schema, the run continues with `needs_review` labels and a warning. A failed triage does not fail the run, but `--fail-on` still applies: a check that ran `VULNERABLE` at or above the threshold exits 4, with or without a working LLM.
 
@@ -158,7 +181,7 @@ The evidence comes from the target, so treat it as untrusted text. Backends:
 | Backend | How | Notes |
 |---|---|---|
 | Preset | `--llm claude` runs `claude -p --tools ""`. `--llm ollama:<model>` runs `ollama run <model>`. | Text-only, no tools. The model name accepts `A-Z a-z 0-9 . _ : / -` and cannot start with `-`. |
-| Command | `--llm-cmd "<command>"` | Your command may have tools, so SentiHelx prints a warning. Use it only for CLIs you have set to text-only mode. The command runs without `SENTIHELX_LLM_KEY` in its environment. |
+| Command | `--llm-cmd "<command>"` | Your command may have tools, so SentiHelx prints a warning. Use it only for CLIs you have set to text-only mode. The command runs without `SENTIHELX_LLM_KEY` or any `SENTIHELX_CRED_*` in its environment. On Windows a bare name is looked up on `PATH`, not in the current directory. |
 | HTTP | `--llm-url <url> --llm-model <name>` | OpenAI-compatible chat completions. Put an optional key in `SENTIHELX_LLM_KEY`; it goes out as a Bearer token. With a key, `http://` is accepted only for `127.0.0.1`, `::1` and `localhost`. |
 
 `--llm claude` sends the evidence to Claude through the Claude Code CLI. `--llm ollama:<model>` stays on your machine if Ollama does.
@@ -169,7 +192,7 @@ The evidence comes from the target, so treat it as untrusted text. Backends:
 sentihelx init <url> [--i-own-this]
 ```
 
-Appends a `[[target]]` for the URL to `targets.toml` (created if missing) with `owner = true`, `allowed_methods = ["GET", "OPTIONS"]`, and `allow_private = true` when the host is `localhost` or a private or loopback IP. A URL with a path (`sentihelx init https://host/app`) writes the origin as `url` and the path as `base_path = "/app"` (one trailing `/` is ignored; the path must be in the canonical form of [base_path](#base_path), and a query or fragment is rejected). `https://host/` is the origin with no `base_path`. It never rewrites existing entries. A target is listed when an entry has the same origin and the same `base_path`, so `https://host/app` is not listed by an entry without `base_path`, and the origin alone is not listed by an entry with one. If the URL is already listed, it says so and exits 0.
+Appends a `[[target]]` for the URL to `targets.toml` (created if missing) with `owner = true`, `allowed_methods = ["GET", "OPTIONS"]`, and `allow_private = true` when the host is `localhost` or a private or loopback IP. A URL with a path (`sentihelx init https://host/app`) writes the origin as `url` and the path as `base_path = "/app"` (one trailing `/` is ignored; the path must be in the canonical form of [base_path](#base_path), and a query or fragment is rejected). `https://host/` is the origin with no `base_path`. It never rewrites existing entries. If `targets.toml` is a symbolic link, nothing is written and it exits 1: pass the real path with `--targets`. The same applies when `scan` offers to add a target. A target is listed when an entry has the same origin and the same `base_path`, so `https://host/app` is not listed by an entry without `base_path`, and the origin alone is not listed by an entry with one. If the URL is already listed, it says so and exits 0.
 
 In a terminal it asks whether you own the target or have permission to test it. Without a terminal it exits 2 unless you pass `--i-own-this`. Hidden flag: `--targets <path>`.
 
@@ -179,7 +202,7 @@ In a terminal it asks whether you own the target or have permission to test it. 
 sentihelx checks
 ```
 
-Prints a table to stdout: id, category, severity, and whether the check needs credentials (`[target.auth]`; a `[target.credential]` is never required). It lists the same catalog `scan` would use: the embedded one, or the one set by `SENTIHELX_CATALOG` or `[paths]` in `sentihelx.toml`. It never reads `[llm]`, so a `sentihelx.toml` with a `cmd` does not stop it.
+Prints a table to stdout: id, category, severity, and whether the check needs credentials (`[target.auth]`; a `[target.credential]` is never required). It lists the same catalog `scan` would use: the embedded one, or the one set by `--catalog` or `SENTIHELX_CATALOG` (it has no `--config`). A `[paths].catalog` in the `sentihelx.toml` of the current directory makes it exit 1 (see [sentihelx.toml](#sentihelxtoml)). It never reads `[llm]`, so a `sentihelx.toml` with a `cmd` does not stop it.
 
 ```
 ID                          CATEGORY  SEVERITY  NEEDS CREDENTIALS
@@ -251,11 +274,11 @@ report = "sentihelx-report.md"
 
 - Unknown keys, conflicting backends, an invalid preset or an empty `[llm]` exit 1 before any request.
 - A `key` field is rejected. The key goes in `SENTIHELX_LLM_KEY` only.
-- A `sentihelx.toml` found only because it sits in the current directory cannot set `cmd`, `url`/`model` or `[paths].report`. The command exits 1 and asks you to pass `--config sentihelx.toml`. This stops a cloned repository from running a command, sending traffic or choosing which file a scan overwrites until you agree. Presets are accepted, and so are `[paths].targets` and `[paths].catalog`, which are read. A `scan` that reads its allowlist from that implicit `[paths].targets` never offers to add an unlisted target, so it never creates or appends to that file; run `sentihelx init` or pass `--targets` instead. `--report` or `SENTIHELX_REPORT` replaces the file's report path, so they work without `--config`.
+- A `sentihelx.toml` found only because it sits in the current directory cannot set `cmd`, `url`/`model`, `[paths].report` or `[paths].catalog`. The command exits 1 and asks you to pass `--config sentihelx.toml`. This stops a cloned repository from running a command, sending traffic or choosing which file a scan overwrites or which requests it sends until you agree. Presets are accepted, and so is `[paths].targets` when it is a plain relative path such as `targets.toml` or `conf/targets.toml`. An absolute, network or device path, or one with `..`, exits 1 before the file is opened: pass `--config sentihelx.toml`, `--targets` or `SENTIHELX_TARGETS`. A `scan` that reads its allowlist from that implicit `[paths].targets` never offers to add an unlisted target, so it never creates or appends to that file; run `sentihelx init` or pass `--targets` instead. `--report` or `SENTIHELX_REPORT` replaces the file's report path, and `--catalog` or `SENTIHELX_CATALOG` its catalog path, so they work without `--config`. `checks` has no `--config`: pass `--catalog` or set `SENTIHELX_CATALOG` there.
 
 ## targets.toml
 
-The allowlist. SentiHelx never sends a request to a URL that is not here. Keep the file out of version control: it can hold credentials.
+The allowlist. SentiHelx never sends a request to a URL that is not here. A file with a literal `value` holds credentials: keep it out of version control. With [`value_env`](#credentials-from-the-environment) it holds none and can be committed.
 
 ```toml
 [[target]]
@@ -301,7 +324,7 @@ expires_at = "2099-12-31T00:00:00Z"
 
 Unknown keys, a malformed `expires_at` or a misspelled table abort the load with exit 1.
 
-`idor-second-identity` asks for `GET /api/resource/{id}` using `identity_b`'s credential and `identity_a`'s `resource_id`. A 2xx answer with a body means identity B can read A's resource. The report keeps only the status and the size of that body (`body omitted, N bytes`): it is A's data, so it never reaches the report or the LLM prompt. If `identity_b` has expired, or there is no `[target.auth]`, the check is `not_run`.
+`idor-second-identity` sends three `GET /api/resource/{id}` requests: identity A asks for its own `resource_id`, identity B for its own, and identity B for A's. It is `VULNERABLE` only when B gets the same body A gets on A's resource and that body differs from B's own. It is `OK` when B is refused or handed its own data, and `not_run` when either identity cannot read its own resource, both resources answer the same, or B gets something else (a body with a timestamp or a token never matches). Before saying `VULNERABLE` it asks for A's resource without any credential; if that gets the same body the resource is public and the check is `not_run`: use a private one. As with every check, the report keeps only the status, the headers and the size of that body (`body omitted, N bytes`): A's data never reaches the report or the LLM prompt. If either identity has expired, or there is no `[target.auth]`, the check is `not_run`.
 
 ### Credential
 
@@ -319,25 +342,56 @@ expires_at = "2099-12-31T00:00:00Z"   # optional, RFC 3339
 |---|---|
 | `type` | `bearer` (sent as `Authorization: Bearer <value>`), `cookie` (`value` is the `Cookie` header, such as `sid=abc; theme=dark`) or `header` (sent as `<name>: <value>`). |
 | `name` | Required with `header`, forbidden with the other two types. An HTTP header name. These are rejected because the HTTP layer or the checks set them: `Cookie` (use `type = "cookie"`), `Host`, `Origin`, `Content-Length`, `Transfer-Encoding`, `Connection`, `TE`, `Upgrade`, `Expect`, `Keep-Alive`, `Trailer`, `Proxy-Authorization`, `Accept-Encoding` and any `Access-Control-*`. `Authorization` is allowed, for Basic and other schemes. |
-| `value` | 8 to 4096 printable ASCII characters. |
+| `value` or `value_env` | The credential, 8 to 4096 printable ASCII characters with no space at either end. Set exactly one: `value` writes it in the file, `value_env` names the environment variable it is read from. See [Credentials from the environment](#credentials-from-the-environment). |
 | `expires_at` | Optional, RFC 3339. |
 
 A bad value, a wrong `name` or an unknown key aborts the load with exit 1. No message repeats the `value` or the `name`.
 
-**Who sends it.** Only `headers-csp-script-unsafe`, `headers-csp-style-unsafe`, `cors-reflected-credentials`, `cookies-flags`, `cookies-samesite` and `headers-security-basic`. `auth-bypass-admin` stays anonymous: with a session it would report the admin page as an access-control bypass. `exposed-files` sends only probes, `methods-allow-dangerous`, `methods-trace-enabled` and `open-redirect-param` stay anonymous (a TRACE echo with a credential would leak it) and `idor-second-identity` uses its own two identities. A check that already sets a header of the same name keeps its own, so the credential is never sent twice. With `--dry-run` the plan shows `Credential: <type>[ <name>], sent by N of M checks` and marks each check that sends it with `[auth]`. Without `[target.auth]` and with `TRACE` not allowed, a full scan sends 23 requests plus 1 to 6 of `open-redirect-param`, and 8 of them carry the credential.
+**Who sends it.** Only `headers-csp-script-unsafe`, `headers-csp-style-unsafe`, `cors-reflected-credentials`, `cookies-flags`, `cookies-samesite` and `headers-security-basic`. `auth-bypass-admin` stays anonymous: with a session it would report the admin page as an access-control bypass. `exposed-files` sends only probes, `methods-allow-dangerous`, `methods-trace-enabled` and `open-redirect-param` stay anonymous (a TRACE echo with a credential would leak it) and `idor-second-identity` uses its own two identities. A check that already sets a header of the same name keeps its own, so the credential is never sent twice. With `--dry-run` the plan shows `Credential: <type>[ <name>], sent by N of M checks` and marks each check that sends it with `[auth]`. If a check of the plan sends a credential (this one or a `[target.auth]` identity) over `http://` to a host that is not local (not `localhost` or a loopback or private IP literal), the plan warns that it travels unencrypted; the scan still runs. Without `[target.auth]` and with `TRACE` not allowed, a full scan sends 25 requests plus 1 to 6 of `open-redirect-param`, and 10 of them carry the credential. A target that is an IP gets two preflights fewer. Some answers add requests: preflights without CORS headers (up to five GETs, with the credential), a reflected sibling subdomain (one per parent domain and one more, with the credential), `/admin` and a random path both answering 2xx with different content (one), and a 401 or 500 (one per check that gets it). `idor-second-identity` sends three requests, four before saying `VULNERABLE`.
 
 **What the report says.** A finding from a check that sent it has `"authenticated": true` in the JSON report, `[auth]` after its status in Markdown and `properties.authenticated` in SARIF. An `OK` without that mark was seen without the credential. A `401` to a request that carried the credential gives `degraded` with the reason `credential rejected (401)`, never a pass, so a dead session shows up instead of an empty result. A `403` is not treated that way, because it can be the finding. With `type = "cookie"`, if the page sets no cookie, `cookies-flags` says the session cookie came from `targets.toml` and its flags were not checked: the check never saw the server set it. With `--fail-on`, a degraded check at or above the threshold exits 5.
 
-**What is never shown.** The value, its percent-encoded and JSON-escaped forms, and the part after the scheme in `Basic <token>` (when it has 8 characters or more) are masked in the request, the response, the verdict, the notes and every error. The request line shows the header as `[REDACTED]` whatever its name. The body of a response to a request that carried the credential is left out of the report and of the LLM prompt (`body omitted, N bytes`): a page seen through a login can hold personal data and tokens SentiHelx does not know. The six checks read only headers.
+**What is never shown.** The value, its percent-encoded, percent-decoded and JSON-escaped forms, and the part after the scheme in `Basic <token>` (when it has 8 characters or more) are masked in the request, the response, the verdict, the notes and every error. The request line shows the header as `[REDACTED]` whatever its name. No response body enters the report or the LLM prompt (`body omitted, N bytes`), with or without the credential: a page can hold personal data and tokens SentiHelx does not know. The six checks that send the credential read only headers.
 
-**An expired credential** (`expires_at` in the past) is an error before any request: exit 1, or a tool error in the MCP server, with the date and what to change. It is not a `not_run`, which `--fail-on` would let through. `idor-second-identity` is different: an expired `identity_b` gives `not_run`. The date is checked again right before each target's first request, so one that expires after the plan, while you confirm or while earlier targets run, is still an error with nothing sent. Only a credential that expires in the middle of a target's run reaches it, and the target's 401 makes the six checks `degraded`.
+**An expired credential** (`expires_at` in the past) is an error before any request: exit 1, or a tool error in the MCP server, with the date and what to change. It is not a `not_run`, which `--fail-on` would let through. `idor-second-identity` is different: an expired identity, A or B, gives `not_run`. The date is checked again right before each target's first request, so one that expires after the plan, while you confirm or while earlier targets run, is still an error with nothing sent. Only a credential that expires in the middle of a target's run reaches it, and the target's 401 makes the six checks `degraded`.
 
 Things to know:
 
 - Redirects are never followed, so the credential never leaves the target's origin. For the same reason a rejected credential that the target answers with a 302 to `/login` shows only the note `redirect 302 not followed`: use a target that answers 401.
 - `[target.paths]` overrides are not checked for logout URLs. An override that points a check at `/logout` logs the session out. A session that dies mid-scan shows as `degraded`. Use a test account.
 - A baseline taken without the credential compared with a run that has it can show checks as `fixed`, because the first run read the login page. The fingerprint warning is the only signal: take a new baseline.
-- Not supported: a scripted login, token refresh, MFA, or passing the credential on the command line. The value lives in `targets.toml`, which stays out of version control.
+- Not supported: a scripted login, token refresh, MFA, or passing the credential on the command line. A `targets.toml` with a literal `value` stays out of version control.
+
+### Credentials from the environment
+
+`value_env` replaces `value` in `[target.credential]`, `[target.auth.identity_a]` and `[target.auth.identity_b]`:
+
+```toml
+[target.credential]
+type = "bearer"
+value_env = "SENTIHELX_CRED_STAGING"
+```
+
+- The variable is read when `targets.toml` is loaded, by `scan` and by `mcp` (from the environment the MCP client gives the server). Every entry of the file is resolved, not only the one being scanned: if a variable is not set, is empty or is not valid UTF-8, the command exits 1 before sending anything and names the variable. `init` reads none.
+- The value gets the same validation and masking as `value`, and the fingerprint does not change between the two.
+- The name must be `SENTIHELX_CRED_` followed by `A-Z`, `0-9` or `_`. `targets.toml` decides both the variable and the server that receives it, so without this rule the file of a repository you cloned could send `AWS_SECRET_ACCESS_KEY` to its author. **Only give the prefix to credentials you mean to send to a target.** A file you did not write can still name one of them, so read the plan before you confirm: it prints `Credential value: read from the environment variable SENTIHELX_CRED_STAGING, sent to <url>`, also with `--dry-run`. `--yes` skips the confirmation, so use it only with a `targets.toml` you have reviewed.
+
+### Private certificate authority
+
+A staging whose certificate is signed by an internal CA fails the TLS handshake, so every check ends `degraded`. Name the CA in the target:
+
+```toml
+[[target]]
+url = "https://staging.internal.example"
+owner = true
+ca_file = "certs/internal-ca.pem"
+```
+
+- The file is PEM with one or more certificates. They are **added** to the built-in roots (the Mozilla set; the roots of your operating system are not read) and only for that target. TLS verification cannot be turned off: the certificate must still be valid and match the host.
+- Give the CA certificate. For a server with a self-signed certificate, the certificate itself works only if it is not marked as a CA (`basicConstraints = CA:FALSE`); `openssl req -x509` marks it `CA:TRUE` by default, and then the handshake fails.
+- The path is relative to the directory of `targets.toml`. An absolute, network or drive path, a file that is missing or larger than 1 MiB, or one that holds no valid certificate exits 1 before anything is sent, also for entries you are not scanning.
+- The certificates are part of the [fingerprint](#fingerprint), because they decide who is trusted to be the server: adding or replacing one changes it, moving the file or changing its line endings does not. After a CA rotation, `--baseline` warns that the allowlist changed until you refresh the baseline.
+- Commit the certificate with `targets.toml`, and review changes to it. It is public; never put a private key in the file.
 
 ### base_path
 
@@ -365,7 +419,7 @@ The plan marks each overridden check with the path in use and the catalog path (
 
 ### Fingerprint
 
-The report shows a 12-character fingerprint: a SHA-256 prefix over what the allowlist authorizes for the target (URL, owner, methods, flags, path overrides, `base_path`, and for a `[target.credential]` its type and lower-cased header name). Credential values, `expires_at` and `[target.auth]` are not in it. A target without a credential keeps the fingerprint it had before the table existed. A baseline run warns when the fingerprint changed, because the two runs then authorized different things.
+The report shows a 12-character fingerprint: a SHA-256 prefix over what the allowlist authorizes for the target (URL, owner, methods, flags, path overrides, `base_path`, the certificates of `ca_file`, and for a `[target.credential]` its type and lower-cased header name). Credential values, `value_env`, `expires_at` and `[target.auth]` are not in it. A target without a credential keeps the fingerprint it had before the table existed. A baseline run warns when the fingerprint changed, because the two runs then authorized different things.
 
 ## Exit codes
 
@@ -374,11 +428,11 @@ The report shows a 12-character fingerprint: a SHA-256 prefix over what the allo
 | Code | Name | Meaning |
 |---|---|---|
 | 0 | ok | The run finished. Also 0 when triage was unavailable or degraded, and when checks were `not_run`, unless `--fail-on` turns one of those into 4 or 5. |
-| 1 | config | Invalid configuration, unknown target, unreadable file, bad `--only`, or any error found before a request. |
+| 1 | config | Invalid configuration, unknown target, unreadable file, bad `--only`, or any error found before a request. Also a report that cannot be written, which happens after the requests were sent. |
 | 2 | declined | You answered no, there was no terminal and no `--yes` or `--i-own-this`, or the command line was invalid. |
 | 3 | id-mismatch | Internal check failed: the triage verdicts do not match the findings. No report is written. This is a bug; please report it. |
 | 4 | findings | `--fail-on`: a vulnerable check at or above the threshold; with `--baseline`, one that is not `persisting`. |
-| 5 | incomplete | `--fail-on`: a check at or above the threshold timed out, got a 429 or had its credential rejected (401), or no check ran at all. |
+| 5 | incomplete | `--fail-on`: a check at or above the threshold timed out, hit a network error, got a 429, 502, 503 or 504 or had its credential rejected (401), or no check ran at all. |
 | 130 | interrupted | Ctrl+C. No report is written. |
 
 With several targets the batch exit follows [Several targets](#several-targets).

@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -190,6 +191,8 @@ impl std::error::Error for ScanError {}
 pub struct Prepared {
     pub catalog: Catalog,
     pub addr: SocketAddr,
+    /// How long each request waits; `--timeout` replaces the default.
+    pub timeout: Duration,
 }
 
 /// Everything that can fail before the first request: path overrides (against the full catalog), an expired
@@ -209,7 +212,11 @@ pub fn prepare(
         None => {}
     }
     let addr = runner::resolve_target(target).map_err(ScanError::Resolve)?;
-    Ok(Prepared { catalog, addr })
+    Ok(Prepared {
+        catalog,
+        addr,
+        timeout: runner::REQUEST_TIMEOUT,
+    })
 }
 
 /// Raw result of the run, before triage.
@@ -230,11 +237,12 @@ pub fn execute(
     let generated_at = OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .map_err(ScanError::Clock)?;
-    let findings = runner::run(
+    let findings = runner::run_with_timeout(
         &prepared.catalog,
         target,
         prepared.addr,
         &generated_at,
+        prepared.timeout,
         on_finding,
     );
     Ok(Run {
@@ -327,6 +335,7 @@ mod tests {
         let prepared = Prepared {
             catalog: config::load_catalog(config::DEFAULT_CATALOG).unwrap(),
             addr: "127.0.0.1:9".parse().unwrap(),
+            timeout: runner::REQUEST_TIMEOUT,
         };
         let Err(e) = execute(&prepared, &t.targets[0], &mut |_| {
             panic!("no check may run")

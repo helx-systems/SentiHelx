@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::io::Read;
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rand::distr::Alphanumeric;
 use rand::RngExt;
@@ -19,9 +19,10 @@ use crate::config::{self, Catalog, Identity, IdentityType, Target, TestDef};
 use crate::redact::{self, MASK};
 use crate::types::{Finding, Status};
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BODY: u64 = 1024 * 1024;
-const SNIPPET_CHARS: usize = 2000;
+/// A longer response value is not shown: a cut could leave half a secret, and masking it costs CPU.
+const MAX_SHOWN_VALUE: usize = 8 * 1024;
 const EVIL_ORIGIN: &str = "https://evil.example";
 /// Checks that `dispatch` knows how to run; `config::load_catalog` rejects any other on enabled checks.
 pub const CHECKS: [&str; 12] = [
@@ -159,6 +160,7 @@ pub fn resolve_target(target: &Target) -> Result<SocketAddr, RunnerError> {
 /// IP change mid-run: there is no test with a fake resolver because the guarantee is structural.
 /// `addr` comes from `resolve_target` and `run` receives neither a name nor a resolver, so it cannot re-resolve.
 /// If this signature ever takes something that resolves, that decision must be reopened.
+#[cfg(test)]
 pub fn run(
     catalog: &Catalog,
     target: &Target,
@@ -176,7 +178,7 @@ pub fn run(
     )
 }
 
-fn run_with_timeout(
+pub fn run_with_timeout(
     catalog: &Catalog,
     target: &Target,
     addr: SocketAddr,
@@ -230,7 +232,7 @@ pub fn with_path_override<'a>(target: &Target, t: &'a TestDef) -> Cow<'a, TestDe
 }
 
 /// Forms in which a credential can reappear in the target: the whole value, each `n=v` pair of a
-/// `a=1; b=2` value, each `v` of 8 or more characters and the `%`-encoded forms of all that.
+/// `a=1; b=2` value, each `v` of 8 or more characters, their percent-decoded form and the `%`-encoded forms of all that.
 /// Longest first, so a secret contained in another leaves no remainder. A short `v` is only masked as a pair.
 // ponytail: base64 is not covered; JSON and \/ escapes are derived to avoid leaks if the target reflects them.
 fn secrets(target: &Target) -> Vec<String> {
@@ -261,6 +263,14 @@ fn secrets(target: &Target) -> Vec<String> {
                 }
             }
         }
+        // A target may decode a cookie before echoing it. Short results would mask ordinary text.
+        let decoded: Vec<String> = forms
+            .iter()
+            .map(|form| (form, redact::pct_decode(form)))
+            .filter(|(form, plain)| *form != plain && plain.chars().count() >= 8)
+            .map(|(_, plain)| plain)
+            .collect();
+        forms.extend(decoded);
         for form in forms.clone() {
             let encoded = percent_encode(&form);
             // Some servers re-encode with lowercase hex digits (`%2f`); only the escapes change, never the secret's letters.
@@ -409,6 +419,8 @@ struct Resp {
     status: u16,
     headers: Vec<(String, String)>,
     body: String,
+    /// The time limit ran out while the body was still arriving: `body` is only its start.
+    cut: bool,
 }
 
 impl Resp {
@@ -432,8 +444,16 @@ impl Resp {
     }
 }
 
-fn build_client(host: &str, addr: SocketAddr, timeout: Duration) -> Result<Client, String> {
-    Client::builder()
+fn build_client(
+    host: &str,
+    addr: SocketAddr,
+    timeout: Duration,
+    ca: &[reqwest::Certificate],
+) -> Result<Client, String> {
+    // The target's `ca_file` is added to the built-in roots; verification itself has no switch.
+    ca.iter()
+        .cloned()
+        .fold(Client::builder(), |b, c| b.add_root_certificate(c))
         .resolve(host, addr)
         // Never follow: reqwest would drop only `Authorization` and `Cookie` on a cross-host hop, so a
         // `type = "header"` credential (X-Api-Key) would travel to the other host. If this ever changes, so does
@@ -449,7 +469,8 @@ fn net_err(e: reqwest::Error) -> Stop {
     if e.is_timeout() {
         Stop::TimedOut("the request timed out".into())
     } else {
-        Stop::NotRun(format!("network error: {}", e.without_url()))
+        // Degraded, not NotRun: a probe lost mid-scan must not let the CI gate pass.
+        Stop::Degraded(format!("network error: {}", e.without_url()))
     }
 }
 
@@ -461,13 +482,14 @@ fn sensitive_value(v: &str) -> Result<HeaderValue, Stop> {
     Ok(value)
 }
 
-/// A request with the body read bounded by `Read::take` (does not trust Content-Length).
+/// A request with the body read bounded by `Read::take` (does not trust Content-Length) and by `limit`.
 fn fetch(
     client: &Client,
     method: &str,
     url: &str,
     headers: &[(String, String)],
     credential: Option<&(String, String)>,
+    limit: Duration,
 ) -> Result<Resp, Stop> {
     let m = Method::from_bytes(method.to_ascii_uppercase().as_bytes())
         .map_err(|_| Stop::NotRun(format!("invalid HTTP method '{method}'")))?;
@@ -478,6 +500,7 @@ fn fetch(
     if let Some((k, v)) = credential {
         rb = rb.header(k.as_str(), sensitive_value(v)?);
     }
+    let started = Instant::now();
     let resp = rb.send().map_err(net_err)?;
     let status = resp.status().as_u16();
     let resp_headers = resp
@@ -490,27 +513,42 @@ fn fetch(
             )
         })
         .collect();
+    // The client's timeout is per read, so a body that drips would never end: `limit` bounds the whole request.
+    // shortcut: a read already waiting can add one more timeout; a deadline per read if that matters.
+    let mut reader = resp.take(MAX_BODY);
     let mut buf = Vec::new();
-    resp.take(MAX_BODY).read_to_end(&mut buf).map_err(|e| {
-        let timed_out = e.kind() == std::io::ErrorKind::TimedOut
-            || e.get_ref()
-                .and_then(|i| i.downcast_ref::<reqwest::Error>())
-                .is_some_and(reqwest::Error::is_timeout);
-        if timed_out {
-            Stop::TimedOut("reading the body timed out".into())
-        } else {
-            Stop::NotRun(format!("error reading the body: {e}"))
+    let mut chunk = [0u8; 8192];
+    let mut cut = false;
+    while !cut {
+        let n = reader.read(&mut chunk).map_err(|e| {
+            let timed_out = e.kind() == std::io::ErrorKind::TimedOut
+                || e.get_ref()
+                    .and_then(|i| i.downcast_ref::<reqwest::Error>())
+                    .is_some_and(reqwest::Error::is_timeout);
+            if timed_out {
+                Stop::TimedOut("reading the body timed out".into())
+            } else {
+                Stop::Degraded(format!("error reading the body: {e}"))
+            }
+        })?;
+        if n == 0 {
+            break;
         }
-    })?;
+        buf.extend_from_slice(&chunk[..n]);
+        cut = started.elapsed() >= limit && (buf.len() as u64) < MAX_BODY;
+    }
     Ok(Resp {
         status,
         headers: resp_headers,
         body: String::from_utf8_lossy(&buf).into_owned(),
+        cut,
     })
 }
 
 struct Ctx<'a> {
     client: Client,
+    /// Time limit of one request, body included.
+    timeout: Duration,
     origin: String,
     target: &'a Target,
     /// Declared credentials, replaced before the heuristic masking (see `pre_scrub`).
@@ -554,6 +592,21 @@ fn csp_is_nonce_or_hash(v: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"+/_-".contains(&c))
 }
 
+/// The source of a script directive that admits any host, if there is one.
+fn csp_any_source<'a>(values: &[&'a str]) -> Option<&'a str> {
+    if values
+        .iter()
+        .any(|v| v.eq_ignore_ascii_case("'strict-dynamic'"))
+    {
+        return None;
+    }
+    values.iter().copied().find(|v| {
+        ["*", "http:", "https:", "data:"]
+            .iter()
+            .any(|any| v.eq_ignore_ascii_case(any))
+    })
+}
+
 /// Does this directive allow `kind`? A valid nonce/hash overrides `'unsafe-inline'` (CSP3), also in
 /// styles; `'strict-dynamic'` overrides it only in scripts.
 fn csp_permits(values: &[&str], kind: &str, script: bool) -> bool {
@@ -571,15 +624,18 @@ impl<'a> Ctx<'a> {
     fn new(target: &'a Target, addr: SocketAddr, timeout: Duration) -> Result<Self, String> {
         let url = Url::parse(&target.url).map_err(|e| format!("invalid target URL: {e}"))?;
         let host = url.host_str().ok_or("target URL has no host")?.to_string();
+        let ca = target.ca_file.as_ref().map_or(&[][..], |c| &c.certs);
         Ok(Self {
-            client: build_client(&host, addr, timeout)?,
+            client: build_client(&host, addr, timeout, ca)?,
+            timeout,
             origin: url.origin().ascii_serialization(),
             target,
             secrets: secrets(target),
         })
     }
 
-    /// Sends a request, records it redacted and stops on 429.
+    /// Sends a request, records it redacted and stops on 429, 502, 503 or 504. The response body never enters the
+    /// `Finding`: it can hold personal data or secrets; checks read it in memory from the returned `Resp`.
     fn exec(
         &self,
         log: &mut Log,
@@ -587,19 +643,22 @@ impl<'a> Ctx<'a> {
         path: &str,
         headers: Vec<(String, String)>,
     ) -> Result<Resp, Stop> {
-        self.exec_with(log, method, path, headers, true)
+        let r = self.exec_any(log, method, path, headers)??;
+        if r.cut {
+            return Err(Stop::TimedOut("reading the body timed out".into()));
+        }
+        Ok(r)
     }
 
-    /// Same as `exec`; with `show_body = false` the body does not enter the `Finding` (target files that
-    /// may carry real secrets).
-    fn exec_with(
+    /// `exec` for a check that goes on when one request gets no answer: the inner error is that of the request
+    /// itself (network, timeout), the outer one stops the check. The body may be `cut`.
+    fn exec_any(
         &self,
         log: &mut Log,
         method: &str,
         path: &str,
         headers: Vec<(String, String)>,
-        show_body: bool,
-    ) -> Result<Resp, Stop> {
+    ) -> Result<Result<Resp, Stop>, Stop> {
         // Per-request too: a multi-probe check must not keep sending after the first Ctrl+C.
         if crate::is_interrupted() {
             return Err(Stop::NotRun("interrupted by Ctrl+C".into()));
@@ -629,31 +688,35 @@ impl<'a> Ctx<'a> {
             redact::mask_secrets(&pre_scrub(&url, &self.secrets)),
             shown
         ));
-        let resp = fetch(&self.client, method, &url, &headers, credential.as_ref())?;
+        let sent = fetch(
+            &self.client,
+            method,
+            &url,
+            &headers,
+            credential.as_ref(),
+            self.timeout,
+        );
+        let resp = match sent {
+            Ok(resp) => resp,
+            Err(stop) => return Ok(Err(stop)),
+        };
         // Marked only once the target answered: a refused connection carried nothing.
         log.authenticated |= credential.is_some();
-        // The body of a page seen through a login can hold personal data and tokens nobody declared; the
-        // checks that send the credential read only headers.
-        let show_body = show_body && credential.is_none();
-        let snippet: String = if show_body {
-            let body =
-                redact::strip_ansi(&redact::redact_body(&pre_scrub(&resp.body, &self.secrets)));
-            body.chars().take(SNIPPET_CHARS).collect()
-        } else {
-            format!("(body omitted, {} bytes)", resp.body.len())
-        };
         log.response.push_str(&format!(
-            "HTTP {}\n{}\n\n{}\n\n",
+            "HTTP {}\n{}\n\n(body omitted, {} bytes)\n\n",
             resp.status,
             header_lines(&resp.headers, &self.secrets),
-            snippet
+            resp.body.len()
         ));
         if (300..400).contains(&resp.status) {
             let loc = resp.header("location").unwrap_or("(no Location)");
             log.notes.push(format!(
                 "redirect {} not followed, Location: {}",
                 resp.status,
-                redact::mask_secrets(&pre_scrub(&redact::strip_ansi(loc), &self.secrets))
+                redact::mask_secrets(&pre_scrub(
+                    &redact::strip_ansi(&shown_value(loc)),
+                    &self.secrets
+                ))
             ));
         }
         if resp.status == 429 {
@@ -661,12 +724,77 @@ impl<'a> Ctx<'a> {
                 "the target answered 429 (rate limit)".into(),
             ));
         }
+        // A gateway error page is not the app: judging it would report its findings as fixed.
+        if matches!(resp.status, 502..=504) {
+            return Err(Stop::Degraded(format!(
+                "the target answered {}",
+                resp.status
+            )));
+        }
         // Only when the request carried the credential: a 401 to an anonymous check is that check's result.
         // A 403 is not this: it can be the finding.
         if credential.is_some() && resp.status == 401 {
             return Err(Stop::Degraded("credential rejected (401)".into()));
         }
-        Ok(resp)
+        Ok(Ok(resp))
+    }
+
+    /// Whether `r` redirects to another origin, which the scan is not allowed to follow.
+    fn leaves_origin(&self, r: &Resp) -> bool {
+        r.is_redirect()
+            && r.header("location").is_some_and(|location| {
+                Url::parse(&self.origin)
+                    .and_then(|base| base.join(location))
+                    .is_ok_and(|to| to.origin().ascii_serialization() != self.origin)
+            })
+    }
+
+    /// Whether `r`, the answer to `path`, redirects to the same path plus `/`.
+    fn adds_slash(&self, path: &str, r: &Resp) -> bool {
+        let (Ok(sent), Some(location), true) = (
+            self.target.request_path(path),
+            r.header("location"),
+            r.is_redirect(),
+        ) else {
+            return false;
+        };
+        Url::parse(&format!("{}{sent}", self.origin)).is_ok_and(|from| {
+            from.join(location).is_ok_and(|to| {
+                to.origin() == from.origin() && to.path() == format!("{}/", from.path())
+            })
+        })
+    }
+
+    /// A 401 or a 500 that a second, unrelated page answers too is the whole site's answer (an access wall, a
+    /// broken deploy): the check cannot see the app. `path` is the one that answered `status`.
+    fn site_wide(
+        &self,
+        log: &mut Log,
+        path: &str,
+        status: u16,
+        headers: Vec<(String, String)>,
+    ) -> Result<(), Stop> {
+        if !matches!(status, 401 | 500) {
+            return Ok(());
+        }
+        if !config::method_allowed(self.target, "GET") {
+            return Err(Stop::NotRun(format!(
+                "{path} answered {status} and GET is not in allowed_methods, so whether the whole site does cannot be told: allow it"
+            )));
+        }
+        let random = nonce();
+        let other = if path == "/" {
+            log.probes.push(random.clone());
+            format!("/sentihelx-{random}")
+        } else {
+            "/".to_string()
+        };
+        if self.exec(log, "GET", &other, headers)?.status == status {
+            return Err(Stop::NotRun(format!(
+                "the whole site answers {status}, so the check cannot see the app: scan an environment without the access wall or the error"
+            )));
+        }
+        Ok(())
     }
 
     /// The header `[target.credential]` travels in, for a check in `CREDENTIAL_CHECKS`. A header of the same
@@ -691,8 +819,8 @@ impl<'a> Ctx<'a> {
             "cors_matrix" => self.cors(t, log),
             "auth_bypass_baseline" => self.auth_bypass(t, log),
             "idor_cross_identity" => self.idor(t, now, log),
-            "cookie_flags" => self.cookie_flags(t, log),
-            "cookie_samesite" => self.cookie_samesite(t, log),
+            "cookie_flags" => self.cookie_flags(t, now, log),
+            "cookie_samesite" => self.cookie_samesite(t, now, log),
             "security_headers" => self.security_headers(t, log),
             "exposed_files" => self.exposed_files(t, log),
             "methods_allow_dangerous" => self.methods_allow_dangerous(t, log),
@@ -711,6 +839,7 @@ impl<'a> Ctx<'a> {
         if r.is_redirect() {
             return Err(redirect_not_run(path, r.status));
         }
+        self.site_wide(log, path, r.status, vec![])?;
         let policies: Vec<&str> = r
             .headers_named("content-security-policy")
             .flat_map(|v| v.split(','))
@@ -745,19 +874,37 @@ impl<'a> Ctx<'a> {
                 })
                 .collect();
             let Some((name, _)) = governing.iter().flatten().next() else {
-                if script {
-                    return Ok(
-                        "VULNERABLE: the CSP does not restrict scripts (no script-src or default-src)"
-                            .into(),
-                    );
+                return Ok(if script {
+                    "VULNERABLE: the CSP does not restrict scripts (no script-src or default-src)"
+                } else {
+                    "VULNERABLE: the CSP does not restrict styles (no style-src-elem, style-src or default-src)"
                 }
-                continue;
+                .into());
             };
             if governing
                 .iter()
                 .all(|g| g.as_ref().is_none_or(|(_, v)| csp_permits(v, kind, script)))
             {
                 return Ok(format!("VULNERABLE: {name} allows {kind}"));
+            }
+        }
+        // `*` or a bare scheme lets a script come from anywhere; 'strict-dynamic' makes the browser ignore them.
+        if script {
+            let open: Vec<_> = policies
+                .iter()
+                .map(|p| {
+                    CSP_SCRIPT_ELEM
+                        .iter()
+                        .find_map(|name| csp_directive(p, name).map(|v| (*name, v)))
+                        .map(|(name, v)| (name, csp_any_source(&v)))
+                })
+                .collect();
+            if open.iter().flatten().all(|(_, source)| source.is_some()) {
+                if let Some((name, Some(source))) = open.iter().flatten().next() {
+                    return Ok(format!(
+                        "VULNERABLE: {name} allows {source}, so a script can come from anywhere"
+                    ));
+                }
             }
         }
         let (own, kinds): (&str, &[&str]) = if script {
@@ -773,42 +920,183 @@ impl<'a> Ctx<'a> {
 
     fn cors(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
         let path = path_of(t)?;
-        let mut found = None;
-        for origin in [self.origin.as_str(), EVIL_ORIGIN, "null"] {
-            let headers = vec![
-                ("Origin".into(), origin.into()),
-                ("Access-Control-Request-Method".into(), "GET".into()),
-            ];
-            let r = self.exec(log, &t.method, path, headers)?;
-            // The browser trims OWS but compares byte by byte (case-sensitive) and
-            // rejects multiple ACAO: a single header counts as a reflection.
-            let mut acao = r.headers_named("access-control-allow-origin");
-            let reflected =
-                matches!((acao.next(), acao.next()), (Some(v), None) if v.trim() == origin);
-            let mut acac = r.headers_named("access-control-allow-credentials");
-            let creds = matches!((acac.next(), acac.next()), (Some(v), None) if v.trim() == "true");
-            if origin != self.origin && reflected && creds && found.is_none() {
-                found = Some(origin.to_string());
+        let ask = |log: &mut Log, method: &str, origin: &str| {
+            let mut headers = vec![("Origin".into(), origin.to_string())];
+            if method != "GET" {
+                headers.push(("Access-Control-Request-Method".into(), "GET".into()));
+            }
+            self.exec(log, method, path, headers)
+        };
+        let host = Url::parse(&self.origin)
+            .ok()
+            .and_then(|url| url.domain().map(str::to_string));
+        let port = self
+            .origin
+            .rsplit_once(':')
+            .filter(|(_, port)| port.parse::<u16>().is_ok())
+            .map_or(String::new(), |(_, port)| format!(":{port}"));
+        // Lookalikes of the own host: what an `endsWith(host)` or `startsWith(origin)` allowlist lets in. An IP has
+        // none that a browser accepts, and a port before `.evil.example` would not be a valid origin either.
+        let suffix = host.as_ref().map(|h| format!("https://evil{h}{port}"));
+        let prefix = host.as_ref().and_then(|h| {
+            let (scheme, _) = self.origin.split_once("://")?;
+            Some(format!("{scheme}://{h}.evil.example"))
+        });
+        // The suffix goes last: it is the one that may be the owner's, so any other reflection is reported first.
+        let foreign: Vec<&str> = [EVIL_ORIGIN, "null"]
+            .into_iter()
+            .chain(prefix.as_deref())
+            .chain(suffix.as_deref())
+            .collect();
+        // The method and the origin of the first reflection.
+        let mut found: Option<(&str, &str)> = None;
+        let own = ask(log, &t.method, &self.origin)?;
+        let mut preflight_cors = own.header("access-control-allow-origin").is_some();
+        let mut last = own;
+        for origin in &foreign {
+            last = ask(log, &t.method, origin)?;
+            preflight_cors |= last.header("access-control-allow-origin").is_some();
+            if found.is_none() && reflects_with_credentials(&last, origin) {
+                found = Some((&t.method, origin));
             }
         }
-        Ok(match found {
-            Some(o) => format!(
-                "VULNERABLE: reflects the origin '{o}' with Access-Control-Allow-Credentials: true"
-            ),
-            None => "OK: does not reflect foreign origins or null together with credentials".into(),
-        })
+        if found.is_none() {
+            if self.leaves_origin(&last) {
+                return Err(off_origin_not_run(path, last.status));
+            }
+            // With an Origin, like every request of this check, so no other header takes its name.
+            let origin = vec![("Origin".into(), self.origin.clone())];
+            self.site_wide(log, path, last.status, origin)?;
+        }
+        // Some servers answer CORS only on the request itself (nginx `add_header`, Express routes).
+        if found.is_none() && !preflight_cors {
+            if !config::method_allowed(self.target, "GET") {
+                return Err(Stop::NotRun(
+                    "no preflight answered with CORS headers and GET is not in allowed_methods: allow it so the response itself can be read".into(),
+                ));
+            }
+            let mut route_exists = false;
+            for origin in &foreign {
+                let r = ask(log, "GET", origin)?;
+                if reflects_with_credentials(&r, origin) {
+                    found = Some(("GET", origin));
+                    break;
+                }
+                // Either there is no such route, or it refuses foreign origins: the own origin tells.
+                if !r.is_2xx() && !route_exists {
+                    let own = ask(log, "GET", &self.origin)?;
+                    if !own.is_2xx() {
+                        return Err(Stop::NotRun(format!(
+                            "no preflight answered with CORS headers and GET {path} answered {}: point [target.paths] cors-reflected-credentials at an existing API route",
+                            own.status
+                        )));
+                    }
+                }
+                route_exists = true;
+            }
+        }
+        let Some((method, mut origin)) = found else {
+            return Ok(
+                "OK: does not reflect foreign origins or null together with credentials".into(),
+            );
+        };
+        // `evilapp.example.com` is also a subdomain of `example.com`, which its owner may allow on purpose: find the
+        // highest parent whose subdomains are all allowed, then ask from just outside it.
+        let outside;
+        if Some(origin) == suffix.as_deref() {
+            let mut allowed = None;
+            let mut rest = host.as_deref().unwrap_or_default();
+            while let Some((_, parent)) = rest.split_once('.').filter(|(_, p)| p.contains('.')) {
+                let sibling = format!("https://sentihelx.{parent}{port}");
+                if !reflects_with_credentials(&ask(log, method, &sibling)?, &sibling) {
+                    break;
+                }
+                allowed = Some(parent);
+                rest = parent;
+            }
+            if let Some(parent) = allowed {
+                outside = format!("https://evil{parent}{port}");
+                if !reflects_with_credentials(&ask(log, method, &outside)?, &outside) {
+                    return Err(Stop::NotRun(format!(
+                        "every subdomain of {parent} is allowed with credentials, and no other origin tried is: that is a finding only if someone else can publish on one of them"
+                    )));
+                }
+                origin = &outside;
+            }
+        }
+        Ok(format!(
+            "VULNERABLE: reflects the origin '{origin}' with Access-Control-Allow-Credentials: true"
+        ))
     }
 
     fn auth_bypass(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
         let random = nonce();
         log.probes.push(random.clone());
+        // Next to the protected path, so an app mounted below a prefix answers both.
+        let route = path_of(t)?.split('?').next().unwrap_or_default();
+        let parent = route
+            .trim_end_matches('/')
+            .rsplit_once('/')
+            .map_or("", |(parent, _)| parent);
         let protected = self.exec(log, &t.method, path_of(t)?, vec![])?;
-        let baseline = self.exec(log, &t.method, &format!("/sentihelx-{random}"), vec![])?;
+        if self.leaves_origin(&protected) {
+            return Err(off_origin_not_run(path_of(t)?, protected.status));
+        }
+        if self.adds_slash(path_of(t)?, &protected) {
+            return Err(Stop::NotRun(format!(
+                "{0} redirects to {0}/, where the page is: set [target.paths] auth-bypass-admin = \"{0}/\"",
+                path_of(t)?
+            )));
+        }
+        let baseline = self.exec(
+            log,
+            &t.method,
+            &format!("{parent}/sentihelx-{random}"),
+            vec![],
+        )?;
+        if protected.status == baseline.status {
+            self.site_wide(log, path_of(t)?, protected.status, vec![])?;
+        }
+        if protected.is_2xx() && protected.body.trim().is_empty() {
+            return Err(Stop::NotRun(format!(
+                "the protected path answers {} with no body, so there is no content to judge: point [target.paths] at the page or API route that shows data",
+                protected.status
+            )));
+        }
         let distinct = !baseline.is_2xx() || protected.body != baseline.body;
+        if protected.is_2xx() && is_script_shell(&protected.body) {
+            return Err(Stop::NotRun(
+                "the protected path answers an empty page that JavaScript fills in, which does not tell a login from an open panel: open it without a session, or point [target.paths] at the API route that serves its data".into(),
+            ));
+        }
+        // A catch-all that changes on every request differs from any baseline: a second random path tells.
+        if protected.is_2xx() && baseline.is_2xx() && distinct {
+            let random = nonce();
+            log.probes.push(random.clone());
+            let second = self.exec(
+                log,
+                &t.method,
+                &format!("{parent}/sentihelx-{random}"),
+                vec![],
+            )?;
+            if (second.status, &second.body) != (baseline.status, &baseline.body) {
+                return Err(Stop::NotRun(
+                    "two random paths answer differently, so content that differs from them proves nothing: open the path without a session and check by hand".into(),
+                ));
+            }
+        }
         Ok(if protected.is_2xx() && distinct {
+            let password = has_password_field(&protected.body);
+            // The LLM sees request and response only, not the verdict.
+            log.response.push_str(&format!(
+                "password field in the body: {}\n\n",
+                if password { "present" } else { "absent" }
+            ));
             format!(
-                "VULNERABLE: the protected path answers {} with content different from the baseline ({}); a 200 different from the baseline may be a login screen: verify by hand",
-                protected.status, baseline.status
+                "VULNERABLE: the protected path answers {} with content different from the baseline ({}); a 200 different from the baseline may be a login screen: verify by hand{}",
+                protected.status,
+                baseline.status,
+                if password { "; the body has a password field" } else { "" }
             )
         } else {
             format!(
@@ -822,38 +1110,89 @@ impl<'a> Ctx<'a> {
         let Some(auth) = &self.target.auth else {
             return Err(Stop::NotRun("second identity missing".into()));
         };
-        let expired = config::identity_expired(&auth.identity_b, now)
-            .map_err(|e| Stop::NotRun(format!("invalid credential date: {e}")))?;
-        if expired {
-            return Err(Stop::NotRun("credential expired".into()));
+        for identity in [&auth.identity_a, &auth.identity_b] {
+            if config::identity_expired(identity, now)
+                .map_err(|e| Stop::NotRun(format!("invalid credential date: {e}")))?
+            {
+                return Err(Stop::NotRun("credential expired".into()));
+            }
         }
         let tpl = t
             .path_template
             .as_deref()
             .ok_or_else(|| Stop::NotRun("the check does not define path_template".into()))?;
-        let path = tpl.replace("{id}", &auth.identity_a.resource_id);
-        // A's resource is the personal data the check proves leaks: only its status and size reach the report.
-        let r = self.exec_with(
-            log,
-            &t.method,
-            &path,
-            vec![credential(&auth.identity_b)],
-            false,
-        )?;
-        Ok(if r.is_2xx() && !r.body.trim().is_empty() {
-            format!(
+        let mut get = |who: &Identity, owner: &Identity| {
+            let path = tpl.replace("{id}", &owner.resource_id);
+            self.exec(log, &t.method, &path, vec![credential(who)])
+        };
+        let (a, b) = (&auth.identity_a, &auth.identity_b);
+        // Controls: without both identities reading their own resource, B's answer on A's proves nothing.
+        let own = |name: &str, r: Resp| {
+            if r.is_2xx() && !r.body.trim().is_empty() {
+                return Ok(r);
+            }
+            Err(Stop::NotRun(format!(
+                "identity {name} could not read its own resource ({}, {} bytes): check its value and resource_id, and the path in [target.paths]",
+                r.status,
+                r.body.len()
+            )))
+        };
+        let a_own = own("A", get(a, a)?)?;
+        let b_own = own("B", get(b, b)?)?;
+        let cross = get(b, a)?;
+        if cross.status >= 500 {
+            return Err(Stop::NotRun(format!(
+                "identity B received {} on A's resource, which neither refuses nor serves it: check the server log",
+                cross.status
+            )));
+        }
+        if !cross.is_2xx() || cross.body.trim().is_empty() {
+            return Ok(format!(
+                "OK: identity B received {} on A's resource",
+                cross.status
+            ));
+        }
+        if a_own.body == b_own.body {
+            return Err(Stop::NotRun(
+                "both resources answer the same content, so the id does not select it: point [target.paths] at an API route that returns each identity's own data".into(),
+            ));
+        }
+        if cross.body == b_own.body {
+            Ok(format!(
+                "OK: identity B received its own data ({}) on A's resource",
+                cross.status
+            ))
+        } else if cross.body == a_own.body {
+            // Anyone reads a public resource: asked only here, so a normal scan sends three requests.
+            let path = tpl.replace("{id}", &a.resource_id);
+            let anonymous = self.exec(log, &t.method, &path, vec![])?;
+            if anonymous.is_2xx() && anonymous.body == a_own.body {
+                return Err(Stop::NotRun(
+                    "the resource is public (it answers the same without any credential): use a private one as identity A's resource_id".into(),
+                ));
+            }
+            Ok(format!(
                 "VULNERABLE: identity B read identity A's resource ({})",
-                r.status
-            )
+                cross.status
+            ))
         } else {
-            format!("OK: identity B received {} on A's resource", r.status)
-        })
+            Err(Stop::NotRun(
+                "identity B received content that is neither A's resource nor its own (a timestamp or a token in the body, or an error answered with 200): open A's resource as B and check by hand".into(),
+            ))
+        }
     }
 
     /// Only names and flags of each `Set-Cookie`: the value never leaves this function.
-    fn cookie_flags(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
+    fn cookie_flags(&self, t: &TestDef, now: &str, log: &mut Log) -> Result<String, Stop> {
         let r = self.exec(log, &t.method, path_of(t)?, vec![])?;
-        let lines: Vec<&str> = r.headers_named("set-cookie").collect();
+        let lines = live_cookies(&r, now);
+        // Cookies that an error page does set are facts; their absence says nothing about the app.
+        if lines.is_empty() {
+            if self.leaves_origin(&r) {
+                return Err(off_origin_not_run(path_of(t)?, r.status));
+            }
+            self.site_wide(log, path_of(t)?, r.status, vec![])?;
+        }
         let mut verdict = cookie_verdict(&lines, self.origin.starts_with("https://"));
         let cookie_credential = self
             .target
@@ -869,9 +1208,9 @@ impl<'a> Ctx<'a> {
     }
 
     /// Only names and flags of each `Set-Cookie`, like `cookie_flags`. Its own request, as every check does.
-    fn cookie_samesite(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
+    fn cookie_samesite(&self, t: &TestDef, now: &str, log: &mut Log) -> Result<String, Stop> {
         let r = self.exec(log, &t.method, path_of(t)?, vec![])?;
-        let lines: Vec<&str> = r.headers_named("set-cookie").collect();
+        let lines = live_cookies(&r, now);
         if lines.is_empty() {
             return Err(Stop::NotRun("no cookies set".into()));
         }
@@ -884,6 +1223,7 @@ impl<'a> Ctx<'a> {
         // The browser renders no page from a redirect, so nosniff, Referrer-Policy and framing apply to the
         // page it lands on; HSTS and a version banner apply to any response.
         let redirect = r.is_redirect();
+        self.site_wide(log, path, r.status, vec![])?;
         let mut missing = Vec::new();
         if !redirect {
             if !r.headers_named("x-content-type-options").any(|v| {
@@ -985,6 +1325,9 @@ impl<'a> Ctx<'a> {
             vec![("X-Sentihelx-Trace".into(), marker.clone())],
         )?;
         if r.is_2xx() && r.body.contains(&marker) {
+            // The LLM sees request and response only, not the verdict: the echo is recorded as a fact.
+            log.response
+                .push_str("request header value in the body: present\n\n");
             Ok(format!(
                 "VULNERABLE: TRACE answered {} and the body repeats the request header sent",
                 r.status
@@ -1016,19 +1359,14 @@ impl<'a> Ctx<'a> {
             ("a protocol-relative URL", format!("//{host}/")),
         ];
         let mut redirects = 0;
+        let mut forwarded = false;
         let mut last = 0;
         for (i, (param, (kind, payload))) in REDIRECT_PARAMS
             .iter()
             .flat_map(|p| payloads.iter().map(move |x| (p, x)))
             .enumerate()
         {
-            let r = self.exec_with(
-                log,
-                &t.method,
-                &format!("{path}?{param}={payload}"),
-                vec![],
-                false,
-            )?;
+            let r = self.exec(log, &t.method, &format!("{path}?{param}={payload}"), vec![])?;
             if i == 0 && matches!(r.status, 404 | 405 | 410) {
                 return Err(Stop::NotRun(format!(
                     "{path} answered {}: there is no such route",
@@ -1044,14 +1382,25 @@ impl<'a> Ctx<'a> {
                 locations.next(),
                 locations.next(),
             ) {
-                redirects += 1;
                 if lands_on(&self.origin, location, &host) {
                     return Ok(format!(
                         "VULNERABLE: ?{param}= with {kind} redirects ({}) to the host it was given",
                         r.status
                     ));
                 }
+                // The same route again (a trailing slash, a language prefix, www or https) or a sign-in page says nothing: the
+                // page that decides what to do with the parameter was not asked.
+                match moved_route(&self.origin, location, path, &host) {
+                    Some(Move::WithParameter) => forwarded = true,
+                    Some(Move::Origin) => {}
+                    None => redirects += 1,
+                }
             }
+        }
+        if forwarded {
+            return Err(Stop::NotRun(format!(
+                "{path} redirects to a page that receives the parameter: point [target.paths] open-redirect-param at that page"
+            )));
         }
         if redirects == 0 {
             return Err(Stop::NotRun(format!(
@@ -1063,7 +1412,7 @@ impl<'a> Ctx<'a> {
         ))
     }
 
-    /// `path` is the base (e.g. `/`). The body of the files does not enter the `Finding`: only marker and length.
+    /// `path` is the base (e.g. `/`). Only the presence of each marker is recorded.
     fn exposed_files(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
         let base = path_of(t)?.trim_end_matches('/');
         let random = nonce();
@@ -1075,6 +1424,10 @@ impl<'a> Ctx<'a> {
             vec![],
         )?;
         let mut found = Vec::new();
+        // Probes without an answer: a server that hangs on one path still has the others to be asked.
+        let mut unanswered = Vec::new();
+        let mut timed_out = false;
+        let started = Instant::now();
         for (rel, default_marker) in [
             (GIT_HEAD, "ref: "),
             (GIT_CONFIG, "[core]"),
@@ -1088,16 +1441,30 @@ impl<'a> Ctx<'a> {
             ("/metrics", "# HELP"),
             ("/server-status", "Apache Server Status"),
         ] {
-            let r = match self.exec_with(log, &t.method, &format!("{base}{rel}"), vec![], false) {
-                Ok(r) => r,
-                // No retry on a 429 or a timeout: an already confirmed exposure is not lost.
+            // shortcut: the check's limit is six request timeouts, enough for four paths that hang.
+            if started.elapsed() >= self.timeout * 6 {
+                timed_out = true;
+                unanswered.push(format!("{rel} (not sent: the check ran out of time)"));
+                continue;
+            }
+            let r = match self.exec_any(log, &t.method, &format!("{base}{rel}"), vec![]) {
+                Ok(Ok(r)) => r,
+                // No retry on a failed probe.
+                Ok(Err(Stop::TimedOut(m))) => {
+                    timed_out = true;
+                    unanswered.push(format!("{rel} ({m})"));
+                    continue;
+                }
+                Ok(Err(Stop::NotRun(m) | Stop::Degraded(m))) => {
+                    unanswered.push(format!("{rel} ({m})"));
+                    continue;
+                }
+                // What stops the check (429, a gateway error) does not lose a confirmed exposure.
                 Err(Stop::NotRun(m) | Stop::TimedOut(m) | Stop::Degraded(m))
                     if !found.is_empty() =>
                 {
-                    return Ok(format!(
-                        "VULNERABLE: {}; incomplete probes: {rel} ({m})",
-                        found.join("; ")
-                    ));
+                    unanswered.push(format!("{rel} ({m})"));
+                    break;
                 }
                 Err(stop) => return Err(stop),
             };
@@ -1108,6 +1475,10 @@ impl<'a> Ctx<'a> {
                 "marker of {rel}: {}\n\n",
                 if marked { "present" } else { "absent" }
             ));
+            if r.cut && !(r.is_2xx() && marked) {
+                timed_out = true;
+                unanswered.push(format!("{rel} (reading the body timed out)"));
+            }
             if r.is_2xx() && distinct && marked {
                 let marker = if rel == GIT_HEAD && !r.body.trim_start().starts_with("ref: ") {
                     if r.body.trim().len() == 64 {
@@ -1125,15 +1496,43 @@ impl<'a> Ctx<'a> {
                 ));
             }
         }
+        if found.is_empty() && !unanswered.is_empty() {
+            let why = format!("incomplete probes: {}", unanswered.join(", "));
+            return Err(if timed_out {
+                Stop::TimedOut(why)
+            } else {
+                Stop::Degraded(why)
+            });
+        }
+        if found.is_empty() {
+            let asked = format!("{base}/sentihelx-{random}");
+            if self.leaves_origin(&baseline) {
+                return Err(off_origin_not_run(&format!("{base}/"), baseline.status));
+            }
+            self.site_wide(log, &asked, baseline.status, vec![])?;
+        }
         Ok(if found.is_empty() {
             format!(
                 "OK: no sensitive files exposed (.git/HEAD, .git/config, .env, .DS_Store, backup.zip, debug endpoints and docs) (baseline {})",
                 baseline.status
             )
         } else {
-            format!("VULNERABLE: {}", found.join("; "))
+            let mut verdict = format!("VULNERABLE: {}", found.join("; "));
+            if !unanswered.is_empty() {
+                verdict += &format!("; incomplete probes: {}", unanswered.join(", "));
+            }
+            verdict
         })
     }
+}
+
+/// The browser trims OWS but compares byte by byte (case-sensitive) and rejects multiple values: only a single
+/// header of each counts.
+fn reflects_with_credentials(r: &Resp, origin: &str) -> bool {
+    let mut acao = r.headers_named("access-control-allow-origin");
+    let mut acac = r.headers_named("access-control-allow-credentials");
+    matches!((acao.next(), acao.next()), (Some(v), None) if v.trim() == origin)
+        && matches!((acac.next(), acac.next()), (Some(v), None) if v.trim() == "true")
 }
 
 /// Effective anti-framing. If any CSP carries `frame-ancestors`, the CSP decides (HTML then ignores
@@ -1177,7 +1576,7 @@ const CSRF_COOKIES: [&str; 2] = ["XSRF-TOKEN", "csrftoken"];
 
 /// Name and lower-cased attributes of a `Set-Cookie` line. Without a valid `=` the first segment is the cookie's
 /// value: the name comes out as the mask and the value never reaches the evidence.
-fn cookie_parts(line: &str) -> (&str, Vec<String>) {
+fn cookie_parts(line: &str) -> (String, Vec<String>) {
     let mut parts = line.split(';');
     let name = parts
         .next()
@@ -1185,7 +1584,45 @@ fn cookie_parts(line: &str) -> (&str, Vec<String>) {
         .map(|(n, _)| n.trim())
         .filter(|n| redact::is_cookie_name(n))
         .unwrap_or(redact::MASK);
+    let name = match shown_value(name) {
+        Cow::Owned(note) => note,
+        Cow::Borrowed(name) => redact::mask_secrets(name),
+    };
     (name, parts.map(|a| a.trim().to_ascii_lowercase()).collect())
+}
+
+/// The `Set-Cookie` lines that set a cookie: one with an empty value or already expired removes it, and its
+/// flags protect nothing.
+fn live_cookies<'a>(r: &'a Resp, now: &str) -> Vec<&'a str> {
+    // shortcut: an `Expires` earlier this same year counts as live (it errs towards judging it).
+    let year: u32 = now.get(..4).and_then(|y| y.parse().ok()).unwrap_or(0);
+    r.headers_named("set-cookie")
+        .filter(|line| !removes_cookie(line, year))
+        .collect()
+}
+
+fn removes_cookie(line: &str, year: u32) -> bool {
+    let mut parts = line.split(';');
+    let value = parts.next().and_then(|c| c.split_once('=')).map(|(_, v)| v);
+    if value.is_some_and(|v| matches!(v.trim(), "" | "\"\"")) {
+        return true;
+    }
+    let attr = |name: &str| {
+        line.split(';').skip(1).find_map(|a| {
+            let (k, v) = a.split_once('=')?;
+            k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+        })
+    };
+    // `Max-Age` wins over `Expires` (RFC 6265 5.3).
+    if let Some(max_age) = attr("max-age").and_then(|v| v.parse::<i64>().ok()) {
+        return max_age <= 0;
+    }
+    attr("expires").is_some_and(|date| {
+        date.split([' ', '-'])
+            .filter(|token| token.len() == 4)
+            .find_map(|token| token.parse::<u32>().ok())
+            .is_some_and(|y| y < year)
+    })
 }
 
 /// RFC 6265 5.2: the attribute is recognized by its name; the value of `HttpOnly=x` is ignored.
@@ -1193,6 +1630,57 @@ fn has_attr(attrs: &[String], flag: &str) -> bool {
     attrs
         .iter()
         .any(|a| a.split('=').next().is_some_and(|k| k.trim() == flag))
+}
+
+/// `type="password"` with any casing and quoting.
+fn has_password_field(body: &str) -> bool {
+    body.to_ascii_lowercase()
+        .replace(
+            |c: char| c == '"' || c == '\'' || c.is_ascii_whitespace(),
+            "",
+        )
+        .contains("type=password")
+}
+
+/// An HTML page with scripts and nothing else to read: no text, no field, no frame and no data for the script.
+fn is_script_shell(body: &str) -> bool {
+    let mut page = body.to_ascii_lowercase();
+    // shortcut: data is recognized by a quoted JSON key, plain or escaped (inline, or in an attribute as Inertia
+    // does); a `{users:[..]}` literal is not, and gives not_run instead of a finding.
+    if !page.contains("<script")
+        || [
+            "\":", "\" :", "&quot;:", "&#34;:", "\\u0022:", "<input", "<iframe", "<frame",
+        ]
+        .iter()
+        .any(|content| page.contains(content))
+    {
+        return false;
+    }
+    for (open, close) in [
+        ("<!--", "-->"),
+        ("<script", "</script>"),
+        ("<style", "</style>"),
+        ("<noscript", "</noscript>"),
+        ("<title", "</title>"),
+    ] {
+        let mut kept = String::new();
+        let mut rest = page.as_str();
+        while let Some((before, block)) = rest.split_once(open) {
+            let Some((_, after)) = block.split_once(close) else {
+                return false;
+            };
+            kept.push_str(before);
+            rest = after;
+        }
+        kept.push_str(rest);
+        page = kept;
+    }
+    page.split('<')
+        .enumerate()
+        .all(|(i, part)| match part.split_once('>') {
+            Some((_, text)) if i > 0 => text.trim().is_empty(),
+            _ => part.trim().is_empty(),
+        })
 }
 
 /// `cookie_flags` verdict over the `Set-Cookie` lines. `Secure` is only required on https;
@@ -1337,7 +1825,7 @@ fn version_disclosure(r: &Resp, secrets: &[String]) -> Option<String> {
         .flat_map(|name| r.headers_named(name).map(move |v| (*name, v)))
         .filter(|(_, v)| has_version(v))
         .map(|(name, v)| {
-            let masked = redact::mask_secrets(&pre_scrub(v, secrets));
+            let masked = redact::mask_secrets(&pre_scrub(&shown_value(v), secrets));
             let banner: String = masked.chars().take(60).collect();
             format!("{name}: {banner}")
         })
@@ -1354,6 +1842,31 @@ fn lands_on(origin: &str, location: &str, host: &str) -> bool {
     Url::parse(origin)
         .and_then(|base| base.join(location))
         .is_ok_and(|url| url.host_str().is_some_and(|h| h.eq_ignore_ascii_case(host)))
+}
+
+enum Move {
+    /// The parameter travels to the page that decides what to do with it.
+    WithParameter,
+    /// The route moved to another origin and the parameter was dropped.
+    Origin,
+}
+
+/// Whether `location` says nothing about the parameter: the requested `path` somewhere else, or a local page that
+/// receives the made-up `host` in its query.
+fn moved_route(origin: &str, location: &str, path: &str, host: &str) -> Option<Move> {
+    let url = Url::parse(origin).ok()?.join(location).ok()?;
+    let local = url.origin().ascii_serialization() == origin;
+    let same_route = url
+        .path()
+        .trim_end_matches('/')
+        .ends_with(path.trim_end_matches('/'));
+    let carried = url
+        .query_pairs()
+        .any(|(_, v)| v.to_ascii_lowercase().contains(host));
+    if carried && (local || same_route) {
+        return Some(Move::WithParameter);
+    }
+    (same_route && !local).then_some(Move::Origin)
 }
 
 /// Methods `methods_allow_dangerous` looks for in `Allow` and `Public` (PATCH and CONNECT do not count).
@@ -1378,6 +1891,8 @@ const VALID_REFERRER_POLICIES: [&str; 7] = [
 /// Expected marker per probed file (text or binary signature; the body is already lossily decoded,
 /// and the signatures are ASCII/control, so they survive).
 fn has_marker(rel: &str, body: &str) -> bool {
+    // A UTF-8 byte order mark is not part of the file's content.
+    let body = body.strip_prefix('\u{feff}').unwrap_or(body);
     let t = body.trim();
     if rel == GIT_HEAD {
         t.starts_with("ref: ")
@@ -1421,6 +1936,10 @@ fn json_has_key(body: &str, key: &str) -> bool {
 
 /// Any `KEY=...` line with a valid identifier (allows `export`).
 fn has_env_line(body: &str) -> bool {
+    // HTML with one attribute per line (Prettier) reads as `name=value` lines.
+    if body.trim_start().starts_with('<') {
+        return false;
+    }
     body.lines().any(|l| {
         let l = l.trim_start();
         let l = l.strip_prefix("export ").unwrap_or(l).trim_start();
@@ -1435,6 +1954,12 @@ fn has_env_line(body: &str) -> bool {
 }
 
 /// Random 16-character suffix for paths that must not exist on the target.
+fn off_origin_not_run(path: &str, status: u16) -> Stop {
+    Stop::NotRun(format!(
+        "{path} redirects ({status}) to another origin, which the scan does not follow: list the origin it lands on in targets.toml and scan that one"
+    ))
+}
+
 fn redirect_not_run(path: &str, status: u16) -> Stop {
     Stop::NotRun(format!(
         "{path} answered a redirect ({status}): point [target.paths] at the page it lands on"
@@ -1465,15 +1990,27 @@ fn credential(id: &Identity) -> (String, String) {
 }
 
 fn header_lines(headers: &[(String, String)], secrets: &[String]) -> String {
-    let scrubbed: Vec<(String, String)> = headers
+    headers
         .iter()
-        .map(|(k, v)| (k.clone(), pre_scrub(v, secrets)))
-        .collect();
-    redact::redact_headers(&scrubbed)
-        .iter()
-        .map(|(k, v)| format!("{k}: {v}"))
+        .map(|(k, v)| match shown_value(v) {
+            // The size note skips the masking by name, which would hide it.
+            Cow::Owned(note) => format!("{k}: {note}"),
+            Cow::Borrowed(v) => {
+                let masked = redact::redact_headers(&[(k.clone(), pre_scrub(v, secrets))]);
+                format!("{k}: {}", masked[0].1)
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// `v`, or only its size when it is over `MAX_SHOWN_VALUE`.
+fn shown_value(v: &str) -> Cow<'_, str> {
+    if v.len() > MAX_SHOWN_VALUE {
+        Cow::Owned(format!("({} bytes, not shown)", v.len()))
+    } else {
+        Cow::Borrowed(v)
+    }
 }
 
 #[cfg(test)]
@@ -1601,6 +2138,7 @@ mod tests {
 
     fn identity(type_: IdentityType, value: &str, id: &str, expires: Option<&str>) -> Identity {
         Identity {
+            value_env: None,
             type_,
             value: value.into(),
             resource_id: id.into(),
@@ -1623,6 +2161,7 @@ mod tests {
 
     fn target(url: String, auth: Option<Auth>) -> Target {
         Target {
+            ca_file: None,
             url,
             owner: true,
             allowed_methods: vec!["GET".into(), "HEAD".into(), "OPTIONS".into()],
@@ -1701,7 +2240,7 @@ mod tests {
             (true, false)
         );
         assert_eq!(
-            csp_pair(Some("script-src 'self' 'unsafe-eval'")),
+            csp_pair(Some("default-src 'self'; script-src 'self' 'unsafe-eval'")),
             (true, false)
         );
     }
@@ -1771,8 +2310,8 @@ mod tests {
     #[test]
     fn runner_csp_unsafe_default_src_without_own_directive() {
         assert_eq!(csp_pair(Some("default-src 'unsafe-inline'")), (true, true));
-        // without script-src or default-src scripts are not restricted; style is not a finding
-        assert_eq!(csp_pair(Some("frame-ancestors 'self'")), (true, false));
+        // without a directive of their own or default-src, neither scripts nor styles are restricted
+        assert_eq!(csp_pair(Some("frame-ancestors 'self'")), (true, true));
     }
 
     /// Like `csp_with`, but with one `Content-Security-Policy` header per policy.
@@ -1972,11 +2511,163 @@ mod tests {
         assert!(f.evidence.starts_with("OK"), "{}", f.evidence);
     }
 
+    #[test]
+    fn runner_no_check_keeps_the_response_body() {
+        let fx = spawn(|_| reply(200, &[], "name,email\nana,ana@x.test"));
+        let f = run_one(
+            "auth_bypass_baseline",
+            "GET",
+            "path = \"/admin\"",
+            &fx,
+            None,
+        );
+        assert!(!format!("{f:?}").contains("ana@x.test"), "{f:?}");
+        assert!(
+            f.response.contains("(body omitted, 25 bytes)"),
+            "{}",
+            f.response
+        );
+    }
+
+    #[test]
+    fn runner_trace_echo_reports_the_fact_and_not_the_echoed_headers() {
+        // A gateway adds a header of its own before TRACE echoes the request.
+        let fx = spawn(|r| {
+            let marker = r.h("x-sentihelx-trace").unwrap_or_default();
+            reply(200, &[], &format!("X-Gateway-User: ana@x.test\n{marker}"))
+        });
+        let t = target(format!("http://{}", fx.addr), None);
+        let mut t = t;
+        t.allowed_methods.push("TRACE".into());
+        let f = run(
+            &catalog("methods_trace_enabled", "TRACE", "path = \"/\""),
+            &t,
+            fx.addr,
+            NOW,
+            &mut |_| {},
+        )
+        .remove(0);
+        assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
+        assert!(!format!("{f:?}").contains("ana@x.test"), "{f:?}");
+        assert!(
+            f.response
+                .contains("request header value in the body: present"),
+            "{}",
+            f.response
+        );
+    }
+
+    #[test]
+    fn runner_auth_bypass_says_whether_the_body_has_a_password_field() {
+        for (body, expected) in [
+            ("<input type=\"password\">", "present"),
+            ("<INPUT TYPE='Password' name=p>", "present"),
+            ("<input type=password>", "present"),
+            ("<h1>Admin panel</h1>", "absent"),
+        ] {
+            let fx = spawn(move |r| match r.path.as_str() {
+                "/admin" => reply(200, &[], body),
+                _ => reply(404, &[], "nothing"),
+            });
+            let f = run_one(
+                "auth_bypass_baseline",
+                "GET",
+                "path = \"/admin\"",
+                &fx,
+                None,
+            );
+            assert_eq!(
+                f.evidence.ends_with("; the body has a password field"),
+                expected == "present",
+                "{body}: {}",
+                f.evidence
+            );
+            assert!(
+                f.response
+                    .contains(&format!("password field in the body: {expected}")),
+                "{body}: {}",
+                f.response
+            );
+        }
+    }
+
+    #[test]
+    fn secrets_include_the_percent_decoded_form_of_each_value() {
+        let fx = spawn(|_| reply(302, &[("Location", "/u/s:FAKEVALUE/x+y")], ""));
+        let mut t = target(format!("http://{}", fx.addr), None);
+        t.credential = Some(config::Credential {
+            type_: config::CredentialType::Cookie,
+            name: None,
+            value: "sid=s%3AFAKEVALUE%2Fx%2By".into(),
+            value_env: None,
+            expires_at: None,
+        });
+        let f = run(
+            &catalog("cookie_flags", "GET", "path = \"/\""),
+            &t,
+            fx.addr,
+            NOW,
+            &mut |_| {},
+        )
+        .remove(0);
+        assert!(!format!("{f:?}").contains("FAKEVALUE"), "{f:?}");
+    }
+
+    #[test]
+    fn runner_oversized_header_values_are_not_shown_not_even_in_part() {
+        const BIG: usize = 9000;
+        let fx = spawn(|_| {
+            let token = format!("ghp_{}", "A".repeat(BIG));
+            let cookie = format!("{}=1", "n".repeat(BIG));
+            reply(
+                302,
+                &[
+                    ("Location", &format!("/next?x={token}")),
+                    ("X-Debug", &token),
+                    ("Server", &format!("nginx/1.2 {token}")),
+                    ("Set-Cookie", &cookie),
+                ],
+                "",
+            )
+        });
+        for check in ["cookie_flags", "security_headers"] {
+            let f = run_one(check, "GET", "path = \"/\"", &fx, None);
+            let dump = format!("{f:?}");
+            assert!(!dump.contains("AAAAAAAA"), "{check}: {}", f.evidence);
+            assert!(!dump.contains("nnnnnnnn"), "{check}: {}", f.evidence);
+            assert!(
+                f.response.contains("x-debug: (9004 bytes, not shown)"),
+                "{}",
+                f.response
+            );
+            assert!(
+                f.evidence.contains("(9012 bytes, not shown)"),
+                "{}",
+                f.evidence
+            );
+        }
+    }
+
+    #[test]
+    fn cookie_verdicts_mask_a_token_shaped_cookie_name() {
+        let line = format!("ghp_{}=1", "a".repeat(36));
+        for v in [cookie_verdict(&[&line], true), samesite_verdict(&[&line])] {
+            assert!(v.contains("'[REDACTED]'") && !v.contains("ghp_"), "{v}");
+        }
+    }
+
     const IDOR_LINE: &str = "path_template = \"/api/resource/{id}\"";
 
     #[test]
     fn runner_idor_detects_cross_read() {
-        let fx = spawn(|_| reply(200, &[], "{\"owner\":\"a\",\"email\":\"a@x.test\"}"));
+        let fx = spawn(|r| {
+            if r.h("cookie").is_none() {
+                return reply(401, &[], "sign in");
+            }
+            let owner = if r.path.ends_with("42") { 'a' } else { 'b' };
+            let body = format!("{{\"owner\":\"{owner}\",\"email\":\"{owner}@x.test\"}}");
+            reply(200, &[], &body)
+        });
         let f = run_one(
             "idor_cross_identity",
             "GET",
@@ -2076,11 +2767,11 @@ mod tests {
         let cat = load_catalog(crate::config::DEFAULT_CATALOG).unwrap();
         let findings = run(&cat, &t, fx.addr, NOW, &mut |_| {});
         let seen = seen.lock().unwrap();
-        // 1 + 1 csp, 3 cors, 2 auth-bypass, 1 idor, 1 cookies, 1 samesite, 1 headers, 1 baseline + 11 probes of
+        // 1 + 1 csp, 3 preflights (an IP has no lookalikes) + 2 GETs of cors, 2 auth-bypass, 1 idor, 1 cookies, 1 samesite, 1 headers, 1 baseline + 11 probes of
         // exposed-files, 1 allow-dangerous, 1 open-redirect (its first answer is a 404, which stops it); TRACE is not
         // in the allowed methods and sends nothing.
-        assert_eq!(seen.len(), 25, "{seen:?}");
-        assert_eq!(fx.hits(), 25);
+        assert_eq!(seen.len(), 27, "{seen:?}");
+        assert_eq!(fx.hits(), 27);
         assert!(seen.iter().all(|p| p.starts_with("/app/")), "{seen:?}");
         // Only the path: the open-redirect probe carries `https://` in its query on purpose.
         assert!(
@@ -2101,7 +2792,13 @@ mod tests {
                 "cookies-samesite" => Some("no cookies set"),
                 "methods-allow-dangerous" => Some("no Allow or Public header"),
                 "methods-trace-enabled" => Some("method not allowed"),
+                "idor-second-identity" => Some(
+                    "identity A could not read its own resource (404, 7 bytes): check its value and resource_id, and the path in [target.paths]",
+                ),
                 "open-redirect-param" => Some("/login answered 404: there is no such route"),
+                "cors-reflected-credentials" => Some(
+                    "no preflight answered with CORS headers and GET /api/* answered 404: point [target.paths] cors-reflected-credentials at an existing API route",
+                ),
                 _ => None,
             };
             if let Some(reason) = unrun {
@@ -2213,7 +2910,7 @@ mod tests {
 
     #[test]
     fn runner_override_idor_uses_the_new_template_with_id_of_a() {
-        let (fx, seen) = recording(&["/v1/orders/42"]);
+        let (fx, seen) = recording(&["/v1/orders/42", "/v1/orders/77"]);
         let f = run_paths(
             "idor_cross_identity",
             IDOR_LINE,
@@ -2221,17 +2918,19 @@ mod tests {
             Some(auth(None)),
             &[("t", "/v1/orders/{id}")],
         );
-        assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
         assert!(f.request.contains("/v1/orders/42"), "{}", f.request);
         let seen = seen.lock().unwrap();
-        assert_eq!(*seen, vec!["/v1/orders/42".to_string()]);
+        assert_eq!(*seen, ["/v1/orders/42", "/v1/orders/77", "/v1/orders/42"]);
     }
 
     #[test]
     fn runner_without_override_idor_uses_the_catalog_template() {
-        let (fx, seen) = recording(&["/api/resource/42"]);
+        let (fx, seen) = recording(&["/api/resource/42", "/api/resource/77"]);
         run_paths("idor_cross_identity", IDOR_LINE, &fx, Some(auth(None)), &[]);
-        assert_eq!(*seen.lock().unwrap(), vec!["/api/resource/42".to_string()]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["/api/resource/42", "/api/resource/77", "/api/resource/42"]
+        );
     }
 
     #[test]
@@ -2262,7 +2961,14 @@ mod tests {
 
     #[test]
     fn runner_idor_403_is_not_a_finding() {
-        let fx = spawn(|_| reply(403, &[], "forbidden"));
+        let fx = spawn(|r| {
+            let b = r.h("cookie").unwrap_or("").contains("-b-");
+            if b && r.path.ends_with("42") {
+                reply(403, &[], "forbidden")
+            } else {
+                reply(200, &[], &r.path)
+            }
+        });
         let f = run_one(
             "idor_cross_identity",
             "GET",
@@ -2581,8 +3287,15 @@ mod tests {
     fn runner_body_is_cut_at_1_mb() {
         let big = "a".repeat(2 * 1024 * 1024);
         let fx = spawn(move |_| reply(200, &[], &big));
-        let client = build_client("127.0.0.1", fx.addr, Duration::from_secs(5)).unwrap();
-        let r = match fetch(&client, "GET", &format!("http://{}/", fx.addr), &[], None) {
+        let client = build_client("127.0.0.1", fx.addr, Duration::from_secs(5), &[]).unwrap();
+        let r = match fetch(
+            &client,
+            "GET",
+            &format!("http://{}/", fx.addr),
+            &[],
+            None,
+            REQUEST_TIMEOUT,
+        ) {
             Ok(r) => r,
             Err(e) => panic!("{}", stop_text(Err(e))),
         };
@@ -3008,6 +3721,7 @@ mod tests {
             type_: config::CredentialType::Bearer,
             name: None,
             value: "CANARY-trace-cred".into(),
+            value_env: None,
             expires_at: None,
         };
         let f = run_trace(&fx, true, Some(credential));
@@ -3124,14 +3838,13 @@ mod tests {
     #[test]
     fn runner_open_redirect_needs_the_exact_host_not_a_lookalike() {
         // Each of these carries the made-up host in the Location and none of them lands on it.
-        let lookalikes: [fn(&str) -> String; 7] = [
+        let lookalikes: [fn(&str) -> String; 6] = [
             |h| format!("https://{h}.attacker.com/"),
             |h| format!("//{h}.attacker.com/"),
             |h| format!("https://evil{h}/"),
             |h| format!("https://{h}@attacker.com/"),
             |h| format!("https://attacker.com/?next=https://{h}/"),
             |h| format!("https://attacker.com/#{h}"),
-            |h| format!("/landing?from={h}"),
         ];
         for lookalike in lookalikes {
             let fx = login_server(move |_, value| {
@@ -3146,6 +3859,42 @@ mod tests {
             );
             assert_eq!(fx.hits(), 6);
         }
+    }
+
+    #[test]
+    fn runner_open_redirect_to_a_page_that_gets_the_parameter_or_to_another_origin_is_not_run() {
+        let fx = login_server(|_, value| redirect_to(&format!("/auth/signin?next={value}")));
+        let f = open_redirect(&fx);
+        assert!(
+            matches!(&f.status, Status::NotRun(m) if m.contains("receives the parameter")),
+            "{:?} {}",
+            f.status,
+            f.evidence
+        );
+        // An app that knows only `next` drops the others: the page that decides was still not asked.
+        let fx = login_server(|param, value| {
+            if param == "next" {
+                redirect_to(&format!("/auth/signin?next={value}"))
+            } else {
+                redirect_to("/auth/signin")
+            }
+        });
+        let f = open_redirect(&fx);
+        assert!(
+            matches!(&f.status, Status::NotRun(m) if m.contains("receives the parameter")),
+            "{:?} {}",
+            f.status,
+            f.evidence
+        );
+        // The same route on www, without the parameter.
+        let fx = login_server(|_, _| redirect_to("https://www.example.test/login"));
+        let f = open_redirect(&fx);
+        assert!(
+            matches!(f.status, Status::NotRun(_)),
+            "{:?} {}",
+            f.status,
+            f.evidence
+        );
     }
 
     #[test]
@@ -3325,6 +4074,7 @@ mod tests {
             type_: config::CredentialType::Bearer,
             name: None,
             value: "CANARY-redirect-cred".into(),
+            value_env: None,
             expires_at: None,
         });
         t.paths.insert("t".into(), "/signin".into());
@@ -3406,6 +4156,7 @@ mod tests {
     fn resp_with(headers: &[(&str, &str)]) -> Resp {
         Resp {
             status: 200,
+            cut: false,
             headers: headers
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -4008,15 +4759,18 @@ http_requests_total{user=\"u-secret\"} 7
     }
 
     fn fetch_from(addr: SocketAddr, timeout: Duration) -> String {
-        let client = build_client("127.0.0.1", addr, timeout).unwrap();
+        let client = build_client("127.0.0.1", addr, timeout, &[]).unwrap();
         let url = format!("http://127.0.0.1:{}/", addr.port());
-        stop_text(fetch(&client, "GET", &url, &[], None))
+        stop_text(match fetch(&client, "GET", &url, &[], None, timeout) {
+            Ok(r) if r.cut => Err(Stop::TimedOut("reading the body timed out".into())),
+            other => other,
+        })
     }
 
     #[test]
     fn runner_fetch_body_cut_by_the_server_is_not_a_timeout() {
         let r = fetch_from(raw_server("0123456789", false), Duration::from_secs(5));
-        assert!(r.starts_with("NotRun(error reading the body"), "{r}");
+        assert!(r.starts_with("Degraded(error reading the body"), "{r}");
     }
 
     #[test]
@@ -4027,7 +4781,7 @@ http_requests_total{user=\"u-secret\"} 7
 
     /// A check that did not reach a verdict: neither `Ran`, nor `OK`/`VULNERABLE` evidence, nor secrets.
     fn assert_no_verdict_and_no_secrets(f: &Finding) {
-        assert!(matches!(f.status, Status::NotRun(_)), "{:?}", f.status);
+        assert!(matches!(f.status, Status::Degraded(_)), "{:?}", f.status);
         assert!(
             !f.evidence.starts_with("OK") && !is_vulnerable(&f.evidence),
             "{}",
@@ -4180,7 +4934,7 @@ http_requests_total{user=\"u-secret\"} 7
     }
 
     #[test]
-    fn runner_refused_connection_is_not_run_and_the_run_continues() {
+    fn runner_refused_connection_is_degraded_and_the_run_continues() {
         let addr = {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap()
@@ -4195,7 +4949,7 @@ http_requests_total{user=\"u-secret\"} 7
         assert_eq!(out.len(), 2);
         for f in &out {
             assert_no_verdict_and_no_secrets(f);
-            let Status::NotRun(r) = &f.status else {
+            let Status::Degraded(r) = &f.status else {
                 unreachable!()
             };
             assert!(r.starts_with("network error"), "{r}");
@@ -4203,7 +4957,7 @@ http_requests_total{user=\"u-secret\"} 7
     }
 
     #[test]
-    fn runner_truncated_body_is_not_run_without_verdict() {
+    fn runner_truncated_body_is_degraded_without_verdict() {
         let addr = raw_server("0123456789", false);
         let t = target(format!("http://{addr}"), Some(auth(None)));
         let f = run(
@@ -4215,7 +4969,7 @@ http_requests_total{user=\"u-secret\"} 7
         )
         .remove(0);
         assert_no_verdict_and_no_secrets(&f);
-        let Status::NotRun(r) = &f.status else {
+        let Status::Degraded(r) = &f.status else {
             unreachable!()
         };
         assert!(r.starts_with("error reading the body"), "{r}");
@@ -4244,7 +4998,7 @@ http_requests_total{user=\"u-secret\"} 7
         )
         .remove(0);
         assert_no_verdict_and_no_secrets(&f);
-        let Status::NotRun(r) = &f.status else {
+        let Status::Degraded(r) = &f.status else {
             unreachable!()
         };
         assert!(r.starts_with("network error"), "{r}");
@@ -4350,7 +5104,14 @@ http_requests_total{user=\"u-secret\"} 7
     #[test]
     fn runner_idor_200_with_empty_body_is_ok() {
         for body in ["", "  \n"] {
-            let fx = spawn(move |_| reply(200, &[], body));
+            let fx = spawn(move |r| {
+                let b = r.h("cookie").unwrap_or("").contains("-b-");
+                if b && r.path.ends_with("42") {
+                    reply(200, &[], body)
+                } else {
+                    reply(200, &[], &r.path)
+                }
+            });
             let f = run_one(
                 "idor_cross_identity",
                 "GET",
@@ -4626,7 +5387,14 @@ http_requests_total{user=\"u-secret\"} 7
     fn runner_idor_secret_does_not_appear_in_the_finding() {
         let fx = spawn(|r| {
             let echoed = r.h("cookie").unwrap_or("").to_string();
-            reply(200, &[("Set-Cookie", &echoed)], &format!("hello {echoed}"))
+            if echoed.is_empty() {
+                return reply(401, &[], "sign in");
+            }
+            reply(
+                200,
+                &[("Set-Cookie", &echoed)],
+                &format!("hello {}", r.path),
+            )
         });
         let f = run_one(
             "idor_cross_identity",
@@ -4846,7 +5614,7 @@ path_template = \"/r/{id}\"",
     }
 
     #[test]
-    fn runner_exec_with_cleans_ansi_from_location_before_redacting() {
+    fn runner_exec_cleans_ansi_from_location_before_redacting() {
         let fx = spawn(|_| {
             reply(
                 302,
@@ -4883,6 +5651,7 @@ path_template = \"/r/{id}\"",
 
         fn credential(type_: CredentialType, name: Option<&str>, value: &str) -> Credential {
             Credential {
+                value_env: None,
                 type_,
                 name: name.map(str::to_string),
                 value: value.into(),
@@ -4981,11 +5750,11 @@ path_template = \"/r/{id}\"",
         }
 
         #[test]
-        fn only_the_listed_checks_send_it_and_eight_of_twenty_nine_requests_carry_it() {
+        fn only_the_listed_checks_send_it_and_eight_of_thirty_one_requests_carry_it() {
             let (fx, seen) = gated("authorization", format!("Bearer {CANARY}"));
             let findings = scan(&fx, &target_with(&fx, Some(bearer())));
             // The wall answers 401 to the anonymous redirect probes: no 3xx, so all six are sent and none is OK.
-            assert_eq!(seen.lock().unwrap().len(), 29);
+            assert_eq!(seen.lock().unwrap().len(), 31);
             assert_eq!(count(&seen, "authorization"), 8);
             // One header per request, never two.
             for (_, headers) in seen.lock().unwrap().iter() {
@@ -4998,15 +5767,11 @@ path_template = \"/r/{id}\"",
                 .map(|f| f.test_id.as_str())
                 .collect();
             assert_eq!(authenticated, CREDENTIAL_TESTS);
-            // The anonymous checks send nothing: auth-bypass sees the wall and that stays its result.
+            // The anonymous checks send nothing: auth-bypass sees only the wall, so it says it did not run.
             let bypass = by_id(&findings, "auth-bypass-admin");
-            assert_eq!(bypass.status, Status::Ran);
-            assert_eq!(
-                bypass.evidence,
-                "OK: the protected path answers 401 and the baseline 401"
-            );
+            assert!(matches!(bypass.status, Status::NotRun(_)));
             assert!(
-                bypass.response.contains("login required"),
+                bypass.response.contains("(body omitted, 14 bytes)"),
                 "{}",
                 bypass.response
             );
@@ -5037,12 +5802,11 @@ path_template = \"/r/{id}\"",
             let findings = scan(&fx, &target_with(&fx, None));
             assert_eq!(count(&seen, "authorization"), 0);
             assert!(findings.iter().all(|f| !f.authenticated));
-            // The wall sets no cookie, so cookies-samesite has nothing to read; the other five answer.
+            // The wall answers 401 to every page, so none of the six can see the app.
             assert!(findings
                 .iter()
                 .filter(|f| CREDENTIAL_TESTS.contains(&f.test_id.as_str()))
-                .filter(|f| f.test_id != "cookies-samesite")
-                .all(|f| f.status == Status::Ran));
+                .all(|f| matches!(f.status, Status::NotRun(_))));
             assert_eq!(
                 by_id(&findings, "cookies-samesite").status,
                 Status::NotRun("no cookies set".into())
@@ -5287,9 +6051,11 @@ path_template = \"/r/{id}\"",
                 );
                 assert!(f.authenticated, "{id}: the request did carry it");
             }
-            // Anonymous checks: a 401 is their normal answer.
-            assert_eq!(by_id(&findings, "auth-bypass-admin").status, Status::Ran);
-            assert_eq!(by_id(&findings, "exposed-files").status, Status::Ran);
+            // Anonymous checks: a 401 on the whole site is not a rejected credential, and they cannot see past it.
+            for id in ["auth-bypass-admin", "exposed-files"] {
+                let status = &by_id(&findings, id).status;
+                assert!(matches!(status, Status::NotRun(_)), "{id}: {status:?}");
+            }
 
             let fx = spawn(|_| reply(403, &[], "forbidden"));
             let findings = scan(&fx, &target_with(&fx, Some(bearer())));
@@ -5300,6 +6066,9 @@ path_template = \"/r/{id}\"",
                         by_id(&findings, id).status,
                         Status::NotRun("no cookies set".into())
                     );
+                } else if id == "cors-reflected-credentials" {
+                    let status = &by_id(&findings, id).status;
+                    assert!(matches!(status, Status::NotRun(_)), "{status:?}");
                 } else {
                     assert_eq!(by_id(&findings, id).status, Status::Ran, "{id}");
                 }
@@ -5435,5 +6204,798 @@ path_template = \"/r/{id}\"",
             assert!(!f.authenticated);
             assert_eq!(seen.lock().unwrap().len(), 0);
         }
+    }
+
+    #[test]
+    fn runner_auth_bypass_catch_all_that_changes_per_request_is_not_run() {
+        let n = Arc::new(AtomicUsize::new(0));
+        let fx = spawn(move |_| {
+            let nonce = n.fetch_add(1, Ordering::SeqCst);
+            reply(
+                200,
+                &[],
+                &format!("<script nonce=\"{nonce}\"></script><h1>Home</h1>"),
+            )
+        });
+        let f = run_one(
+            "auth_bypass_baseline",
+            "GET",
+            "path = \"/admin\"",
+            &fx,
+            None,
+        );
+        let Status::NotRun(why) = &f.status else {
+            panic!("{:?}: {}", f.status, f.evidence)
+        };
+        assert!(why.contains("two random paths"), "{why}");
+        assert!(f.evidence.is_empty(), "{}", f.evidence);
+        assert_eq!(fx.hits(), 3);
+    }
+
+    /// `/api/resource/{id}` answered by `f(bearer of the request, id)`.
+    fn idor_with(f: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static) -> Finding {
+        let fx = spawn(move |r| {
+            let Some(cookie) = r.h("cookie") else {
+                return reply(401, &[], "sign in");
+            };
+            let who = if cookie.contains("-b-") { "b" } else { "a" };
+            let (status, body) = f(who, r.path.rsplit('/').next().unwrap_or(""));
+            reply(status, &[], &body)
+        });
+        run_one(
+            "idor_cross_identity",
+            "GET",
+            IDOR_LINE,
+            &fx,
+            Some(auth(None)),
+        )
+    }
+
+    #[test]
+    fn runner_idor_needs_the_controls_before_it_says_anything() {
+        let not_run = |f: Finding, part: &str| {
+            let Status::NotRun(why) = &f.status else {
+                panic!("{:?}: {}", f.status, f.evidence)
+            };
+            assert!(why.contains(part), "{why}");
+        };
+        // A cannot read its own resource (dead token, wrong id, wrong path).
+        not_run(idor_with(|_, _| (404, "no".into())), "identity A");
+        // B cannot read its own resource (dead credential): its 401 on A's proves nothing.
+        not_run(
+            idor_with(|who, id| match who {
+                "a" => (200, format!("item {id}")),
+                _ => (401, "{}".into()),
+            }),
+            "identity B",
+        );
+        // The id is not what selects the content (a single-page app, an error answered with 200).
+        not_run(
+            idor_with(|_, _| (200, "<div></div>".into())),
+            "same content",
+        );
+        // B gets something that is neither A's resource nor its own.
+        not_run(
+            idor_with(|who, id| match (who, id) {
+                ("b", "42") => (200, "something else".into()),
+                _ => (200, format!("item {id}")),
+            }),
+            "by hand",
+        );
+        // An error page to A's resource is not a refusal.
+        not_run(
+            idor_with(|who, id| match (who, id) {
+                ("b", "42") => (500, "boom".into()),
+                _ => (200, format!("item {id}")),
+            }),
+            "500",
+        );
+    }
+
+    #[test]
+    fn runner_idor_verdicts_after_the_controls() {
+        let real = idor_with(|_, id| (200, format!("item {id}")));
+        assert!(real.evidence.starts_with("VULNERABLE"), "{}", real.evidence);
+        // Three with a credential and one without, only because B got A's resource.
+        assert_eq!(real.request.matches("GET ").count(), 4);
+        assert_eq!(real.request.matches("Cookie: ").count(), 3);
+        // B is refused.
+        let refused = idor_with(|who, id| match (who, id) {
+            ("b", "42") => (403, "no".into()),
+            _ => (200, format!("item {id}")),
+        });
+        assert!(refused.evidence.starts_with("OK"), "{}", refused.evidence);
+        assert_eq!(refused.request.matches("GET ").count(), 3);
+        // The server ignores the id and hands every identity its own data.
+        let own = idor_with(|who, _| (200, format!("data of {who}")));
+        assert!(own.evidence.starts_with("OK"), "{}", own.evidence);
+    }
+
+    /// CORS of a target at `host` answered by `allows(method, origin, own origin)`; `get` is the status of a GET.
+    fn cors_at(
+        host: &str,
+        get: u16,
+        allows: impl Fn(&str, &str, &str) -> bool + Send + Sync + 'static,
+    ) -> Finding {
+        let fx = spawn(move |r| {
+            let origin = r.h("origin").unwrap_or("").to_string();
+            let own = format!("http://{}", r.h("host").unwrap_or(""));
+            let status = if r.method == "GET" { get } else { 204 };
+            if allows(&r.method, &origin, &own) {
+                reply(
+                    status,
+                    &[
+                        ("Access-Control-Allow-Origin", &origin),
+                        ("Access-Control-Allow-Credentials", "true"),
+                    ],
+                    "",
+                )
+            } else {
+                reply(status, &[], "")
+            }
+        });
+        let cat = catalog("cors_matrix", "OPTIONS", "path = \"/api/*\"");
+        let t = target(format!("http://{host}:{}", fx.addr.port()), None);
+        run(&cat, &t, fx.addr, NOW, &mut |_| {}).remove(0)
+    }
+
+    fn cors_with(
+        get: u16,
+        allows: impl Fn(&str, &str, &str) -> bool + Send + Sync + 'static,
+    ) -> Finding {
+        cors_at("example.test", get, allows)
+    }
+
+    #[test]
+    fn runner_cors_tries_lookalikes_of_the_own_origin() {
+        let suffix = cors_with(200, |_, o, own| o.ends_with(&own["http://".len()..]));
+        assert!(
+            suffix.evidence.contains("'https://evilexample.test:"),
+            "{}",
+            suffix.evidence
+        );
+        let prefix = cors_with(200, |_, o, _| o.starts_with("http://example.test"));
+        assert!(
+            prefix
+                .evidence
+                .contains("'http://example.test.evil.example'"),
+            "{}",
+            prefix.evidence
+        );
+        let exact = cors_with(200, |_, o, own| o == own);
+        assert!(exact.evidence.starts_with("OK"), "{}", exact.evidence);
+    }
+
+    #[test]
+    fn runner_cors_does_not_try_origins_a_browser_cannot_send() {
+        // With the port in it, no other origin starts with this one.
+        let port = cors_with(200, |_, o, own| o.starts_with(own));
+        assert!(port.evidence.starts_with("OK"), "{}", port.evidence);
+        let ip = cors_at("127.0.0.1", 200, |_, o, own| {
+            o.ends_with(&own["http://".len()..])
+        });
+        assert!(ip.evidence.starts_with("OK"), "{}", ip.evidence);
+        assert_eq!(ip.request.matches("OPTIONS ").count(), 3);
+    }
+
+    #[test]
+    fn runner_cors_tells_the_own_subdomains_from_a_loose_suffix() {
+        let domain = |o: &str| {
+            o.trim_start_matches("https://")
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .to_string()
+        };
+        // On purpose: any subdomain of example.test.
+        let wildcard = cors_at("app.example.test", 200, move |_, o, own| {
+            o == own || domain(o).ends_with(".example.test")
+        });
+        assert!(
+            matches!(&wildcard.status, Status::NotRun(m) if m.contains("subdomain of example.test")),
+            "{:?} {}",
+            wildcard.status,
+            wildcard.evidence
+        );
+        // The same, several levels below the domain.
+        let deep = cors_at("api.staging.example.test", 200, move |_, o, own| {
+            o == own || domain(o).ends_with(".example.test")
+        });
+        assert!(
+            matches!(&deep.status, Status::NotRun(m) if m.contains("subdomain of example.test")),
+            "{:?} {}",
+            deep.status,
+            deep.evidence
+        );
+        // The end is not anchored: app.example.test.evil.example gets in too.
+        for only_get in [false, true] {
+            let open_end = cors_at("app.example.test", 200, move |m, o, _| {
+                (m == "GET" || !only_get)
+                    && o.trim_start_matches("https://")
+                        .trim_start_matches("http://")
+                        .contains(".example.test")
+            });
+            assert!(
+                open_end
+                    .evidence
+                    .contains("'http://app.example.test.evil.example'"),
+                "{:?} {}",
+                open_end.status,
+                open_end.evidence
+            );
+        }
+        // The dot is missing: evilexample.test gets in too. Read from a GET as well as from a preflight.
+        for only_get in [false, true] {
+            let loose = cors_at("app.example.test", 200, move |m, o, _| {
+                (m == "GET" || !only_get) && domain(o).ends_with("example.test")
+            });
+            assert!(
+                loose.evidence.contains("'https://evilexample.test:"),
+                "{:?} {}",
+                loose.status,
+                loose.evidence
+            );
+        }
+        // Only what ends in the whole host.
+        let host = cors_at("app.example.test", 200, move |_, o, _| {
+            domain(o).ends_with("app.example.test")
+        });
+        assert!(
+            host.evidence.contains("'https://evilapp.example.test:"),
+            "{:?} {}",
+            host.status,
+            host.evidence
+        );
+    }
+
+    #[test]
+    fn runner_cors_reads_a_get_when_no_preflight_has_an_allow_origin() {
+        let get_only = cors_with(200, |m, _, _| m == "GET");
+        assert!(
+            get_only.evidence.starts_with("VULNERABLE"),
+            "{}",
+            get_only.evidence
+        );
+        let none = cors_with(200, |_, _, _| false);
+        assert!(none.evidence.starts_with("OK"), "{}", none.evidence);
+        assert_eq!(none.request.matches("GET http").count(), 4);
+        let null_only = cors_with(200, |m, o, _| m == "GET" && o == "null");
+        assert!(
+            null_only.evidence.starts_with("VULNERABLE"),
+            "{}",
+            null_only.evidence
+        );
+        let missing = cors_with(404, |_, _, _| false);
+        let Status::NotRun(why) = &missing.status else {
+            panic!("{:?}: {}", missing.status, missing.evidence)
+        };
+        assert!(why.contains("[target.paths]"), "{why}");
+    }
+
+    #[test]
+    fn runner_cors_a_get_that_refuses_foreign_origins_is_an_answer() {
+        // 200 for the own origin, 403 for the rest, and no CORS headers in any preflight.
+        let refusing = |reflected: &'static str| {
+            let fx = spawn(move |r| {
+                let origin = r.h("origin").unwrap_or("").to_string();
+                let own = format!("http://{}", r.h("host").unwrap_or(""));
+                if r.method != "GET" {
+                    reply(204, &[], "")
+                } else if origin == reflected {
+                    reply(
+                        200,
+                        &[
+                            ("Access-Control-Allow-Origin", &origin),
+                            ("Access-Control-Allow-Credentials", "true"),
+                        ],
+                        "",
+                    )
+                } else {
+                    reply(if origin == own { 200 } else { 403 }, &[], "")
+                }
+            });
+            run_one("cors_matrix", "OPTIONS", "path = \"/api/*\"", &fx, None)
+        };
+        let strict = refusing("nothing");
+        assert!(
+            strict.evidence.starts_with("OK"),
+            "{:?} {}",
+            strict.status,
+            strict.evidence
+        );
+        // The own origin is asked once.
+        assert_eq!(strict.request.matches("GET http").count(), 3);
+        let null = refusing("null");
+        assert!(
+            null.evidence.starts_with("VULNERABLE"),
+            "{:?} {}",
+            null.status,
+            null.evidence
+        );
+    }
+
+    const SITE_CHECKS: [(&str, &str, &str); 6] = [
+        ("csp_script_unsafe_inline", "GET", "path = \"/\""),
+        ("csp_style_unsafe_inline", "GET", "path = \"/\""),
+        ("cookie_flags", "GET", "path = \"/\""),
+        ("security_headers", "GET", "path = \"/\""),
+        ("auth_bypass_baseline", "GET", "path = \"/admin\""),
+        ("exposed_files", "GET", "path = \"/\""),
+    ];
+
+    #[test]
+    fn runner_a_401_or_500_on_the_whole_site_is_not_run() {
+        for status in [401, 500] {
+            let fx = spawn(move |_| reply(status, &[], "wall"));
+            for (check, method, path) in
+                SITE_CHECKS
+                    .into_iter()
+                    .chain([("cors_matrix", "OPTIONS", "path = \"/api/*\"")])
+            {
+                let f = run_one(check, method, path, &fx, None);
+                let Status::NotRun(why) = &f.status else {
+                    panic!("{check} {status}: {:?} {}", f.status, f.evidence)
+                };
+                assert!(why.contains("whole site"), "{check}: {why}");
+            }
+        }
+    }
+
+    #[test]
+    fn runner_a_401_or_500_on_one_route_is_still_judged() {
+        // Only the protected path refuses: that is the OK auth-bypass looks for, even if unknown paths 401 too.
+        let fx = spawn(|r| {
+            if r.path == "/" {
+                reply(200, &[], "home")
+            } else {
+                reply(401, &[], "no")
+            }
+        });
+        let f = run_one(
+            "auth_bypass_baseline",
+            "GET",
+            "path = \"/admin\"",
+            &fx,
+            None,
+        );
+        assert!(f.evidence.starts_with("OK"), "{:?}", f.status);
+        // A broken home page on a site whose other paths answer normally is still the home page's headers.
+        let fx = spawn(|r| {
+            if r.path == "/" {
+                reply(500, &[], "boom")
+            } else {
+                reply(404, &[], "nf")
+            }
+        });
+        let f = run_one("security_headers", "GET", "path = \"/\"", &fx, None);
+        assert!(f.evidence.starts_with("VULNERABLE"), "{:?}", f.status);
+        // An open panel on a site that refuses everything else is still a finding.
+        let fx = spawn(|r| {
+            if r.path == "/admin" {
+                reply(200, &[], "panel")
+            } else {
+                reply(401, &[], "no")
+            }
+        });
+        let f = run_one(
+            "auth_bypass_baseline",
+            "GET",
+            "path = \"/admin\"",
+            &fx,
+            None,
+        );
+        assert!(f.evidence.starts_with("VULNERABLE"), "{:?}", f.status);
+    }
+
+    #[test]
+    fn runner_a_redirect_to_another_origin_is_not_run() {
+        let fx = spawn(|r| {
+            let to = format!("https://www.example.test{}", r.path);
+            reply(301, &[("Location", &to)], "")
+        });
+        for (check, method, path) in SITE_CHECKS
+            .into_iter()
+            .chain([("cors_matrix", "OPTIONS", "path = \"/api/*\"")])
+            .chain([("open_redirect_param", "GET", "path = \"/login\"")])
+        {
+            let f = run_one(check, method, path, &fx, None);
+            assert!(
+                matches!(f.status, Status::NotRun(_)),
+                "{check}: {:?} {}",
+                f.status,
+                f.evidence
+            );
+        }
+    }
+
+    #[test]
+    fn runner_a_local_redirect_to_login_is_still_ok() {
+        let fx = spawn(|r| match r.path.as_str() {
+            "/login" => reply(200, &[], "sign in"),
+            _ => reply(302, &[("Location", "/login")], ""),
+        });
+        for (check, path) in [
+            ("auth_bypass_baseline", "path = \"/admin\""),
+            ("exposed_files", "path = \"/\""),
+        ] {
+            let f = run_one(check, "GET", path, &fx, None);
+            assert!(f.evidence.starts_with("OK"), "{check}: {:?}", f.status);
+        }
+    }
+
+    #[test]
+    fn runner_idor_on_a_public_resource_is_not_run() {
+        // A public repository: B reads A's, and so does a request without any credential.
+        let fx = spawn(|r| reply(200, &[], &format!("repository {}", r.path)));
+        let f = run_one(
+            "idor_cross_identity",
+            "GET",
+            IDOR_LINE,
+            &fx,
+            Some(auth(None)),
+        );
+        let Status::NotRun(why) = &f.status else {
+            panic!("{:?}: {}", f.status, f.evidence)
+        };
+        assert!(why.contains("public"), "{why}");
+        assert_eq!(fx.hits(), 4);
+    }
+
+    #[test]
+    fn runner_auth_bypass_redirect_to_the_same_path_with_a_slash_is_not_run() {
+        let fx = spawn(|r| match r.path.as_str() {
+            "/admin" => reply(301, &[("Location", "/admin/")], ""),
+            "/admin/" => reply(200, &[], "users"),
+            _ => reply(404, &[], "nf"),
+        });
+        let f = run_one(
+            "auth_bypass_baseline",
+            "GET",
+            "path = \"/admin\"",
+            &fx,
+            None,
+        );
+        let Status::NotRun(why) = &f.status else {
+            panic!("{:?}: {}", f.status, f.evidence)
+        };
+        assert!(
+            why.contains("[target.paths] auth-bypass-admin = \"/admin/\""),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn runner_exposed_files_html_with_one_attribute_per_line_is_not_an_env_file() {
+        let fx = spawn(|r| {
+            if r.path == "/.env" {
+                reply(200, &[], "\n<form\n  method=\"post\"\n>\n</form>")
+            } else {
+                reply(404, &[], "nf")
+            }
+        });
+        let f = exposed(&fx);
+        assert!(f.evidence.starts_with("OK"), "{}", f.evidence);
+    }
+
+    #[test]
+    fn runner_open_redirect_that_only_carries_the_host_in_the_query_cannot_tell() {
+        // Canonicalization: /login -> /login/?next=... (the route behind it was never reached).
+        for to in ["/login/?", "/es/login?"] {
+            let fx = spawn(move |r| {
+                let query = r.path.split_once('?').map_or("", |(_, q)| q);
+                reply(301, &[("Location", &format!("{to}{query}"))], "")
+            });
+            let f = run_one("open_redirect_param", "GET", "path = \"/login\"", &fx, None);
+            let Status::NotRun(why) = &f.status else {
+                panic!("{to}: {:?} {}", f.status, f.evidence)
+            };
+            assert!(why.contains("[target.paths]"), "{why}");
+        }
+    }
+
+    /// A server that writes the raw answer to each path itself: cut connections and slow bodies.
+    fn raw_site(
+        answer: impl Fn(&str, &mut std::net::TcpStream) + Send + Sync + 'static,
+    ) -> Fixture {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (answer, counter) = (Arc::new(answer), hits.clone());
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let (answer, counter) = (answer.clone(), counter.clone());
+                thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    answer(head.split_whitespace().nth(1).unwrap_or("/"), &mut stream);
+                });
+            }
+        });
+        Fixture { addr, hits }
+    }
+
+    const NOT_FOUND: &[u8] = b"HTTP/1.1 404 X\r\nContent-Length: 2\r\nConnection: close\r\n\r\nnf";
+
+    /// `start`, then one byte every 100 ms for 3 s, never completing the announced length.
+    fn drip(stream: &mut std::net::TcpStream, start: &str) {
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n{start}");
+        let _ = stream.write_all(head.as_bytes());
+        for _ in 0..30 {
+            thread::sleep(Duration::from_millis(100));
+            if stream.write_all(b"x").is_err() {
+                return;
+            }
+        }
+    }
+
+    fn exposed_within(fx: &Fixture, timeout: Duration) -> Finding {
+        let t = target(format!("http://{}", fx.addr), None);
+        let cat = catalog("exposed_files", "GET", "path = \"/\"");
+        run_with_timeout(&cat, &t, fx.addr, NOW, timeout, &mut |_| {}).remove(0)
+    }
+
+    #[test]
+    fn runner_a_body_that_drips_is_cut_at_the_request_time_limit() {
+        let fx = raw_site(|_, s| drip(s, ""));
+        let started = std::time::Instant::now();
+        let r = fetch_from(fx.addr, Duration::from_millis(500));
+        assert_eq!(r, "TimedOut(reading the body timed out)");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // What did arrive of an exposed file is still read.
+        let fx = raw_site(|path, s| {
+            if path == "/backup.zip" {
+                drip(s, "PK\u{3}\u{4}");
+            } else {
+                let _ = s.write_all(NOT_FOUND);
+            }
+        });
+        let f = exposed_within(&fx, Duration::from_millis(500));
+        assert!(
+            f.evidence.starts_with("VULNERABLE: /backup.zip"),
+            "{:?} {}",
+            f.status,
+            f.evidence
+        );
+    }
+
+    #[test]
+    fn runner_exposed_files_goes_on_after_a_probe_without_an_answer() {
+        // One path closes the connection without a byte, another never answers, a third is exposed.
+        let site = |exposed: bool| {
+            raw_site(move |path, s| match path {
+                "/.git/HEAD" => {}
+                "/.env" => thread::sleep(Duration::from_secs(2)),
+                "/metrics" if exposed => {
+                    let body = "# HELP up x\n";
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 200 X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+                _ => {
+                    let _ = s.write_all(NOT_FOUND);
+                }
+            })
+        };
+        let fx = site(true);
+        let f = exposed_within(&fx, Duration::from_millis(500));
+        assert!(
+            f.evidence.starts_with("VULNERABLE: /metrics"),
+            "{:?} {}",
+            f.status,
+            f.evidence
+        );
+        assert!(f.evidence.contains("/.env") && f.evidence.contains("/.git/HEAD"));
+        assert_eq!(fx.hits(), 12);
+        let fx = site(false);
+        let f = exposed_within(&fx, Duration::from_millis(500));
+        let Status::TimedOut(why) = &f.status else {
+            panic!("{:?}: {}", f.status, f.evidence)
+        };
+        assert!(why.contains("/.env") && why.contains("/.git/HEAD"), "{why}");
+        assert_eq!(fx.hits(), 12);
+    }
+
+    #[test]
+    fn runner_exposed_files_stops_at_its_own_time_limit_and_is_not_ok() {
+        let fx = raw_site(|path, s| {
+            if path.starts_with("/sentihelx-") {
+                let _ = s.write_all(NOT_FOUND);
+            } else {
+                thread::sleep(Duration::from_secs(2));
+            }
+        });
+        let f = exposed_within(&fx, Duration::from_millis(200));
+        let Status::TimedOut(why) = &f.status else {
+            panic!("{:?}: {}", f.status, f.evidence)
+        };
+        assert!(why.contains("ran out of time"), "{why}");
+        assert!(fx.hits() < 12, "{}", fx.hits());
+    }
+
+    #[test]
+    fn runner_auth_bypass_compares_with_a_sibling_of_the_path() {
+        // A single-page app mounted below /app: only paths next to /app/admin answer like it.
+        let fx = spawn(|r| {
+            if r.path.starts_with("/app/") {
+                reply(200, &[], "<div id=root></div>")
+            } else {
+                reply(404, &[], "nf")
+            }
+        });
+        for path in ["/app/admin", "/app/admin/"] {
+            let f = run_one_with_path("auth_bypass_baseline", path, &fx, None);
+            assert!(f.evidence.starts_with("OK"), "{path}: {:?}", f.evidence);
+            assert!(f.request.contains("/app/sentihelx-"), "{}", f.request);
+        }
+    }
+
+    #[test]
+    fn runner_csp_a_script_source_that_allows_any_host_is_vulnerable() {
+        for csp in [
+            "script-src *",
+            "script-src https:",
+            "default-src http:",
+            "script-src 'self' data:",
+            "script-src 'nonce-abc123' https:",
+        ] {
+            let f = csp_with(SCRIPT, Some(csp));
+            assert!(
+                f.evidence.starts_with("VULNERABLE"),
+                "{csp}: {}",
+                f.evidence
+            );
+        }
+        for csp in [
+            "script-src 'strict-dynamic' 'nonce-abc123' https: 'unsafe-inline'",
+            "script-src 'self' https://cdn.example; img-src data: *",
+        ] {
+            let f = csp_with(SCRIPT, Some(csp));
+            assert!(f.evidence.starts_with("OK"), "{csp}: {}", f.evidence);
+        }
+    }
+
+    #[test]
+    fn runner_auth_bypass_2xx_without_a_body_is_not_run() {
+        for status in [200, 204] {
+            let fx = spawn(move |r| {
+                if r.path == "/admin" {
+                    reply(status, &[], "")
+                } else {
+                    reply(404, &[], "nf")
+                }
+            });
+            let f = run_one(
+                "auth_bypass_baseline",
+                "GET",
+                "path = \"/admin\"",
+                &fx,
+                None,
+            );
+            assert!(
+                matches!(f.status, Status::NotRun(_)),
+                "{:?} {}",
+                f.status,
+                f.evidence
+            );
+        }
+    }
+
+    #[test]
+    fn runner_auth_bypass_on_a_page_filled_in_by_javascript_is_not_run() {
+        let admin = |body: &'static str| {
+            let fx = spawn(move |r| {
+                if r.path == "/admin" {
+                    reply(200, &[], body)
+                } else {
+                    reply(404, &[], "nf")
+                }
+            });
+            run_one(
+                "auth_bypass_baseline",
+                "GET",
+                "path = \"/admin\"",
+                &fx,
+                None,
+            )
+        };
+        for shell in [
+            "<!DOCTYPE html><html><head><title>Admin</title><!-- a > b --><script type=\"module\" src=\"/a.js\"></script></head><body><div id=\"app\"></div></body></html>",
+            "<div id=root></div><NOSCRIPT>Enable JavaScript</NOSCRIPT><script>window.x = 1 < 2;</script>",
+        ] {
+            let f = admin(shell);
+            assert!(
+                matches!(&f.status, Status::NotRun(m) if m.contains("JavaScript")),
+                "{shell}: {:?} {}",
+                f.status,
+                f.evidence
+            );
+        }
+        // The same shell on every path: the panel was not seen either.
+        let fx = spawn(|_| reply(200, &[], "<div id=app></div><script src=a.js></script>"));
+        let f = run_one(
+            "auth_bypass_baseline",
+            "GET",
+            "path = \"/admin\"",
+            &fx,
+            None,
+        );
+        assert!(
+            matches!(&f.status, Status::NotRun(m) if m.contains("JavaScript")),
+            "{:?} {}",
+            f.status,
+            f.evidence
+        );
+        for content in [
+            "<script src=a.js></script><h1>Users</h1>",
+            "<script src=a.js></script><input type=password>",
+            "<script src=a.js></script><iframe src=/panel></iframe>",
+            "<div id=app></div><script>window.data = {\"users\": [1]}</script>",
+            "<div id=app data-page=\"{&quot;users&quot;:[1]}\"></div><script src=a.js></script>",
+            "<div id=app data-page=\"{&#34;users&#34;:[1]}\"></div><script src=a.js></script>",
+            "<div id=app></div><script>go(JSON.parse('{\\u0022users\\u0022:[1]}'))</script>",
+            "<div id=app></div><script>window.data = {\"users\" : [1]}</script>",
+            "<div id=app></div><script>unclosed",
+            "<div id=app></div>",
+            "ok",
+        ] {
+            let f = admin(content);
+            assert!(
+                f.evidence.starts_with("VULNERABLE"),
+                "{content}: {:?} {}",
+                f.status,
+                f.evidence
+            );
+        }
+    }
+
+    #[test]
+    fn runner_cookies_that_are_being_deleted_are_not_judged() {
+        for line in [
+            "flash=; Path=/",
+            "flash=deleted; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+            "flash=x; Max-Age=0; SameSite=None",
+        ] {
+            let fx = spawn(move |_| reply(200, &[("Set-Cookie", line)], "ok"));
+            let flags = run_one("cookie_flags", "GET", "path = \"/\"", &fx, None);
+            assert_eq!(flags.evidence, "OK: no cookies", "{line}");
+            let samesite = run_one("cookie_samesite", "GET", "path = \"/\"", &fx, None);
+            assert!(matches!(samesite.status, Status::NotRun(_)), "{line}");
+        }
+        for line in [
+            "sid=x; Path=/; Expires=Wed, 01 Jan 2098 00:00:00 GMT",
+            "sid=x; Max-Age=60; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+            "sid=x; Path=/",
+        ] {
+            let fx = spawn(move |_| reply(200, &[("Set-Cookie", line)], "ok"));
+            let flags = run_one("cookie_flags", "GET", "path = \"/\"", &fx, None);
+            assert!(flags.evidence.starts_with("VULNERABLE"), "{line}");
+        }
+    }
+
+    #[test]
+    fn runner_exposed_files_reads_past_a_byte_order_mark() {
+        let fx = spawn(|r| match r.path.as_str() {
+            "/.env" => reply(200, &[], "\u{feff}DB_PASSWORD=x\n"),
+            "/openapi.json" => reply(200, &[], "\u{feff}{\"openapi\":\"3.0.0\"}"),
+            _ => reply(404, &[], "nf"),
+        });
+        let f = exposed(&fx);
+        assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
+        assert!(f.evidence.contains("/.env") && f.evidence.contains("/openapi.json"));
+    }
+
+    #[test]
+    fn runner_csp_without_a_style_directive_is_vulnerable() {
+        let f = csp_with(STYLE, Some("script-src 'self'"));
+        assert_eq!(
+            f.evidence,
+            "VULNERABLE: the CSP does not restrict styles (no style-src-elem, style-src or default-src)"
+        );
+        let f = csp_with(STYLE, Some("style-src 'self'"));
+        assert!(f.evidence.contains("does not allow"), "{}", f.evidence);
     }
 }

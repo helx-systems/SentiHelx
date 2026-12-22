@@ -1,0 +1,96 @@
+name: Test the action
+
+# Runs action.yml from this checkout against scripts/demo_target.py, with a published release binary.
+on:
+  push:
+    branches: [main]
+    paths: [action.yml, scripts/action.sh, scripts/demo_target.py, .github/workflows/action-test.yml]
+  pull_request:
+    branches: [main]
+    paths: [action.yml, scripts/action.sh, scripts/demo_target.py, .github/workflows/action-test.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  action:
+    name: Action (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    env:
+      VERSION: "0.5.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # A test fixture for the loopback demo. A real repository commits its targets file.
+      - name: Start the demo targets
+        shell: bash
+        run: |
+          py=python3
+          if [ "$RUNNER_OS" = Windows ]; then py=python; fi
+          "$py" -u scripts/demo_target.py --port 3000 > /dev/null 2> "$RUNNER_TEMP/vulnerable.log" &
+          "$py" -u scripts/demo_target.py --port 3001 --fixed > /dev/null 2> "$RUNNER_TEMP/fixed.log" &
+          for port in 3000 3001; do
+            curl -fsS --retry 30 --retry-delay 1 --retry-connrefused -o /dev/null "http://127.0.0.1:$port/"
+            printf '[[target]]\nurl = "http://127.0.0.1:%s"\nowner = true\nallowed_methods = ["GET", "OPTIONS"]\nallow_private = true\n' "$port" >> demo-targets.toml
+          done
+
+      - name: Clean target
+        id: clean
+        uses: ./
+        with:
+          url: http://127.0.0.1:3001
+          version: ${{ env.VERSION }}
+          targets: demo-targets.toml
+          fail-on: low
+
+      - name: Vulnerable target
+        id: vulnerable
+        continue-on-error: true
+        uses: ./
+        with:
+          url: http://127.0.0.1:3000
+          version: ${{ env.VERSION }}
+          targets: demo-targets.toml
+          format: sarif
+
+      - name: Altered sha256
+        id: altered
+        continue-on-error: true
+        uses: ./
+        with:
+          url: http://127.0.0.1:3000
+          version: ${{ env.VERSION }}
+          targets: demo-targets.toml
+          sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+
+      - name: Missing targets file
+        id: missing
+        continue-on-error: true
+        uses: ./
+        with:
+          url: http://127.0.0.1:3000
+          version: ${{ env.VERSION }}
+          targets: does-not-exist.toml
+
+      - name: Check the outcomes
+        shell: bash
+        env:
+          CLEAN: ${{ steps.clean.outcome }} ${{ steps.clean.outputs.exit-code }} ${{ steps.clean.outputs.report }}
+          VULNERABLE: ${{ steps.vulnerable.outcome }} ${{ steps.vulnerable.outputs.exit-code }} ${{ steps.vulnerable.outputs.report }}
+          ALTERED: ${{ steps.altered.outcome }} [${{ steps.altered.outputs.exit-code }}${{ steps.altered.outputs.report }}]
+          MISSING: ${{ steps.missing.outcome }} [${{ steps.missing.outputs.exit-code }}${{ steps.missing.outputs.report }}]
+        run: |
+          check() { echo "$1: $2"; [ "$2" = "$3" ] || { echo "expected: $3"; exit 1; }; }
+          check clean "$CLEAN" "success 0 sentihelx-report.md"
+          check vulnerable "$VULNERABLE" "failure 4 sentihelx-report.sarif"
+          check altered "$ALTERED" "failure []"
+          check missing "$MISSING" "failure []"
+          test -s sentihelx-report.sarif

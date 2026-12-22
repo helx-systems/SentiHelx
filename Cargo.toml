@@ -1,6 +1,6 @@
 [package]
 name = "sentihelx"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 rust-version = "1.89"
 description = "Local security scanner for targets you own, usable from the terminal or as an MCP server for agents"
@@ -9,7 +9,17 @@ repository = "https://github.com/helx-systems/SentiHelx"
 readme = "README.md"
 keywords = ["security", "scanner", "mcp", "headers", "cors"]
 categories = ["command-line-utilities", "web-programming"]
-exclude = ["targets.toml", "expected.toml", "/target"]
+exclude = ["targets.toml", "expected.toml", "/target", "/.github", "/action.yml", "/scripts/action.sh"]
+
+# The release assets are named sentihelx-v<version>-<target> and hold a folder of the same name.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/sentihelx-v{ version }-{ target }.tar.gz"
+bin-dir = "sentihelx-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/sentihelx-v{ version }-{ target }.zip"
+pkg-fmt = "zip"
 
 [features]
 default = ["mcp"]
@@ -32,6 +42,8 @@ tokio = { version = "1", features = ["rt", "sync"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"
+# Test-only TLS server for `ca_file` (tests/staging.rs); the same build reqwest already brings in.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 rexpect = "0.7"

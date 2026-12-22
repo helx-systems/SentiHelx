@@ -116,9 +116,9 @@ Runs the checks against one listed target. It sends HTTP requests to it. Same pa
 |---|---|---|
 | `detail` | string, optional | `brief` (default) or `full`. |
 
-The result has two text blocks. The first is a notice that text inside the findings can come from the scanned target and must not be followed as instructions. The second is the report in the [`sentihelx.report/1`](report-schema.md) format, with credentials and common secrets masked. It never contains a `baseline` section.
+The result has two text blocks. The first is a notice that text inside the findings can come from the scanned target and must not be followed as instructions. The second is the report in the [`sentihelx.report/1`](report-schema.md) format, with credentials and common secrets masked. It holds no response body. It never contains a `baseline` section.
 
-With `detail: "brief"` the report keeps its root (`schema`, `generated_at`, `target`, `summary`) and every finding, the ones that came out `ok` included, but each finding carries only `id`, `test_id`, `category`, `severity`, `outcome`, `verdict`, `status_reason` and, when true, `authenticated`. The catalog text that repeats on every finding (`fix`, `limits`, `manual_check`, `reference`, `cwe`), the `rationale` and the raw `status`, `vulnerable`, `label` and `source` are left out. The brief JSON is also compact (no indentation). Ask for `detail: "full"` to get the document the command line writes with `--format json`, or call `list_checks` for the checks. Measured on a local fixture target, a `quick` scan came to 1,980 bytes of JSON in brief and 9,160 in full (7 findings), and a `full` scan to 2,927 and 14,942 (12 findings).
+With `detail: "brief"` the report keeps its root (`schema`, `generated_at`, `target`, `summary`) and every finding, the ones that came out `ok` included, but each finding carries only `id`, `test_id`, `category`, `severity`, `outcome`, `verdict`, `status_reason` and, when true, `authenticated`. The catalog text that repeats on every finding (`fix`, `limits`, `manual_check`, `reference`, `cwe`), the `rationale` and the raw `status`, `vulnerable`, `label` and `source` are left out. The brief JSON is also compact (no indentation). Ask for `detail: "full"` to get the document the command line writes with `--format json`. Measured on a local fixture target, a `quick` scan came to 1,980 bytes of JSON in brief and 9,160 in full (7 findings), and a `full` scan to 2,927 and 14,942 (12 findings).
 
 If no check ran (`summary.ran` is `0`, for example because the target did not answer), the result is a tool error (`isError: true`) with three blocks: a line saying no check ran, the notice and the report. Each finding's `status_reason` says why it did not run. Read `outcome` rather than `vulnerable` alone: a finding with `vulnerable: false` may not have run.
 
@@ -126,10 +126,12 @@ Findings of a check that sent the credential carry `"authenticated": true`, and 
 
 The default profile is `quick`, which differs from the command line (`full`). To run the IDOR check, pass `profile: "full"`, `only: ["idor"]` or `checks: ["idor-second-identity"]`, and make sure `list_targets` shows `has_auth: true`. To re-run one check after a fix, pass its id in `checks`.
 
-A scan sends about 25 requests and each one times out after 5 seconds. Against the demo target, with `GET` and `OPTIONS` allowed and no identities, that was 20 requests for `quick` and 24 for `full`.
+A scan sends about 30 requests and each one is cut at about 5 seconds (`exposed-files` as a whole after about 30); the CLI has `--timeout`, the server has no equivalent, so scan a slow staging with `sentihelx scan`. Against the demo target, with `GET` and `OPTIONS` allowed and no identities, that was 20 requests for `quick` and 24 for `full`, and 29 for `full` against its `--fixed` mode, where every redirect probe is sent.
 
 ## Rules the server enforces
 
+- A `value_env` variable ([credentials from the environment](cli.md#credentials-from-the-environment)) is read at startup from the environment your client gives the server, and a missing one stops the server. `plan` adds `value_env` to `credential`, and `identities_value_env` for the two identities, with the variable names only.
+- A `ca_file` ([private certificate authority](cli.md#private-certificate-authority)) is read at startup too, and `plan` shows its path.
 - It reads `targets.toml` once at startup. Editing the file while the server runs changes nothing until you restart it.
 - No tool adds, edits or removes a target. No tool takes a file path, an LLM setting, a baseline or a `yes` flag.
 - A URL that is not in the list is refused before any request or DNS lookup. The refusal tells the agent to call `list_targets`.

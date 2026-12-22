@@ -1,9 +1,11 @@
 //! Loading and validation of `catalog.toml` and `targets.toml`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fmt;
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::Path;
+use std::path::{Component, Path};
 
 use reqwest::Url;
 use serde::Deserialize;
@@ -84,7 +86,41 @@ pub struct Target {
     /// behind a login is scanned past it. Distinct from `auth`, which holds the two identities of the IDOR check.
     #[serde(default)]
     pub credential: Option<Credential>,
+    /// PEM file with the certificate authorities this target adds to the built-in roots.
+    #[serde(default)]
+    pub ca_file: Option<CaFile>,
 }
+
+/// `ca_file`: the path as written and, after `load_allowlist`, what was read from it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(from = "String")]
+pub struct CaFile {
+    pub path: String,
+    pub certs: Vec<reqwest::Certificate>,
+    /// SHA-256 over the certificates only, so line endings and comments do not move the fingerprint.
+    digest: String,
+}
+
+impl From<String> for CaFile {
+    fn from(path: String) -> Self {
+        Self {
+            path,
+            certs: Vec::new(),
+            digest: String::new(),
+        }
+    }
+}
+
+/// Stands for "`value` was not written". It is not printable, so it can never pass as a credential.
+const NO_VALUE: &str = "\0";
+
+fn no_value() -> String {
+    NO_VALUE.to_owned()
+}
+
+/// `value_env` may only name these. Without the prefix, the `targets.toml` of a cloned repository could send any
+/// variable of the environment (a cloud key, the LLM key) to a server that the same file declares.
+pub const VALUE_ENV_PREFIX: &str = "SENTIHELX_CRED_";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -105,7 +141,11 @@ pub enum IdentityType {
 pub struct Identity {
     #[serde(rename = "type")]
     pub type_: IdentityType,
+    #[serde(default = "no_value")]
     pub value: String,
+    /// Environment variable `value` is read from; excludes `value` in the file.
+    #[serde(default)]
+    pub value_env: Option<String>,
     pub resource_id: String,
     pub expires_at: Option<String>,
     pub label: Option<String>,
@@ -152,7 +192,11 @@ pub struct Credential {
     #[serde(rename = "type")]
     pub type_: CredentialType,
     pub name: Option<String>,
+    #[serde(default = "no_value")]
     pub value: String,
+    /// Environment variable `value` is read from; excludes `value` in the file.
+    #[serde(default)]
+    pub value_env: Option<String>,
     pub expires_at: Option<String>,
 }
 
@@ -195,6 +239,12 @@ pub enum ConfigError {
     /// Catalog `path` or `path_template` the redactor would alter; the value is not repeated.
     MaskedCatalogPath {
         test_id: String,
+    },
+    /// `value`, `value_env` or `ca_file` of a target. `detail` never holds a value read from them.
+    Source {
+        url: String,
+        field: &'static str,
+        detail: String,
     },
     MissingIdPlaceholder {
         test_id: String,
@@ -383,6 +433,9 @@ impl fmt::Display for ConfigError {
                 "target {}: {identity}.expires_at is not a valid RFC 3339 date: {detail}. Fix: use a date like 2099-12-31T00:00:00Z or remove expires_at",
                 redact_urls(url)
             ),
+            Self::Source { url, field, detail } => {
+                write!(f, "target {}: {field}: {detail}", redact_urls(url))
+            }
             Self::InvalidCredential { url, detail } => write!(
                 f,
                 "target {}: invalid [target.credential]: {detail}",
@@ -487,11 +540,24 @@ fn mask_quoted_values(msg: &str) -> String {
     if msg.starts_with("unknown field") {
         return msg.to_string();
     }
-    let (head, tail) = msg.split_at(msg.find(", expected").unwrap_or(msg.len()));
+    // The value may hold a backtick, which serde does not escape: the schema list starts at the last match.
+    if let Some(rest) = msg.strip_prefix("unknown variant `") {
+        let expected = rest.rfind("`, expected ").map_or("", |i| &rest[i..]);
+        return format!("unknown variant `***{expected}");
+    }
     let mut out = String::with_capacity(msg.len());
     let mut open: Option<char> = None;
-    for c in head.chars() {
+    let mut chars = msg.char_indices();
+    while let Some((i, c)) = chars.next() {
+        // Only outside quotes: the value itself may contain ", expected".
+        if open.is_none() && msg[i..].starts_with(", expected") {
+            return out + &msg[i..];
+        }
         match open {
+            // serde escapes a `"` inside a string value; skip the escaped character.
+            Some('"') if c == '\\' => {
+                chars.next();
+            }
             Some(q) if c == q => {
                 out.push_str("***");
                 out.push(c);
@@ -509,7 +575,7 @@ fn mask_quoted_values(msg: &str) -> String {
     if open.is_some() {
         out.push_str("***");
     }
-    out + tail
+    out
 }
 
 #[cfg(test)]
@@ -573,6 +639,40 @@ mod toml_err_tests {
     }
 
     #[test]
+    fn a_value_with_escaped_quotes_or_the_word_expected_is_masked_whole() {
+        // A string where a table goes: serde quotes it with `"` and escapes the inner quotes.
+        for value in [r#""sid=\"FAKEVALUE\"; a=1""#, r#""x, expected FAKEVALUE""#] {
+            let src = format!(
+                "[[target]]\nurl = \"https://example.com\"\nowner = true\nallowed_methods = [\"GET\"]\ncredential = {value}\n"
+            );
+            let Err(e) = load_targets(&src) else {
+                panic!("must not load: {value}")
+            };
+            assert!(!e.to_string().contains("FAKEVALUE"), "{e}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_variant_with_a_backtick_is_masked_whole() {
+        // serde does not escape a backtick inside the value it quotes with backticks.
+        for value in [
+            "x`FAKEVALUE",
+            "x`, expected FAKEVALUE",
+            "x`, expected `FAKEVALUE",
+        ] {
+            let src = format!(
+                "[[target]]\nurl = \"https://example.com\"\nowner = true\nallowed_methods = [\"GET\"]\n[target.credential]\ntype = \"{value}\"\nvalue = \"v\"\n"
+            );
+            let Err(e) = load_targets(&src) else {
+                panic!("must not load: {value}")
+            };
+            let e = e.to_string();
+            assert!(!e.contains("FAKEVALUE"), "{e}");
+            assert!(e.contains("expected one of `bearer`"), "{e}");
+        }
+    }
+
+    #[test]
     fn masking_keeps_the_expected_list_and_unknown_field_names() {
         assert_eq!(
             mask_quoted_values("unknown variant `Bearer tok`, expected `cookie` or `bearer`"),
@@ -616,7 +716,7 @@ pub fn load_catalog(src: &str) -> Result<Catalog, ConfigError> {
             });
         }
         // An id the redactor alters would come out different in the report and not match `--baseline`.
-        if crate::redact::redact_body(&t.id) != t.id {
+        if crate::redact::mask_id(&t.id) != t.id {
             return Err(ConfigError::InvalidTestId {
                 index,
                 detail: "contains text the redactor would mask",
@@ -632,7 +732,7 @@ pub fn load_catalog(src: &str) -> Result<Catalog, ConfigError> {
         if t.path
             .iter()
             .chain(&t.path_template)
-            .any(|p| crate::redact::redact_body(p) != *p)
+            .any(|p| crate::redact::mask_secrets(p) != *p)
         {
             return Err(ConfigError::MaskedCatalogPath {
                 test_id: t.id.clone(),
@@ -869,6 +969,10 @@ pub fn load_targets(src: &str) -> Result<Targets, ConfigError> {
                 ("identity_a", &auth.identity_a),
                 ("identity_b", &auth.identity_b),
             ] {
+                check_value_source(&t.url, identity, &id.value, id.value_env.as_deref())?;
+                if id.value_env.is_none() {
+                    validate_identity_value(&t.url, identity, &id.value)?;
+                }
                 if let Some(detail) = resource_id_error(&id.resource_id) {
                     return Err(ConfigError::InvalidResourceId {
                         url: t.url.clone(),
@@ -945,14 +1049,10 @@ fn validate_credential(url: &str, c: &Credential) -> Result<(), ConfigError> {
         (_, Some(_)) => return Err(invalid("name is only for type = \"header\"")),
         (_, None) => {}
     }
-    if !(8..=4096).contains(&c.value.len()) {
-        return Err(invalid("value must be 8 to 4096 bytes"));
-    }
-    // Printable ASCII only: the header value must parse, and a CR or LF would split the request.
-    if !c.value.bytes().all(|b| (0x20..0x7f).contains(&b)) {
-        return Err(invalid(
-            "value must be printable ASCII (no CR, LF, tab, control or non-ASCII characters)",
-        ));
+    check_value_source(url, "credential", &c.value, c.value_env.as_deref())?;
+    // A `value_env` one is checked once read (`load_allowlist`).
+    if c.value_env.is_none() {
+        validate_credential_value(url, &c.value)?;
     }
     if let Some(v) = &c.expires_at {
         OffsetDateTime::parse(v, &Rfc3339).map_err(|e| ConfigError::InvalidExpiresAt {
@@ -962,6 +1062,203 @@ fn validate_credential(url: &str, c: &Credential) -> Result<(), ConfigError> {
         })?;
     }
     Ok(())
+}
+
+fn validate_credential_value(url: &str, value: &str) -> Result<(), ConfigError> {
+    let invalid = |detail: &'static str| ConfigError::InvalidCredential {
+        url: url.to_owned(),
+        detail,
+    };
+    if !(8..=4096).contains(&value.len()) {
+        return Err(invalid("value must be 8 to 4096 bytes"));
+    }
+    // Printable ASCII only: the header value must parse, and a CR or LF would split the request.
+    if !value.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        return Err(invalid(
+            "value must be printable ASCII (no CR, LF, tab, control or non-ASCII characters)",
+        ));
+    }
+    // A server trims the header, so what it echoes would not match the value to mask.
+    if value.trim() != value {
+        return Err(invalid("value must not start or end with a space"));
+    }
+    Ok(())
+}
+
+/// Same reasons as in `validate_credential_value`: the header must parse, and an echo must match what is masked.
+fn validate_identity_value(url: &str, field: &'static str, value: &str) -> Result<(), ConfigError> {
+    if value.trim() == value && !value.chars().any(char::is_control) {
+        return Ok(());
+    }
+    Err(ConfigError::Source {
+        url: url.to_owned(),
+        field,
+        detail: "value has a space at either end, or a control character such as a line break"
+            .into(),
+    })
+}
+
+/// Exactly one of `value` and `value_env`, the latter a name with the credential prefix. The name is not
+/// repeated when it is refused: it may be a secret pasted in the wrong field.
+fn check_value_source(
+    url: &str,
+    field: &'static str,
+    value: &str,
+    value_env: Option<&str>,
+) -> Result<(), ConfigError> {
+    let invalid = |detail: String| {
+        Err(ConfigError::Source {
+            url: url.to_owned(),
+            field,
+            detail,
+        })
+    };
+    if (value == NO_VALUE) == value_env.is_none() {
+        return invalid("set exactly one of value and value_env".into());
+    }
+    let Some(name) = value_env else {
+        return Ok(());
+    };
+    let well_formed = name.len() <= 128
+        && name.strip_prefix(VALUE_ENV_PREFIX).is_some_and(|rest| {
+            !rest.is_empty()
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        });
+    if !well_formed {
+        return invalid(format!(
+            "value_env must be {VALUE_ENV_PREFIX} followed by A-Z, 0-9 or _"
+        ));
+    }
+    Ok(())
+}
+
+/// The value of the variable `name`. Errors name the variable, never its content.
+fn read_value_env(
+    url: &str,
+    field: &'static str,
+    name: &str,
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> Result<String, ConfigError> {
+    let problem = match env(name).map(OsString::into_string) {
+        Some(Ok(v)) if !v.is_empty() => return Ok(v),
+        Some(Ok(_)) => "is empty",
+        Some(Err(_)) => "is not valid UTF-8",
+        None => "is not set",
+    };
+    Err(ConfigError::Source {
+        url: url.to_owned(),
+        field,
+        detail: format!("environment variable {name} {problem}"),
+    })
+}
+
+/// A CA bundle is a few certificates; anything larger is not one.
+const MAX_CA_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Reads `ca_file` from `dir` (where `targets.toml` is) and checks that the HTTP client accepts every
+/// certificate. Errors name the path as written and never quote the file.
+fn read_ca_file(url: &str, dir: &Path, path: &str) -> Result<CaFile, ConfigError> {
+    let invalid = |detail: String| ConfigError::Source {
+        url: url.to_owned(),
+        field: "ca_file",
+        detail,
+    };
+    // Also covers `\\host\share` and `C:` on Windows: opening those already talks to another machine or drive.
+    if Path::new(path)
+        .components()
+        .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+    {
+        return Err(invalid(
+            "must be a path relative to the directory of targets.toml".into(),
+        ));
+    }
+    let cannot_read = |e: std::io::Error| invalid(format!("cannot read {path}: {}", e.kind()));
+    let file = dir.join(path);
+    // Before opening it: a device or a pipe would wait for input.
+    let device = cfg!(windows)
+        && Path::new(path)
+            .file_name()
+            .is_some_and(|name| crate::settings::is_device_name(&name.to_string_lossy()));
+    if device || !std::fs::metadata(&file).map_err(cannot_read)?.is_file() {
+        return Err(invalid(format!("{path} is not a file")));
+    }
+    let mut pem = Vec::new();
+    std::fs::File::open(&file)
+        .and_then(|f| f.take(MAX_CA_FILE_BYTES + 1).read_to_end(&mut pem))
+        .map_err(cannot_read)?;
+    if pem.len() as u64 > MAX_CA_FILE_BYTES {
+        return Err(invalid(format!("{path} is larger than 1 MiB")));
+    }
+    let bad = || invalid(format!("{path} is not a valid certificate"));
+    let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| bad())?;
+    if certs.is_empty() {
+        return Err(invalid(format!("{path} has no certificate")));
+    }
+    // `from_pem_bundle` only decodes base64: building a client is what parses the certificates.
+    certs
+        .iter()
+        .cloned()
+        .fold(
+            reqwest::blocking::Client::builder(),
+            reqwest::blocking::ClientBuilder::add_root_certificate,
+        )
+        .build()
+        .map_err(|_| bad())?;
+    Ok(CaFile {
+        path: path.to_owned(),
+        certs,
+        digest: certificates_digest(&String::from_utf8_lossy(&pem)),
+    })
+}
+
+/// Digest of the set of `CERTIFICATE` blocks: order, repeats, spacing and text around them do not count.
+fn certificates_digest(pem: &str) -> String {
+    let mut blocks: Vec<String> = pem
+        .split("-----BEGIN CERTIFICATE-----")
+        .skip(1)
+        .filter_map(|rest| rest.split_once("-----END CERTIFICATE-----"))
+        .map(|(body, _)| body.split_whitespace().collect())
+        .collect();
+    blocks.sort();
+    blocks.dedup();
+    let digest = Sha256::digest(blocks.join("\n").as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `load_targets` plus everything a scan reads from outside the file: the `value_env` variables and the
+/// `ca_file`s, relative to `dir`. `scan` and `mcp` use this one; `init` uses `load_targets`, so adding a target
+/// needs nothing of the others.
+pub fn load_allowlist(
+    src: &str,
+    dir: &Path,
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> Result<Targets, ConfigError> {
+    let mut targets = load_targets(src)?;
+    for t in &mut targets.targets {
+        if let Some(ca) = &t.ca_file {
+            t.ca_file = Some(read_ca_file(&t.url, dir, &ca.path)?);
+        }
+        if let Some(auth) = &mut t.auth {
+            for (field, id) in [
+                ("identity_a", &mut auth.identity_a),
+                ("identity_b", &mut auth.identity_b),
+            ] {
+                if let Some(name) = &id.value_env {
+                    id.value = read_value_env(&t.url, field, name, env)?;
+                    validate_identity_value(&t.url, field, &id.value)?;
+                }
+            }
+        }
+        if let Some(c) = &mut t.credential {
+            if let Some(name) = &c.value_env {
+                c.value = read_value_env(&t.url, "credential", name, env)?;
+                validate_credential_value(&t.url, &c.value)?;
+            }
+        }
+    }
+    Ok(targets)
 }
 
 /// Refuses a target whose credential has expired (`expires_at <= now`): scanning with a dead session would
@@ -1032,7 +1329,7 @@ fn validate_base_path(url: &str, base: &str) -> Result<(), ConfigError> {
         return Err(invalid("must not contain '.' or '..' segments"));
     }
     // Like check ids: a token in the prefix would come out unmasked in every request line and report.
-    if crate::redact::redact_body(base) != base {
+    if crate::redact::mask_secrets(base) != base {
         return Err(invalid("contains text the redactor would mask"));
     }
     Ok(())
@@ -1215,6 +1512,15 @@ pub fn init_target(path: &Path, url: &str) -> Result<InitResult, ConfigError> {
     };
     let addition = format!("{sep}{block}");
     load_targets(&format!("{existing}{addition}"))?;
+    // A cloned repository can ship `targets.toml` as a link: the append would write wherever it points.
+    if path.is_symlink() {
+        return Err(ConfigError::Io {
+            path: path.display().to_string(),
+            detail:
+                "is a symbolic link, so nothing was written. Fix: pass the real path with --targets"
+                    .into(),
+        });
+    }
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1243,7 +1549,7 @@ fn resource_id_error(rid: &str) -> Option<String> {
 }
 
 /// Error message if `origin + path` is not a valid URL or changes the target's origin; `None` if the
-/// path is same-origin. This is the runner check (`exec_with`) and the one for `[target.paths]`.
+/// path is same-origin. This is the runner check (`exec`) and the one for `[target.paths]`.
 pub(crate) fn path_origin_error(origin: &str, path: &str) -> Option<String> {
     let parsed = match Url::parse(&format!("{origin}{path}")) {
         Ok(u) => u,
@@ -1334,7 +1640,7 @@ pub fn validate_path_overrides(target: &Target, catalog: &Catalog) -> Result<(),
         }
         // After the canonical-form check, which reports control characters better: the redactor strips them.
         // The request line prints the path: one the redactor alters would show masked, not as sent.
-        if crate::redact::redact_body(path) != *path {
+        if crate::redact::mask_secrets(path) != *path {
             return Err(invalid("contains text the redactor would mask".into()));
         }
     }
@@ -1454,6 +1760,10 @@ pub fn target_fingerprint(target: &Target) -> String {
         let name = c.name.as_deref().map(str::to_ascii_lowercase);
         a.push(serde_json::json!({ "credential": { "type": c.type_.as_str(), "name": name } }));
     }
+    // Who is trusted to be the server is part of what was authorized.
+    if let (Some(ca), Some(a)) = (&target.ca_file, canonical.as_array_mut()) {
+        a.push(serde_json::json!({ "ca": ca.digest }));
+    }
     let digest = Sha256::digest(canonical.to_string().as_bytes());
     digest.iter().take(6).map(|b| format!("{b:02x}")).collect()
 }
@@ -1487,6 +1797,7 @@ allowed_methods = ["GET", "HEAD", "OPTIONS"]
 
     fn target_with_methods(methods: &[&str]) -> Target {
         Target {
+            ca_file: None,
             url: "https://x.test".into(),
             owner: true,
             allowed_methods: methods.iter().map(|m| m.to_string()).collect(),
@@ -1501,6 +1812,7 @@ allowed_methods = ["GET", "HEAD", "OPTIONS"]
 
     fn identity(expires_at: Option<&str>) -> Identity {
         Identity {
+            value_env: None,
             type_: IdentityType::Cookie,
             value: "session=abc".into(),
             resource_id: "42".into(),
@@ -2756,6 +3068,18 @@ resource_id = \"{b}\"
         }
         let r = init_target(&path, url);
         (dir, r)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_target_refuses_a_symlink_and_leaves_its_destination_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("destination");
+        let link = dir.path().join("targets.toml");
+        std::os::unix::fs::symlink(&destination, &link).unwrap();
+        let err = init_target(&link, "http://127.0.0.1:3000").unwrap_err();
+        assert!(err.to_string().contains("--targets"), "{err}");
+        assert!(!destination.exists(), "a dangling link was followed");
     }
 
     fn read_targets(dir: &tempfile::TempDir) -> String {

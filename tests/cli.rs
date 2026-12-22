@@ -30,12 +30,26 @@ const GOOD_VERDICTS: &str = r#"{"verdicts":[
 fn target_server() -> Server {
     serve(|req| {
         let line = req.lines().next().unwrap_or_default();
-        if line.starts_with("GET / ") {
+        let owns = |id: &str, token: &str| {
+            line.starts_with(&format!("GET /api/resource/{id} ")) && req.contains(token)
+        };
+        if owns("r1", SECRET_A) {
+            http("200 OK", "", "resource of A")
+        } else if owns("r2", SECRET_B) {
+            http("200 OK", "", "resource of B")
+        } else if line.starts_with("GET / ") {
             http(
                 "200 OK",
                 "Content-Security-Policy: default-src 'self'\r\n",
                 "hello",
             )
+        } else if line
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("GET ") && l.contains("/api/* "))
+        {
+            // The CORS check reads this GET when its preflights carry no CORS headers.
+            http("200 OK", "", "{}")
         } else if line.starts_with("OPTIONS ") {
             http("204 No Content", "", "")
         } else if line.starts_with("GET /admin ") {
@@ -408,6 +422,13 @@ fn target_server_without_csp() -> Server {
         let line = req.lines().next().unwrap_or_default();
         if line.starts_with("GET / ") {
             http("200 OK", "", "hello")
+        } else if line
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("GET ") && l.contains("/api/* "))
+        {
+            // The CORS check reads this GET when its preflights carry no CORS headers.
+            http("200 OK", "", "{}")
         } else if line.starts_with("OPTIONS ") {
             http("204 No Content", "", "")
         } else {
@@ -460,6 +481,13 @@ fn summary_counts_one_degraded_finding() {
                 "Content-Security-Policy: default-src 'self'\r\n",
                 "hello",
             )
+        } else if line
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("GET ") && l.contains("/api/* "))
+        {
+            // The CORS check reads this GET when its preflights carry no CORS headers.
+            http("200 OK", "", "{}")
         } else if line.starts_with("OPTIONS ") {
             http("204 No Content", "", "")
         } else if line.starts_with("GET /admin ") {
@@ -655,6 +683,13 @@ fn hostile_target_evidence_cannot_set_severity_or_change_ids() {
     let t = serve(|req| {
         if req.starts_with("GET / ") {
             http("200 OK", "", HOSTILE)
+        } else if req
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("GET ") && l.contains("/api/* "))
+        {
+            // The CORS check reads this GET when its preflights carry no CORS headers.
+            http("200 OK", "", "{}")
         } else if req.starts_with("OPTIONS ") {
             http("204 No Content", "", "")
         } else {
@@ -762,6 +797,48 @@ fn config_file_selects_llm_and_report_path() {
     assert!(!env.report().exists());
 }
 
+/// `cmd.exe` looks in the current directory before PATH: a cloned repository's `claude.cmd` must not be the preset.
+#[cfg(windows)]
+#[test]
+fn a_claude_cmd_in_the_current_directory_does_not_shadow_the_one_on_path() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let bin = tempfile::tempdir().unwrap();
+    std::fs::write(
+        env.dir.path().join("claude.cmd"),
+        "@echo off\r\necho x> \"%~dp0planted.txt\"\r\n",
+    )
+    .unwrap();
+    std::fs::write(
+        bin.path().join("claude.cmd"),
+        "@echo off\r\necho x> \"%~dp0ran.txt\"\r\necho {\"verdicts\":[]}\r\n",
+    )
+    .unwrap();
+    let mut path = bin.path().as_os_str().to_owned();
+    path.push(";");
+    path.push(std::env::var_os("PATH").unwrap());
+    let o = Command::new(env!("CARGO_BIN_EXE_sentihelx"))
+        .current_dir(env.dir.path())
+        .args(["scan", &env.url(), "--yes", "--llm", "claude"])
+        .env("PATH", path)
+        .env_remove("NoDefaultCurrentDirectoryInExePath")
+        .env_remove("SENTIHELX_LLM_CMD")
+        .env_remove("SENTIHELX_LLM_KEY")
+        .env_remove("SENTIHELX_LLM")
+        .env_remove("SENTIHELX_TARGETS")
+        .env_remove("SENTIHELX_CATALOG")
+        .env_remove("SENTIHELX_REPORT")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        !env.dir.path().join("planted.txt").exists(),
+        "the claude.cmd of the current directory ran: {}",
+        err(&o)
+    );
+    assert!(bin.path().join("ran.txt").exists(), "{}", err(&o));
+}
+
 #[test]
 fn implicit_config_with_llm_cmd_aborts_exit_1_without_running_it() {
     let t = target_server();
@@ -819,13 +896,144 @@ fn implicit_config_with_a_report_path_aborts_exit_1_without_writing_or_echoing_i
         assert!(!env.dir.path().join("IMPLICITSECRET.md").exists());
     }
     assert_eq!(t.hits.load(Ordering::SeqCst), 0);
-    // targets and catalog are only read: the implicit file may still name them.
-    write_config(
-        &env,
-        "[paths]\ntargets = \"targets.toml\"\ncatalog = \"catalog.toml\"\n",
-    );
+    // targets is only read: the implicit file may still name it.
+    write_config(&env, "[paths]\ntargets = \"targets.toml\"\n");
     let o = env.scan(&env.url(), &["--dry-run"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+}
+
+/// The catalog chooses which paths receive the operator's credential and can empty the `--fail-on` gate.
+#[test]
+fn implicit_config_with_a_catalog_path_aborts_every_command_that_reads_the_catalog() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    write_config(&env, "[paths]\ncatalog = \"IMPLICITSECRET.toml\"\n");
+    std::fs::copy(
+        env.dir.path().join("catalog.toml"),
+        env.dir.path().join("IMPLICITSECRET.toml"),
+    )
+    .unwrap();
+    std::fs::write(
+        env.dir.path().join("expected.toml"),
+        include_str!("../expected.example.toml"),
+    )
+    .unwrap();
+    let run = |args: &[&str], envs: &[(&str, &str)]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_sentihelx"));
+        c.current_dir(env.dir.path())
+            .args(args)
+            .env_remove("SENTIHELX_LLM_CMD")
+            .env_remove("SENTIHELX_LLM_KEY")
+            .env_remove("SENTIHELX_LLM")
+            .env_remove("SENTIHELX_TARGETS")
+            .env_remove("SENTIHELX_CATALOG")
+            .env_remove("SENTIHELX_REPORT")
+            .stdin(Stdio::null());
+        for (k, v) in envs {
+            c.env(k, v);
+        }
+        c.output().unwrap()
+    };
+    let url = env.url();
+    for args in [
+        &["scan", &url, "--yes"][..],
+        &["scan", &url, "--dry-run"][..],
+        &["checks"][..],
+        &["eval", "--llm-cmd", "exit 0"][..],
+    ] {
+        let o = run(args, &[]);
+        assert_eq!(code(&o), 1, "{args:?}: {}{}", out(&o), err(&o));
+        assert!(err(&o).contains("--catalog"), "{args:?}: {}", err(&o));
+        // `checks` has no --config: one message has to work for the three commands.
+        assert!(!err(&o).contains("--config"), "{args:?}: {}", err(&o));
+        assert!(!err(&o).contains("IMPLICITSECRET"), "{args:?}: {}", err(&o));
+    }
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+    // A flag, the variable or an explicit file is the operator's consent.
+    for (args, envs) in [
+        (&["checks", "--catalog", "IMPLICITSECRET.toml"][..], &[][..]),
+        (
+            &["checks"][..],
+            &[("SENTIHELX_CATALOG", "IMPLICITSECRET.toml")][..],
+        ),
+        (
+            &["scan", &url, "--dry-run", "--config", "sentihelx.toml"][..],
+            &[][..],
+        ),
+    ] {
+        let o = run(args, envs);
+        assert_eq!(code(&o), 0, "{args:?}: {}{}", out(&o), err(&o));
+    }
+}
+
+/// A UNC or pipe path is opened before any confirmation: the implicit file may only name a plain relative path.
+#[test]
+fn implicit_config_with_a_targets_path_outside_the_directory_aborts_before_reading_it() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    // A valid allowlist: exit 0 would mean the file was opened and obeyed.
+    let absolute = env.dir.path().join("IMPLICITSECRET.toml");
+    std::fs::copy(env.dir.path().join("targets.toml"), &absolute).unwrap();
+    let sub = env.dir.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    for path in [absolute.to_str().unwrap(), "sub/../IMPLICITSECRET.toml"] {
+        write_config(&env, &format!("[paths]\ntargets = {}\n", toml_str(path)));
+        let o = env.scan(&env.url(), &["--yes"], &[]);
+        assert_eq!(code(&o), 1, "{path}: {}{}", out(&o), err(&o));
+        assert!(err(&o).contains("--config sentihelx.toml"), "{}", err(&o));
+        assert!(err(&o).contains("--targets"), "{}", err(&o));
+        assert!(!err(&o).contains("IMPLICITSECRET"), "{}", err(&o));
+    }
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+    // The last file names an outside path: the flag, the variable or --config still decide.
+    let flag = absolute.to_str().unwrap();
+    for (extra, envs) in [
+        (&["--dry-run", "--targets", flag][..], &[][..]),
+        (&["--dry-run"][..], &[("SENTIHELX_TARGETS", flag)][..]),
+        (&["--dry-run", "--config", "sentihelx.toml"][..], &[][..]),
+    ] {
+        let o = env.scan(&env.url(), extra, envs);
+        assert_eq!(code(&o), 0, "{extra:?}: {}{}", out(&o), err(&o));
+    }
+    // A plain relative path, with or without `./`, keeps working.
+    write_config(&env, "[paths]\ntargets = \"./targets.toml\"\n");
+    let o = env.scan(&env.url(), &["--dry-run"], &[]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+}
+
+/// `--dry-run` sends nothing, so a public literal IP stands for "not local" without any network access.
+#[test]
+fn the_plan_warns_when_a_credential_would_travel_over_plain_http() {
+    const WARNING: &str = "travels unencrypted";
+    let bearer = "[target.credential]\ntype = \"bearer\"\nvalue = \"cred-plain-123456\"\n";
+    let identities = "[target.auth.identity_a]\ntype = \"bearer\"\nvalue = \"tok-a-123456\"\nresource_id = \"r1\"\n\
+                      [target.auth.identity_b]\ntype = \"bearer\"\nvalue = \"tok-b-123456\"\nresource_id = \"r2\"\n";
+    let env = Env::new(1, false);
+    let plan = |url: &str, auth: &str, only: &str| {
+        std::fs::write(
+            env.dir.path().join("targets.toml"),
+            format!(
+                "[[target]]\nurl = \"{url}\"\nowner = true\nallow_private = true\nallowed_methods = [\"GET\", \"OPTIONS\"]\n{auth}"
+            ),
+        )
+        .unwrap();
+        let o = env.scan(url, &["--dry-run", "--only", only], &[]);
+        assert_eq!(code(&o), 0, "{url}: {}{}", out(&o), err(&o));
+        err(&o)
+    };
+    for (auth, only) in [(bearer, "cors"), (identities, "idor")] {
+        let e = plan("http://8.8.8.8", auth, only);
+        assert!(e.contains(WARNING), "{only}: {e}");
+        for url in ["https://8.8.8.8", "http://127.0.0.1:1", "http://10.0.0.1"] {
+            let e = plan(url, auth, only);
+            assert!(!e.contains(WARNING), "{url} {only}: {e}");
+        }
+    }
+    // No check of this plan sends the credential, or there is none.
+    for (auth, only) in [(bearer, "exposure"), (identities, "cors"), ("", "cors")] {
+        let e = plan("http://8.8.8.8", auth, only);
+        assert!(!e.contains(WARNING), "{only}: {e}");
+    }
 }
 
 #[test]
@@ -1302,10 +1510,7 @@ fn secrets_emitted_by_the_target_body_never_reach_report_or_llm_payload() {
     let seen = llm.seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
     let payload = seen[0].split("\r\n\r\n").nth(1).unwrap();
-    assert!(
-        payload.contains("[REDACTED]"),
-        "the body did not reach the LLM"
-    );
+    assert!(payload.contains("(body omitted, "), "{payload}");
     let report = std::fs::read_to_string(env.report()).unwrap();
     for secret in [JWT, AKIA, BEARER, PEM_BODY] {
         for (name, text) in [
@@ -1329,6 +1534,13 @@ fn fail_on_clean_target_exits_0() {
                 "Content-Security-Policy: default-src 'self'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nX-Frame-Options: DENY\r\n",
                 "ok",
             )
+        } else if line
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("GET ") && l.contains("/api/* "))
+        {
+            // The CORS check reads this GET when its preflights carry no CORS headers.
+            http("200 OK", "", "{}")
         } else if line.starts_with("OPTIONS ") {
             http("204 No Content", "", "")
         } else if line.starts_with("GET /admin ") {
@@ -1352,6 +1564,13 @@ fn fail_on_threshold_matches_or_exceeds() {
                 "X-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nX-Frame-Options: DENY\r\n",
                 "no csp",
             )
+        } else if line
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("GET ") && l.contains("/api/* "))
+        {
+            // The CORS check reads this GET when its preflights carry no CORS headers.
+            http("200 OK", "", "{}")
         } else if line.starts_with("OPTIONS ") {
             http("204 No Content", "", "")
         } else if line.starts_with("GET /admin ") {
@@ -1405,6 +1624,13 @@ fn fail_on_incomplete_scan_exits_5() {
         let line = req.lines().next().unwrap_or_default();
         if line.starts_with("GET / ") {
             http("429 Too Many Requests", "", "rate limit")
+        } else if line
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("GET ") && l.contains("/api/* "))
+        {
+            // The CORS check reads this GET when its preflights carry no CORS headers.
+            http("200 OK", "", "{}")
         } else if line.starts_with("OPTIONS ") {
             http("204 No Content", "", "")
         } else if line.starts_with("GET /admin ") {
@@ -1895,6 +2121,13 @@ fn bl_server() -> (Server, Arc<AtomicUsize>, Arc<std::sync::atomic::AtomicBool>)
                 );
             }
             http("200 OK", &h, "hello")
+        } else if line
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("GET ") && l.contains("/api/* "))
+        {
+            // The CORS check reads this GET when its preflights carry no CORS headers.
+            http("200 OK", "", "{}")
         } else if line.starts_with("OPTIONS ") {
             http("204 No Content", "", "")
         } else {
@@ -3161,6 +3394,13 @@ fn trace_echo_server() -> (Server, Arc<std::sync::Mutex<Vec<String>>>) {
             .push(line.split(' ').next().unwrap_or_default().to_string());
         if line.starts_with("TRACE ") {
             http("200 OK", "", req)
+        } else if line
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("GET ") && l.contains("/api/* "))
+        {
+            // The CORS check reads this GET when its preflights carry no CORS headers.
+            http("200 OK", "", "{}")
         } else if line.starts_with("OPTIONS ") {
             http(
                 "204 No Content",
@@ -3266,13 +3506,8 @@ fn checks_reads_the_catalog_from_paths_like_scan_without_resolving_the_llm() {
     )
     .unwrap();
     let o = bin(dir.path()).arg("checks").output().unwrap();
-    assert_eq!(code(&o), 0, "{}", err(&o));
-    assert!(out(&o).contains("only-mine"), "{}", out(&o));
-    assert!(
-        !out(&o).contains("cors-reflected-credentials"),
-        "{}",
-        out(&o)
-    );
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(err(&o).contains("--catalog"), "{}", err(&o));
     // The flag still wins over the file.
     let o = bin(dir.path())
         .args(["checks", "--catalog"])
@@ -3280,6 +3515,25 @@ fn checks_reads_the_catalog_from_paths_like_scan_without_resolving_the_llm() {
         .output()
         .unwrap();
     assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(out(&o).contains("only-mine"), "{}", out(&o));
+    assert!(
+        !out(&o).contains("cors-reflected-credentials"),
+        "{}",
+        out(&o)
+    );
+    // Only the implicit file is refused: with an explicit one, [paths].catalog is still read.
+    std::fs::write(
+        dir.path().join("targets.toml"),
+        "[[target]]\nurl = \"http://127.0.0.1:9\"\nowner = true\nallow_private = true\nallowed_methods = [\"GET\"]\n",
+    )
+    .unwrap();
+    let o = bin(dir.path())
+        .args(["scan", "http://127.0.0.1:9", "--dry-run", "--config"])
+        .arg("sentihelx.toml")
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(err(&o).contains("only-mine"), "{}", err(&o));
     // A broken sentihelx.toml is reported, not ignored: the listed catalog would otherwise be the wrong one.
     std::fs::write(dir.path().join("sentihelx.toml"), "this is = not [valid").unwrap();
     let o = bin(dir.path()).arg("checks").output().unwrap();
@@ -3484,7 +3738,7 @@ fn scan_with_base_path_sends_every_request_below_the_prefix() {
     let o = env.scan(&env.url(), &["--yes"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     let lines = request_lines(&t);
-    assert_eq!(lines.len(), 24, "{lines:?}");
+    assert_eq!(lines.len(), 26, "{lines:?}");
     assert!(
         lines
             .iter()
@@ -3842,6 +4096,13 @@ fn login_wall_server() -> Server {
                 &format!("Content-Security-Policy: default-src 'self'\r\n{reflect}"),
                 &format!("dashboard {CRED_CANARY} {PRIVATE_BODY}"),
             )
+        } else if line
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("GET ") && l.contains("/api/* "))
+        {
+            // The CORS check reads this GET when its preflights carry no CORS headers.
+            http("200 OK", "", "{}")
         } else if line.starts_with("OPTIONS ") {
             http("204 No Content", &reflect, "")
         } else {
@@ -3872,7 +4133,7 @@ fn a_target_credential_reaches_only_its_checks_and_never_the_output() {
             .iter()
             .filter(|r| r.contains(&format!("authorization: Bearer {CRED_CANARY}")))
             .count();
-        assert_eq!((seen.len(), carried), (29, 8), "{fmt}");
+        assert_eq!((seen.len(), carried), (33, 10), "{fmt}");
         surfaces.push(out(&o));
         surfaces.push(err(&o));
         for entry in std::fs::read_dir(env.dir.path()).unwrap().flatten() {
@@ -4272,6 +4533,13 @@ fn no_csp_server() -> Server {
                 "X-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nX-Frame-Options: DENY\r\n",
                 "no csp",
             )
+        } else if line
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("GET ") && l.contains("/api/* "))
+        {
+            // The CORS check reads this GET when its preflights carry no CORS headers.
+            http("200 OK", "", "{}")
         } else if line.starts_with("OPTIONS ") {
             http("204 No Content", "", "")
         } else if line.starts_with("GET /admin ") {
@@ -4288,6 +4556,13 @@ fn rate_limited_server() -> Server {
         let line = req.lines().next().unwrap_or_default();
         if line.starts_with("GET / ") {
             http("429 Too Many Requests", "", "rate limit")
+        } else if line
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("GET ") && l.contains("/api/* "))
+        {
+            // The CORS check reads this GET when its preflights carry no CORS headers.
+            http("200 OK", "", "{}")
         } else if line.starts_with("OPTIONS ") {
             http("204 No Content", "", "")
         } else if line.starts_with("GET /admin ") {
@@ -4308,6 +4583,13 @@ fn clean_server() -> Server {
                 "Content-Security-Policy: default-src 'self'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nX-Frame-Options: DENY\r\n",
                 "ok",
             )
+        } else if line
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("GET ") && l.contains("/api/* "))
+        {
+            // The CORS check reads this GET when its preflights carry no CORS headers.
+            http("200 OK", "", "{}")
         } else if line.starts_with("OPTIONS ") {
             http("204 No Content", "", "")
         } else if line.starts_with("GET /admin ") {
@@ -4524,4 +4806,154 @@ fn a_custom_report_path_gets_the_slug_before_its_extension() {
         );
     }
     assert!(reports_in(&env).is_empty());
+}
+
+// ---- --fail-on must not pass on a scan that did not measure ----
+
+/// A clean target: nothing is vulnerable at any severity.
+fn clean_response(line: &str) -> String {
+    if line.starts_with("GET / ") {
+        http(
+            "200 OK",
+            "Content-Security-Policy: default-src 'self'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\n",
+            "ok",
+        )
+    } else if line
+        .lines()
+        .next()
+        .is_some_and(|l| l.starts_with("GET ") && l.contains("/api/* "))
+    {
+        // The CORS check reads this GET when its preflights carry no CORS headers.
+        http("200 OK", "", "{}")
+    } else if line.starts_with("OPTIONS ") {
+        http("204 No Content", "", "")
+    } else {
+        http("404 Not Found", "", "nothing")
+    }
+}
+#[test]
+fn fail_on_with_a_connection_cut_mid_scan_exits_5() {
+    let t = serve(|req| {
+        let line = req.lines().next().unwrap_or_default();
+        if line.starts_with("GET /.git/HEAD ") {
+            String::new() // the connection closes without an answer
+        } else {
+            clean_response(line)
+        }
+    });
+    let env = Env::new(t.port, false);
+    let o = env.scan(&env.url(), &["--yes", "--fail-on", "high"], &[]);
+    assert_eq!(code(&o), 5, "{}", err(&o));
+    assert!(
+        err(&o).contains("exposed-files... Degraded (incomplete probes: /.git/HEAD (network error"),
+        "{}",
+        err(&o)
+    );
+}
+
+#[test]
+fn a_gateway_error_is_degraded_and_never_counts_as_fixed() {
+    let status = Arc::new(AtomicUsize::new(0));
+    let s = status.clone();
+    let t = serve(move |req| {
+        let line = req.lines().next().unwrap_or_default();
+        match s.load(Ordering::SeqCst) {
+            // The app behind the proxy: no security headers.
+            0 if line.starts_with("GET / ") => http("200 OK", "", "hello"),
+            0 => clean_response(line),
+            // The proxy's error page carries the headers, so reading it as the app would say "fixed".
+            code => clean_response("GET / ").replacen("200 OK", &format!("{code} Gateway"), 1),
+        }
+    });
+    let env = Env::new(t.port, false);
+    bl_ok(&bl_scan(&env, "json", "base.json", &[]));
+    let base = env.dir.path().join("base.json");
+    for code_sent in [502, 503, 504] {
+        status.store(code_sent, Ordering::SeqCst);
+        let o = bl_scan(
+            &env,
+            "json",
+            "now.json",
+            &["--fail-on", "low", "--baseline", base.to_str().unwrap()],
+        );
+        assert_eq!(code(&o), 5, "{code_sent}: {}", err(&o));
+        let v = read_json(&env.dir.path().join("now.json"));
+        assert_eq!(v["summary"]["ran"], 0, "{code_sent}: {v}");
+        assert!(
+            bl_classes(&v).iter().all(|(_, class)| class != "fixed"),
+            "{code_sent}: {v}"
+        );
+        assert!(
+            err(&o).contains(&format!("Degraded (the target answered {code_sent})")),
+            "{}",
+            err(&o)
+        );
+    }
+}
+
+#[test]
+fn fail_on_refuses_to_overwrite_its_own_baseline() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    bl_ok(&bl_scan(&env, "json", "base.json", &[]));
+    let base = env.dir.path().join("base.json");
+    let before = std::fs::read(&base).unwrap();
+    let hits = t.hits.load(Ordering::SeqCst);
+    // Spelled two ways (relative and absolute): the files are compared, not the strings.
+    let o = bl_scan(
+        &env,
+        "json",
+        "base.json",
+        &["--fail-on", "low", "--baseline", "./base.json"],
+    );
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(
+        err(&o).contains("pass another file to --report"),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(t.hits.load(Ordering::SeqCst), hits);
+    assert_eq!(std::fs::read(&base).unwrap(), before);
+}
+
+#[test]
+fn fail_on_above_every_selected_check_exits_1_without_requests() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let o = env.scan(
+        &env.url(),
+        &["--yes", "--only", "headers", "--fail-on", "high"],
+        &[],
+    );
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(
+        err(&o).contains("the highest severity among the selected checks is medium"),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+    assert!(!env.report().exists());
+}
+
+#[test]
+fn a_closed_stderr_keeps_the_report_and_the_gate_exit_code() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sentihelx"))
+        .current_dir(env.dir.path())
+        .args(["scan", &env.url(), "--yes", "--fail-on", "low"])
+        .env_remove("SENTIHELX_LLM_CMD")
+        .env_remove("SENTIHELX_LLM")
+        .env_remove("SENTIHELX_TARGETS")
+        .env_remove("SENTIHELX_CATALOG")
+        .env_remove("SENTIHELX_REPORT")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Closes the read end: every later write to stderr fails.
+    drop(child.stderr.take());
+    assert_eq!(child.wait().unwrap().code(), Some(4));
+    assert!(env.report().exists());
 }

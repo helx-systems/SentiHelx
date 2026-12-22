@@ -15,7 +15,7 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::config::{id_has_invalid_shape, MAX_ID_BYTES};
-use crate::redact::{redact_body, redact_urls, strip_ansi};
+use crate::redact::{mask_id, redact_urls, strip_ansi};
 use crate::report::{is_vulnerable_ran, REPORT_SCHEMA};
 use crate::types::{Finding, Status};
 
@@ -28,7 +28,7 @@ pub enum Outcome {
     Vulnerable,
     /// Ran and is not vulnerable.
     Clean,
-    /// Did not run, timed out or degraded (429): no verdict.
+    /// Did not run, timed out or degraded: no verdict.
     NoVerdict,
 }
 
@@ -197,7 +197,7 @@ pub fn parse(src: &str) -> Result<Baseline, BaselineError> {
                 "findings[{i}]: test_id longer than {MAX_ID_BYTES} bytes or with control characters"
             )));
         }
-        let id = redact_body(&strip_ansi(id));
+        let id = mask_id(&strip_ansi(id));
         if !seen.insert(id.clone()) {
             return Err(BaselineError::DuplicateId(id));
         }

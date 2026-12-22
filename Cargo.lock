@@ -1441,7 +1441,7 @@ dependencies = [
 
 [[package]]
 name = "sentihelx"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "clap",
  "ctrlc",
@@ -1450,6 +1450,7 @@ dependencies = [
  "reqwest",
  "rexpect",
  "rmcp",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",

@@ -57,7 +57,7 @@ A unit test in `src/report.rs` fixes the keys listed below. It fails if one is r
 | Key | Type | Meaning |
 |---|---|---|
 | `schema` | string | Always `"sentihelx.report/1"`. Check it before reading anything else. |
-| `generated_at` | string | When the run finished, RFC 3339 in UTC. |
+| `generated_at` | string | When the run started, RFC 3339 in UTC. |
 | `target` | object | The scanned target. |
 | `summary` | object | How many findings have each `outcome`: integers `vulnerable`, `ok`, `not_run`, `timed_out`, `degraded`, plus `ran` (`vulnerable` + `ok`). With `ran` at `0` the scan checked nothing, for example because the target was down. Added in 0.4.3. |
 | `findings` | array | One entry per check in the run, in catalog order. |
@@ -78,7 +78,7 @@ A unit test in `src/report.rs` fixes the keys listed below. It fails if one is r
 | `test_id` | string | The check id, for example `cookies-flags`. |
 | `category` | string | `headers`, `cors`, `auth`, `idor`, `cookies`, `exposure`, `methods` or `redirect`. |
 | `severity` | string | `low`, `medium`, `high` or `critical`. Fixed by the catalog; the LLM never changes it. |
-| `status` | string | `ran`, `not_run`, `timed_out` or `degraded`. `degraded` means the target answered 429, or answered 401 to a request that carried `[target.credential]`. |
+| `status` | string | `ran`, `not_run`, `timed_out` or `degraded`. `degraded` means a network error (connection refused or cut, TLS failure, broken body), a 429, 502, 503 or 504 from the target, or a 401 to a request that carried `[target.credential]`. |
 | `status_reason` | string or null | Why the check did not complete. `null` when `status` is `ran`. |
 | `vulnerable` | boolean | `true` only if the check ran and its verdict starts with `VULNERABLE`. A check with `status` other than `ran` is never `vulnerable` and never clean: it has no verdict. |
 | `outcome` | string | `status` and `vulnerable` in one word: `vulnerable`, `ok`, `not_run`, `timed_out` or `degraded`. Added in 0.4.3. |
@@ -117,10 +117,12 @@ A URL scanner has no source file. The target URL, without credentials, query or 
 
 Every format masks these before writing:
 
-- JSON, form and URL values under sensitive keys (`token`, `password`, `session`, `code` and similar), `Bearer` and `Basic` credentials, JWTs, `AKIA` and `ASIA` access keys, and `PRIVATE KEY` blocks.
+- URL values under sensitive keys (`token`, `password`, `session`, `code`, `sig` and similar), `key=value` and `"key": "value"` text under common secret keys, `Bearer` and `Basic` credentials, JWTs and JWEs, `AKIA` and `ASIA` access keys, and `PRIVATE KEY` blocks.
 - Tokens with a known prefix, masked whole: GitHub (`ghp_`, `gho_`, `ghu_`, `ghr_`, `ghs_`, `github_pat_`), GitLab (`glpat-`), Slack (`xoxb-`, `xoxp-`, `xapp-`), Stripe (`sk_live_`, `rk_live_`, `sk_test_`, `rk_test_`, `sk_org_live_`, `sk_org_test_`) and Anthropic (`sk-ant-`). A token is the prefix followed by a minimum number of letters, digits and the separators that vendor uses (`_`, `-` or `.`); a shorter run is left alone. The minimums are conservative floors, not the vendors' formats. Prefixes are case-sensitive, and a prefix glued to a preceding letter or digit does not match. Other prefixes, such as `npm_` or `sk-proj-`, are not recognized.
-- Every credential declared in `targets.toml`, in plain form, percent-encoded and with JSON escapes (`\"`, `\/`). Base64-encoded copies are not searched.
+- Every credential declared in `targets.toml`, in plain form, percent-encoded, percent-decoded and with JSON escapes (`\"`, `\/`). Base64-encoded copies are not searched.
 - In `Set-Cookie`, only the cookie name and the flags (`Secure`, `HttpOnly`, `SameSite`, `Max-Age`, `Priority`, `Partitioned`) stay readable. The value, `Path`, `Domain` and `Expires` become `[REDACTED]`.
-- Terminal control characters from the target.
+- Terminal control characters, bidirectional controls and invisible characters from the target.
 
-This is best effort. A secret in an unusual shape passes through: an opaque token without a prefix, loose hex or base64, a cookie reflected in HTML, a URL fragment like `#frag=value` whose key is not sensitive. Read a report before you share it.
+No response body is stored: each response keeps its status, its headers and `(body omitted, N bytes)`, and the same text is what the LLM receives. A check may add a fact it read in the body, such as whether a marker or a password field is present. A response header value or `Location` over 8 KiB is replaced by its size.
+
+This is best effort. A secret in an unusual shape passes through: an opaque token without a prefix, loose hex or base64 in a header, a URL fragment like `#frag=value` whose key is not sensitive. Read a report before you share it.
