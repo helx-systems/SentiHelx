@@ -1788,6 +1788,8 @@ const VALID_REFERRER_POLICIES: [&str; 7] = [
 /// Expected marker per probed file (text or binary signature; the body is already lossily decoded,
 /// and the signatures are ASCII/control, so they survive).
 fn has_marker(rel: &str, body: &str) -> bool {
+    // A UTF-8 byte order mark is not part of the file's content.
+    let body = body.strip_prefix('\u{feff}').unwrap_or(body);
     let t = body.trim();
     if rel == GIT_HEAD {
         t.starts_with("ref: ")
@@ -6616,5 +6618,17 @@ path_template = \"/r/{id}\"",
             let flags = run_one("cookie_flags", "GET", "path = \"/\"", &fx, None);
             assert!(flags.evidence.starts_with("VULNERABLE"), "{line}");
         }
+    }
+
+    #[test]
+    fn runner_exposed_files_reads_past_a_byte_order_mark() {
+        let fx = spawn(|r| match r.path.as_str() {
+            "/.env" => reply(200, &[], "\u{feff}DB_PASSWORD=x\n"),
+            "/openapi.json" => reply(200, &[], "\u{feff}{\"openapi\":\"3.0.0\"}"),
+            _ => reply(404, &[], "nf"),
+        });
+        let f = exposed(&fx);
+        assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
+        assert!(f.evidence.contains("/.env") && f.evidence.contains("/openapi.json"));
     }
 }
