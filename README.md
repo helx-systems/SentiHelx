@@ -123,7 +123,7 @@ If no check could run (for example, the target refuses the connection), `--fail-
 
 To read a JSON report in a browser, open `tools/report-viewer.html` and drop the file on the page. It makes no network requests.
 
-Exit codes, every flag and the file formats are in [docs/cli.md](docs/cli.md). The JSON schema is in [docs/report-schema.md](docs/report-schema.md).
+Complete GitHub Actions and GitLab CI workflows are in [docs/ci.md](docs/ci.md). Exit codes, every flag and the file formats are in [docs/cli.md](docs/cli.md). The JSON schema is in [docs/report-schema.md](docs/report-schema.md).
 
 ## Use it with an AI agent
 

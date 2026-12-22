@@ -10,6 +10,7 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 - `ca_file` per target: a PEM bundle of certificate authorities added to the built-in roots, for that target only, so a staging signed by an internal CA can be scanned. Verification stays on. The certificates are part of the fingerprint.
 - `scan --timeout <seconds>` (1 to 60, default 5) sets how long each request waits, for a staging that answers slowly.
 - `scan --format json,sarif` writes several report formats from one scan, one file each under the default names; `--report` is for a single format.
+- [docs/ci.md](docs/ci.md): complete GitHub Actions and GitLab CI workflows with the credential in a secret, a committed baseline and SARIF upload.
 
 ### Upgrading from 0.5.0
 

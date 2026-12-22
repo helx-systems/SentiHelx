@@ -139,6 +139,8 @@ sentihelx scan https://staging.example.com --yes --format json --report sentihel
 
 With `--fail-on`, `--report` cannot be the baseline file: the run exits 1 before sending any request. Without `--fail-on` it is allowed, to refresh the baseline.
 
+Complete GitHub Actions and GitLab CI workflows are in [ci.md](ci.md).
+
 The baseline decides what the gate lets through, so review a change to it like a change to code: a pull request that edits it can hide a finding. Regenerate it after you fix or accept findings.
 
 ### Baseline
@@ -274,7 +276,7 @@ report = "sentihelx-report.md"
 
 ## targets.toml
 
-The allowlist. SentiHelx never sends a request to a URL that is not here. Keep the file out of version control: it can hold credentials.
+The allowlist. SentiHelx never sends a request to a URL that is not here. A file with a literal `value` holds credentials: keep it out of version control. With [`value_env`](#credentials-from-the-environment) it holds none and can be committed.
 
 ```toml
 [[target]]
@@ -384,9 +386,9 @@ ca_file = "certs/internal-ca.pem"
 ```
 
 - The file is PEM with one or more certificates. They are **added** to the built-in roots (the Mozilla set; the roots of your operating system are not read) and only for that target. TLS verification cannot be turned off: the certificate must still be valid and match the host.
-- Give the CA certificate, not the server's own: a self-signed end-entity certificate is not accepted as an authority.
+- Give the CA certificate. For a server with a self-signed certificate, the certificate itself works only if it is not marked as a CA (`basicConstraints = CA:FALSE`); `openssl req -x509` marks it `CA:TRUE` by default, and then the handshake fails.
 - The path is relative to the directory of `targets.toml`. An absolute, network or drive path, a file that is missing or larger than 1 MiB, or one that holds no valid certificate exits 1 before anything is sent, also for entries you are not scanning.
-- The certificates are part of the [fingerprint](#fingerprint), because they decide who is trusted to be the server: adding or replacing one changes it, moving the file or changing its line endings does not. After a CA rotation, `--baseline` warns once; refresh the baseline.
+- The certificates are part of the [fingerprint](#fingerprint), because they decide who is trusted to be the server: adding or replacing one changes it, moving the file or changing its line endings does not. After a CA rotation, `--baseline` warns that the allowlist changed until you refresh the baseline.
 - Commit the certificate with `targets.toml`, and review changes to it. It is public; never put a private key in the file.
 
 ### base_path
