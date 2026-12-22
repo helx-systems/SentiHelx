@@ -61,7 +61,7 @@ A unit test in `src/report.rs` fixes the keys listed below. It fails if one is r
 | `target` | object | The scanned target. |
 | `summary` | object | How many findings have each `outcome`: integers `vulnerable`, `ok`, `not_run`, `timed_out`, `degraded`, plus `ran` (`vulnerable` + `ok`). With `ran` at `0` the scan checked nothing, for example because the target was down. Added in 0.4.3. |
 | `findings` | array | One entry per check in the run, in catalog order. |
-| `baseline` | object | Present only when you passed `--baseline`. Never present in MCP results. |
+| `baseline` | object | Present only when you passed `--baseline`, or `compare_to_last` to the MCP `scan` tool when it had something to compare. |
 
 ### target
 
@@ -98,7 +98,7 @@ The report holds no raw request or response. `verdict`, `status_reason` and `rat
 
 ### Issue keys
 
-`issues` names what is wrong inside a vulnerable check, so two runs can be compared problem by problem (`--baseline`). The keys are part of the contract: a key is never text from the target or a random value the scan sent, and renaming one would read as a new problem.
+`issues` names what is wrong inside a vulnerable check, so two runs can be compared problem by problem (`--baseline`). The keys are part of the contract: a key is never text from the target or a random value the scan sent, and renaming one would read as a new problem. The Markdown report lists them as `- Issues:` on each vulnerable finding and, in the baseline section, next to the check id as `new`, `fixed` and `not comparable`; [`tools/report-viewer.html`](../tools/report-viewer.html) shows them too.
 
 | `test_id` | Keys |
 |---|---|
@@ -134,7 +134,7 @@ See [Baseline](cli.md#baseline) for what each class means.
 
 ## SARIF
 
-`--format sarif` writes SARIF 2.1.0 for tools that read it. There is one rule per check (`ruleId` is the `test_id`). `results` holds only the `VULNERABLE` findings: `critical` and `high` map to `error`, `medium` to `warning`, `low` to `note`. A result of a check that sent `[target.credential]` has `properties.authenticated` set to `true`. Checks that did not run, timed out or came back `degraded` (a 429, or a 401 to a request that carried `[target.credential]`) appear under `invocations[0].toolExecutionNotifications`. With `--baseline`, each result has `baselineState` set to `new` or `unchanged`; fixed checks have no result.
+`--format sarif` writes SARIF 2.1.0 for tools that read it. There is one rule per check (`ruleId` is the `test_id`). `results` holds only the `VULNERABLE` findings: `critical` and `high` map to `error`, `medium` to `warning`, `low` to `note`. Each result lists its [issue keys](#issue-keys) in `properties.issues`; it is still one result per check, with the same `partialFingerprints`. A result of a check that sent `[target.credential]` has `properties.authenticated` set to `true`. Checks that did not run, timed out or came back `degraded` (a 429, or a 401 to a request that carried `[target.credential]`) appear under `invocations[0].toolExecutionNotifications`. With `--baseline`, each result has `baselineState` set to `new` or `unchanged`; fixed checks have no result.
 
 A URL scanner has no source file. The target URL, without credentials, query or fragment and ending in `/`, goes in `runs[0].originalUriBaseIds.TARGET`, and each result's location is `.` with `uriBaseId: "TARGET"`, which resolves to that URL. GitHub Code Scanning rejects a location with an `http` or `https` URI, so the URL cannot be the location itself. Each rule has the tag `security` and a `security-severity` (`9.5` critical, `8.0` high, `5.5` medium, `3.0` low), so Code Scanning shows the alert as Critical, High, Medium or Low. The `Code Scanning upload` workflow uploads a scan of `scripts/demo_target.py` on every pull request and checks that each result becomes an alert with its severity and a location; in Code Scanning the location shows as `.`; the URL stays in the SARIF file, not in the alert.
 

@@ -180,6 +180,9 @@ pub fn render_report_with(
         out.push_str(&format!("- Response: {}\n", clean(&f.response)));
         out.push_str(&format!("- Evidence: {}\n", clean(&f.evidence)));
         if is_vulnerable_ran(f) {
+            if !f.issues.is_empty() {
+                out.push_str(&format!("- Issues: {}\n", clean(&f.issues.join(", "))));
+            }
             if let Some(fix) = &f.fix {
                 out.push_str(&format!("- Suggested fix: {}\n", clean(fix)));
             }
@@ -283,7 +286,25 @@ pub fn render_comparison(c: &Comparison) -> String {
         }
         out.push_str(&format!("\n### {name}\n\n"));
         for id in ids {
-            out.push_str(&format!("- {}\n", clean(id)));
+            let keys: Vec<String> = c
+                .keys_of_test(id)
+                .into_iter()
+                .flat_map(|d| {
+                    [
+                        ("new", &d.new),
+                        ("fixed", &d.fixed),
+                        ("not comparable", &d.not_comparable),
+                    ]
+                })
+                .filter(|(_, keys)| !keys.is_empty())
+                .map(|(name, keys)| format!("{name}: {}", clean(&keys.join(", "))))
+                .collect();
+            let keys = if keys.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", keys.join("; "))
+            };
+            out.push_str(&format!("- {}{keys}\n", clean(id)));
         }
     }
     out
@@ -591,6 +612,7 @@ pub fn render_sarif_with(
                     "source": v.map(|v| source_code(&v.source)),
                     "rationale": v.map(|v| strip_ansi(&v.rationale)),
                     "id": strip_ansi(&f.id),
+                    "issues": f.issues.iter().map(|k| strip_ansi(k)).collect::<Vec<_>>(),
                 },
             });
             if f.authenticated {
@@ -789,6 +811,74 @@ mod tests {
             assert!(doc["findings"][1].get("issues").is_none());
             brief(&mut doc);
         }
+    }
+
+    /// Two problems of one check stay one SARIF result, and the alert keeps the identity it had in 0.5: the
+    /// literals are fixed on purpose.
+    #[test]
+    fn issue_keys_reach_sarif_and_markdown_without_changing_the_alert() {
+        let mut f = finding(0, "exposed-files#4", Status::Ran);
+        f.test_id = "exposed-files".into();
+        f.evidence = "VULNERABLE: x".into();
+        f.issues = vec!["/.env".into(), "/.git/HEAD".into()];
+        let baseline = crate::baseline::parse(
+            r#"{"schema":"sentihelx.report/1","target":{"url":"http://a.test","fingerprint":"0123456789ab"},
+                "findings":[{"test_id":"exposed-files","status":"ran","vulnerable":true,
+                             "issues":["/.git/HEAD","/metrics"]}]}"#,
+        )
+        .unwrap();
+        let findings = [f];
+        let c = baseline.compare(&findings, "0123456789ab");
+        let sarif: serde_json::Value = serde_json::from_str(&render_sarif_with(
+            &findings,
+            &[],
+            "http://a.test",
+            &Cwes::new(),
+            Some(&c),
+        ))
+        .unwrap();
+        let results = sarif["runs"][0]["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["ruleId"], "exposed-files");
+        assert_eq!(
+            results[0]["partialFingerprints"],
+            serde_json::json!({"sentihelx/findingId": "exposed-files#4"})
+        );
+        assert_eq!(
+            results[0]["locations"],
+            serde_json::json!([{"physicalLocation": {"artifactLocation": {"uri": ".", "uriBaseId": "TARGET"}}}])
+        );
+        assert_eq!(
+            results[0]["properties"]["issues"],
+            serde_json::json!(["/.env", "/.git/HEAD"])
+        );
+        assert_eq!(results[0]["baselineState"], "new");
+
+        let md = render_report(&findings, &[]);
+        assert!(md.contains("\n- Issues: /.env, /.git/HEAD\n"), "{md}");
+        let section = render_comparison(&c);
+        assert!(
+            section.contains("\n- exposed-files (new: /.env; fixed: /metrics)\n"),
+            "{section}"
+        );
+    }
+
+    #[test]
+    fn markdown_names_the_keys_a_check_could_not_compare_and_none_it_does_not_have() {
+        let mut f = finding(0, "a#1", Status::Ran);
+        f.test_id = "a".into();
+        f.evidence = "VULNERABLE: x".into();
+        f.issues = vec!["x".into()];
+        f.partial = Some(Status::TimedOut("t".into()));
+        let baseline = crate::baseline::parse(
+            r#"{"schema":"sentihelx.report/1","target":{"url":"http://a.test","fingerprint":"0123456789ab"},
+                "findings":[{"test_id":"a","status":"ran","vulnerable":true,"issues":["x","y"]},
+                            {"test_id":"gone","status":"ran","vulnerable":true}]}"#,
+        )
+        .unwrap();
+        let section = render_comparison(&baseline.compare(&[f], "0123456789ab"));
+        assert!(section.contains("\n- a (not comparable: y)\n"), "{section}");
+        assert!(section.contains("\n- gone\n"), "{section}");
     }
 
     #[test]
@@ -1370,7 +1460,7 @@ mod tests {
             "message": {"text": "VULNERABLE: header missing"},
             "locations": [{"physicalLocation": {"artifactLocation": {"uri": ".", "uriBaseId": "TARGET"}}}],
             "partialFingerprints": {"sentihelx/findingId": "T2#0"},
-            "properties": {"severity":"critical","label":"confirmed","source":"llm","rationale":"real","id":"T2#0"}
+            "properties": {"severity":"critical","label":"confirmed","source":"llm","rationale":"real","id":"T2#0","issues":[]}
         });
         assert_eq!(results[0], expected);
         assert_eq!(

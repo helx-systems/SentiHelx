@@ -15,7 +15,8 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ### Added
 
-- Every vulnerable finding carries `issues`, a stable key per problem, in the JSON report and in the brief MCP result ([Issue keys](docs/report-schema.md#issue-keys)). `--baseline` adds `issues_compared` and, per check, the `new`, `fixed` and `not_comparable` keys.
+- Every vulnerable finding carries `issues`, a stable key per problem, in the JSON report and in the brief MCP result ([Issue keys](docs/report-schema.md#issue-keys)). `--baseline` adds `issues_compared` and, per check, the `new`, `fixed` and `not_comparable` keys. The keys also show in the Markdown report, in SARIF (`properties.issues`, with the same results and fingerprints) and in the report viewer.
+- The MCP `scan` tool takes `compare_to_last`: the report then has a `baseline` object comparing each check with the last verdict this server process reached for the target ([compare_to_last](docs/mcp.md#compare_to_last)).
 - `value_env` in `[target.credential]` and in the `[target.auth]` identities reads the credential from an environment variable, so `targets.toml` can be committed without secrets. It only accepts names that start with `SENTIHELX_CRED_`, and the plan says which variable is sent to which URL. An LLM command never gets these variables. It works in `scan` and `mcp`.
 - `ca_file` per target: a PEM bundle of certificate authorities added to the built-in roots, for that target only, so a staging signed by an internal CA can be scanned. Verification stays on. The certificates are part of the fingerprint.
 - `scan --timeout <seconds>` (1 to 60, default 5) sets how long each request waits, for a staging that answers slowly.
@@ -26,6 +27,8 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 - The CSP checks judge every capability, `cors-reflected-credentials` reports every origin it sees reflected and `open-redirect-param` probes all three parameters, instead of stopping at the first problem. A probe that fails after a finding keeps the finding and the verdict names the probe that failed; the ones after it are not sent. When a CORS preflight reflects an origin, the foreign origins it did not reflect are also asked by GET.
 - A check that was vulnerable and is now `OK` without having judged everything (for example `headers-security-basic` on a redirect, `headers-csp-style-unsafe` with no CSP or `cookies-flags` with a cookie credential) is `not_comparable` against a baseline, not `fixed`.
+- In the report viewer, the `--fail-on` counts of a report compared with a baseline leave out `persisting` checks, as the CLI does.
+- When no check ran, the report viewer says that `--fail-on` exits 5. It used to say that nothing required action.
 - Dependencies: `sha2` 0.11.3, `toml` 1.2.3, `rand` 0.10.3. `targets.toml`, `sentihelx.toml`, the catalog and `expected.toml` are now read as TOML 1.1, so inline tables may span lines or end in a comma, strings accept `\e` and `\xHH`, and seconds are optional in times. Parse error messages changed; quoted values are still masked.
 
 ### Fixed

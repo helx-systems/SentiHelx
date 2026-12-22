@@ -2211,8 +2211,8 @@ fn baseline_fixed_is_classified_in_all_three_formats() {
         "{cmp}"
     );
     assert!(
-        fixed.contains("- headers-csp-script-unsafe\n")
-            && fixed.contains("- headers-security-basic\n"),
+        fixed.contains("- headers-csp-script-unsafe (fixed: ")
+            && fixed.contains("- headers-security-basic (fixed: "),
         "{cmp}"
     );
     assert!(
@@ -2259,7 +2259,7 @@ fn baseline_new_and_persisting_are_classified_in_all_three_formats() {
     let cmp = &md[md.find("## Baseline comparison").expect(&md)..];
     let new = &cmp[cmp.find("### New").expect(cmp)..];
     let new = &new[..new.find("### Persisting").expect(cmp)];
-    assert!(new.contains("- headers-csp-script-unsafe\n"), "{cmp}");
+    assert!(new.contains("- headers-csp-script-unsafe (new: "), "{cmp}");
     let sigue = &cmp[cmp.find("### Persisting").unwrap()..];
     assert!(!cmp.contains("### Not comparable"), "{cmp}");
     assert!(sigue.contains("- headers-security-basic\n"), "{cmp}");

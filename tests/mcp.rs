@@ -271,7 +271,14 @@ fn tools_list_has_exactly_the_four_tools_and_scan_takes_only_the_declared_parame
         ("plan", &["checks", "only", "profile", "target"][..]),
         (
             "scan",
-            &["checks", "detail", "only", "profile", "target"][..],
+            &[
+                "checks",
+                "compare_to_last",
+                "detail",
+                "only",
+                "profile",
+                "target",
+            ][..],
         ),
     ] {
         let s = schema_of(tool);
@@ -719,6 +726,168 @@ fn a_scan_is_brief_by_default_and_full_keeps_the_catalog_text() {
     assert!(text(&r, 0).contains("brief or full"), "{}", text(&r, 0));
     m.finish();
     assert_eq!(t.hits.load(Ordering::SeqCst), before);
+}
+
+/// Two vulnerable headers checks; `extra` also allows `'unsafe-eval'`, a new key of one of them.
+fn changing_server(extra: Arc<std::sync::atomic::AtomicBool>) -> Server {
+    serve(move |_| {
+        let csp = if extra.load(Ordering::SeqCst) {
+            "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'"
+        } else {
+            "default-src 'self'; script-src 'self' 'unsafe-inline'"
+        };
+        http(
+            "200 OK",
+            &format!("Content-Security-Policy: {csp}\r\n"),
+            "hello",
+        )
+    })
+}
+
+#[test]
+fn compare_to_last_compares_each_check_with_its_last_verdict() {
+    let extra = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t = changing_server(extra.clone());
+    let (dir, path) = env_for(t.port, false);
+    let mut m = Mcp::start(dir.path(), &path);
+    m.handshake();
+    let scan = |m: &mut Mcp, id: u64, more: Value| {
+        let mut args = json!({"target": url(&t), "only": ["headers"]});
+        let args_map = args.as_object_mut().unwrap();
+        if more.get("checks").is_some() {
+            args_map.remove("only");
+        }
+        args_map.extend(more.as_object().unwrap().clone());
+        let r = m.call(id, "scan", args);
+        assert!(!is_error(&r), "{r}");
+        let report: Value = serde_json::from_str(&text(&r, 1)).unwrap();
+        (r["content"].as_array().unwrap().len(), report, r)
+    };
+    let (blocks, first, r) = scan(
+        &mut m,
+        2,
+        json!({"compare_to_last": true, "detail": "full"}),
+    );
+    assert!(first.get("baseline").is_none(), "{first}");
+    assert_eq!(blocks, 3);
+    assert!(
+        text(&r, 2).contains("nothing to compare"),
+        "{}",
+        text(&r, 2)
+    );
+
+    // One check alone, without asking to compare: it must not narrow what is remembered.
+    let (blocks, one, _) = scan(&mut m, 3, json!({"checks": ["headers-security-basic"]}));
+    assert!(one.get("baseline").is_none() && blocks == 2, "{one}");
+
+    let (blocks, same, _) = scan(
+        &mut m,
+        4,
+        json!({"compare_to_last": true, "detail": "full"}),
+    );
+    assert_eq!(blocks, 2);
+    assert_eq!(same["baseline"]["counts"]["new"], 0, "{same}");
+    assert_eq!(same["baseline"]["counts"]["fixed"], 0, "{same}");
+    assert_eq!(same["baseline"]["counts"]["persisting"], 2, "{same}");
+    assert_eq!(same["baseline"]["issues_compared"], true);
+
+    extra.store(true, Ordering::SeqCst);
+    let (_, worse, _) = scan(&mut m, 5, json!({"compare_to_last": true}));
+    let script = worse["baseline"]["tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["test_id"] == "headers-csp-script-unsafe")
+        .unwrap();
+    assert_eq!(
+        script,
+        &json!({"test_id": "headers-csp-script-unsafe", "class": "new", "new": ["eval"]})
+    );
+
+    // A scan that does not ask to compare still updates what is remembered.
+    extra.store(false, Ordering::SeqCst);
+    scan(&mut m, 7, json!({}));
+    extra.store(true, Ordering::SeqCst);
+    let (_, again, _) = scan(&mut m, 8, json!({"compare_to_last": true}));
+    assert_eq!(again["baseline"]["counts"]["new"], 1, "{again}");
+
+    // A filtered comparison names only what it ran.
+    let (_, filtered, _) = scan(
+        &mut m,
+        6,
+        json!({"checks": ["headers-security-basic"], "compare_to_last": true}),
+    );
+    let ids: Vec<&str> = filtered["baseline"]["tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["test_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["headers-security-basic"], "{filtered}");
+    assert_eq!(filtered["baseline"]["counts"]["not_comparable"], 0);
+    m.finish();
+}
+
+#[test]
+fn a_cancelled_scan_is_not_remembered() {
+    let extra = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hold = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (eval, gate) = (extra.clone(), hold.clone());
+    let t = serve(move |_| {
+        let start = Instant::now();
+        while gate.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(4) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let eval = if eval.load(Ordering::SeqCst) {
+            " 'unsafe-eval'"
+        } else {
+            ""
+        };
+        let csp = format!("Content-Security-Policy: script-src 'self' 'unsafe-inline'{eval}\r\n");
+        http("200 OK", &csp, "hello")
+    });
+    let (dir, path) = env_for(t.port, false);
+    let mut m = Mcp::start(dir.path(), &path);
+    m.handshake();
+    let args = json!({"target": url(&t), "checks": ["headers-csp-script-unsafe"], "compare_to_last": true});
+    assert!(!is_error(&m.call(2, "scan", args.clone())));
+
+    extra.store(true, Ordering::SeqCst);
+    hold.store(true, Ordering::SeqCst);
+    let before = t.hits.load(Ordering::SeqCst);
+    m.send_call(3, "scan", args.clone());
+    let start = Instant::now();
+    while t.hits.load(Ordering::SeqCst) == before {
+        assert!(start.elapsed() < WAIT, "the scan never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    m.send(
+        &json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 3}}),
+    );
+    // Messages are read in order: an answered ping means the cancellation was received while the target still held.
+    m.request(4, "ping", json!({}));
+    hold.store(false, Ordering::SeqCst);
+
+    // The cancelled scan runs to its end; a scan is accepted only after that.
+    let start = Instant::now();
+    let after = (5..)
+        .find_map(|id| {
+            let r = m.call(id, "scan", args.clone());
+            if !is_error(&r) {
+                return Some(r);
+            }
+            assert!(text(&r, 0).contains("already running"), "{r}");
+            assert!(start.elapsed() < WAIT, "the cancelled scan never ended");
+            std::thread::sleep(Duration::from_millis(20));
+            None
+        })
+        .unwrap();
+    let report: Value = serde_json::from_str(&text(&after, 1)).unwrap();
+    assert_eq!(
+        report["baseline"]["tests"],
+        json!([{"test_id": "headers-csp-script-unsafe", "class": "new", "new": ["eval"]}])
+    );
+    m.finish();
 }
 
 #[test]
