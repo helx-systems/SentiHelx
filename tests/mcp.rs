@@ -728,7 +728,7 @@ fn a_scan_is_brief_by_default_and_full_keeps_the_catalog_text() {
     assert_eq!(t.hits.load(Ordering::SeqCst), before);
 }
 
-/// Two vulnerable headers checks; `extra` also allows inline script in attributes, a new key of one of them.
+/// Two vulnerable headers checks; `extra` also allows `'unsafe-eval'`, a new key of one of them.
 fn changing_server(extra: Arc<std::sync::atomic::AtomicBool>) -> Server {
     serve(move |_| {
         let csp = if extra.load(Ordering::SeqCst) {
@@ -825,6 +825,68 @@ fn compare_to_last_compares_each_check_with_its_last_verdict() {
         .collect();
     assert_eq!(ids, ["headers-security-basic"], "{filtered}");
     assert_eq!(filtered["baseline"]["counts"]["not_comparable"], 0);
+    m.finish();
+}
+
+#[test]
+fn a_cancelled_scan_is_not_remembered() {
+    let extra = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hold = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (eval, gate) = (extra.clone(), hold.clone());
+    let t = serve(move |_| {
+        let start = Instant::now();
+        while gate.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(4) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let eval = if eval.load(Ordering::SeqCst) {
+            " 'unsafe-eval'"
+        } else {
+            ""
+        };
+        let csp = format!("Content-Security-Policy: script-src 'self' 'unsafe-inline'{eval}\r\n");
+        http("200 OK", &csp, "hello")
+    });
+    let (dir, path) = env_for(t.port, false);
+    let mut m = Mcp::start(dir.path(), &path);
+    m.handshake();
+    let args = json!({"target": url(&t), "checks": ["headers-csp-script-unsafe"], "compare_to_last": true});
+    assert!(!is_error(&m.call(2, "scan", args.clone())));
+
+    extra.store(true, Ordering::SeqCst);
+    hold.store(true, Ordering::SeqCst);
+    let before = t.hits.load(Ordering::SeqCst);
+    m.send_call(3, "scan", args.clone());
+    let start = Instant::now();
+    while t.hits.load(Ordering::SeqCst) == before {
+        assert!(start.elapsed() < WAIT, "the scan never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    m.send(
+        &json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 3}}),
+    );
+    // Messages are read in order: an answered ping means the cancellation was received while the target still held.
+    m.request(4, "ping", json!({}));
+    hold.store(false, Ordering::SeqCst);
+
+    // The cancelled scan runs to its end; a scan is accepted only after that.
+    let start = Instant::now();
+    let after = (5..)
+        .find_map(|id| {
+            let r = m.call(id, "scan", args.clone());
+            if !is_error(&r) {
+                return Some(r);
+            }
+            assert!(text(&r, 0).contains("already running"), "{r}");
+            assert!(start.elapsed() < WAIT, "the cancelled scan never ended");
+            std::thread::sleep(Duration::from_millis(20));
+            None
+        })
+        .unwrap();
+    let report: Value = serde_json::from_str(&text(&after, 1)).unwrap();
+    assert_eq!(
+        report["baseline"]["tests"],
+        json!([{"test_id": "headers-csp-script-unsafe", "class": "new", "new": ["eval"]}])
+    );
     m.finish();
 }
 

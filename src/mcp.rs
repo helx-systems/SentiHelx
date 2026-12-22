@@ -11,7 +11,8 @@ use std::sync::{Arc, PoisonError};
 
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock};
-use rmcp::{schemars, tool, tool_handler, tool_router, ServerHandler, ServiceExt};
+use rmcp::service::RequestContext;
+use rmcp::{schemars, tool, tool_handler, tool_router, RoleServer, ServerHandler, ServiceExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
@@ -74,6 +75,7 @@ struct ScanParams {
     /// `brief` (default) or `full`: brief drops the catalog text from each finding.
     detail: Option<String>,
     /// Add a `baseline` object comparing each check of this scan with the last verdict this server session had for it.
+    /// `new` also covers a check or probe that no earlier scan got an answer from: alone it does not prove a regression.
     #[serde(default)]
     compare_to_last: bool,
 }
@@ -335,7 +337,11 @@ impl Sentihelx {
         // scan sends only GET, OPTIONS and TRACE, yet to a third-party system: not read-only, so clients ask first.
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = true)
     )]
-    async fn scan(&self, Parameters(p): Parameters<ScanParams>) -> CallToolResult {
+    async fn scan(
+        &self,
+        Parameters(p): Parameters<ScanParams>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
         let (target, filter) =
             match self.resolve(&p.target, p.profile.as_deref(), &p.only, &p.checks) {
                 Ok(v) => v,
@@ -360,14 +366,19 @@ impl Sentihelx {
                 eprintln!("triage anomaly: {}", strip_ansi(a));
             }
             let nothing_ran = crate::report::summary(&out.findings)["ran"] == 0;
-            let comparison = compare_and_remember(
-                &mut state.memory.lock().unwrap_or_else(PoisonError::into_inner),
-                &target.scan_url(),
-                &out.fingerprint,
-                &out.generated_at,
-                &out.findings,
-            )
-            .filter(|_| compare_to_last);
+            // The client of a cancelled request never sees this report: remembering it would hide its changes.
+            let comparison = (!context.ct.is_cancelled())
+                .then(|| {
+                    compare_and_remember(
+                        &mut state.memory.lock().unwrap_or_else(PoisonError::into_inner),
+                        &target.scan_url(),
+                        &out.fingerprint,
+                        &out.generated_at,
+                        &out.findings,
+                    )
+                })
+                .flatten()
+                .filter(|_| compare_to_last);
             let note = (compare_to_last && comparison.is_none()).then_some(NO_EARLIER_SCAN);
             let mut doc = json_doc(
                 &out.findings,

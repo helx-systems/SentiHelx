@@ -15,7 +15,7 @@ CRITIQUE  1) Dark + amber is "second generation": teal tells it apart, amber onl
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-P1IJUqiJS5/24I24mEnLuLmpWLKidj3+GDUtn2We1VU='; style-src 'sha256-Qu8qsTC+zXhkG+Gga2pEC5gqHYHN+d/EbGcek34Ll/I='; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-7BFVWIv6pmQI1GmUCxo37bKAA06OfDjueALKDMB72Bo='; style-src 'sha256-Qu8qsTC+zXhkG+Gga2pEC5gqHYHN+d/EbGcek34Ll/I='; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
 <!-- CSP: script and stylesheet are pinned by hash. After editing the script or the stylesheet, cargo test --test viewer prints the expected hash; put it in script-src or style-src. No unsafe-inline: there are no style attributes or script-written styles, and no report data reaches HTML. .gitattributes forces LF so the hash does not change with CRLF. -->
 <meta name="color-scheme" content="dark light">
 <title>sentihelx, report viewer</title>
@@ -384,7 +384,8 @@ function analyze(d) {
   }
   const notRun = d.findings.filter((f) => f.status === 'not_run').length;
   const hadLlm = d.findings.some((f) => f.source === 'llm');
-  return { g, bySeverity, bySeverityReview, threshold, excused, incThreshold, incomplete, notRun, hadLlm, hasBaseline: Boolean(d.baseline) };
+  const ran = d.findings.filter((f) => f.status === 'ran').length;
+  return { ran, g, bySeverity, bySeverityReview, threshold, excused, incThreshold, incomplete, notRun, hadLlm, hasBaseline: Boolean(d.baseline) };
 }
 
 function headlineOf(m) {
@@ -476,7 +477,9 @@ function runSelfTest() {
     assert(subtitle(m).includes('1 without a verdict') && subtitle(m).includes('1 not run'), subtitle(m));
     assert(m.incThreshold.critical === 1 && m.notRun === 1 && m.threshold.critical === 0, JSON.stringify([m.incThreshold, m.notRun]));
     assert(endText(analyze(doc([withOpts({ vulnerable: false })]))) === 'End of report. Nothing requires action.', 'truly clean');
-    assert(endText(analyze(doc([withOpts({ status: 'not_run', vulnerable: false })]))) === 'End of report. Nothing requires action.', 'not_run does not change the exit code');
+    const nr = withOpts({ status: 'not_run', vulnerable: false });
+    assert(endText(analyze(doc([nr]))) === 'End of report. No check ran: --fail-on exits with code 5.', 'no check ran');
+    assert(endText(analyze(doc([nr, withOpts({ vulnerable: false })]))) === 'End of report. Nothing requires action.', 'one not_run does not change the exit code');
   });
   testCase('--fail-on counts: persisting is excused only by a baseline', () => {
     const fs = [withOpts({ test_id: 'p' }), withOpts({ test_id: 'n' })];
@@ -691,7 +694,7 @@ function strip(b, d, m) {
   const ul = el('ul', 'tally');
   for (const k of ['new', 'fixed', 'persisting', 'not_comparable']) ul.append(el('li', null, el('span', 'num', b.counts[k]), el('span', 'word', BASELINE_WORD[k])));
   s.append(ul);
-  s.append(el('p', 'legend', 'New: not in the baseline, or a problem in it is not · Persisting: already there · Fixed: no longer there · Not comparable: the verdict is missing in one of the two runs.'));
+  s.append(el('p', 'legend', 'New: not in the baseline, or a problem in it is not · Persisting: already there · Fixed: no longer there · Not comparable: a verdict is missing in one run, or the check could not judge everything this time.'));
   // Only a strict false: reports before 0.6 do not say.
   if (b.issues_compared === false) {
     s.append(el('p', 'notice', 'The baseline has no issue keys for some checks: a new problem inside one of them would not fail the gate. Review them and regenerate the baseline.'));
@@ -705,7 +708,7 @@ function strip(b, d, m) {
     const keys = keyDelta(t);
     list.append(el('li', 't', el('span', 'mono', t.test_id), el('span', 'cls', BASELINE_WORD[t.class]), keys ? el('span', 'keys mono', keys) : null));
   }
-  det.append(list, el('p', 'tail', 'Clean in both runs: ' + b.counts.clean + ' · No verdict in both: ' + b.counts.no_verdict));
+  det.append(list, el('p', 'tail', 'Clean in this run (not listed): ' + b.counts.clean + ' · No verdict now, none before (not listed): ' + b.counts.no_verdict));
   s.append(det);
   return s;
 }
@@ -720,6 +723,7 @@ function endText(m) {
   const ne = m.notRun;
   const tail = inc ? ' ' + inc + (inc === 1 ? ' check finished without a verdict (timed out or degraded)' : ' checks finished without a verdict (timed out or degraded)') +
     (ne ? ' and ' + ne + (ne === 1 ? ' was not run' : ' were not run') : '') + ': not safe.' : '';
+  if (!m.ran) return 'End of report. No check ran: --fail-on exits with code 5.' + tail;
   if (n > 0) return 'End of report. ' + n + (n === 1 ? ' requires action.' : ' require action.') + tail;
   if (r > 0) return 'End of report. ' + r + ' to review by hand.' + tail;
   if (inc > 0) return 'End of report.' + tail;
@@ -730,9 +734,10 @@ function closing(m) {
   const n = m.g.action.length;
   const c = el('footer', 'closing');
   c.append(el('p', 'endnote', endText(m)));
+  if (!m.ran) return c;
   const pair = (k) => el('span', 'pair', k + ' ' + m.threshold[k]);
-  c.append(el('p', 'thresholds', m.hasBaseline ? 'If you use --fail-on with this baseline: ' : 'If you use --fail-on: ', pair('critical'), ' · ', pair('high'), ' · ', pair('medium'), ' · ', pair('low')));
-  c.append(el('p', 'tail', (m.hasBaseline ? 'Persisting checks are not counted. ' : '') + 'If the chosen threshold has any, the CLI exits with code 4.'));
+  c.append(el('p', 'thresholds', m.hasBaseline ? 'For --fail-on, counting what is not persisting in the comparison above: ' : 'If you use --fail-on: ', pair('critical'), ' · ', pair('high'), ' · ', pair('medium'), ' · ', pair('low')));
+  c.append(el('p', 'tail', 'If the chosen threshold has any, the CLI exits with code 4.'));
   if (m.excused) c.append(el('p', 'tail', 'A persisting check that left probes without an answer can still make the CLI exit with code 5; this report does not record that.'));
   if (m.incomplete > 0) {
     const pi = (k) => el('span', 'pair', k + ' ' + m.incThreshold[k]);
@@ -741,7 +746,7 @@ function closing(m) {
   }
   if (m.notRun > 0) c.append(el('p', 'tail', 'Checks not run: ' + m.notRun + '. They are not covered and do not change the exit code.'));
   c.append(el('details', 'how', el('summary', null, 'How it is computed'),
-    el('p', 'tail', 'Counts the checks that ran and came out vulnerable with severity equal to or above the threshold, likely false positives included' + (m.hasBaseline ? ', persisting checks left out' : '') + '. With --trust-llm-fp, those the LLM marked likely_fp are discounted. If none reaches the threshold but there are timed_out or degraded checks at it, the code is 5. timed_out or degraded checks in this report, of any severity: ' + m.incomplete + '.')));
+    el('p', 'tail', 'Counts the checks that ran and came out vulnerable with severity equal to or above the threshold, likely false positives included' + (m.hasBaseline ? ', persisting checks left out' : '') + '. With --trust-llm-fp, those the LLM marked likely_fp are discounted. If none reaches the threshold but there are timed_out or degraded checks at it, the code is 5. So is it when a finding excused as persisting or by --trust-llm-fp had probes without an answer. timed_out or degraded checks in this report, of any severity: ' + m.incomplete + '.')));
   return c;
 }
 

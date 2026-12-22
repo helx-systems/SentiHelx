@@ -28,6 +28,7 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 - The CSP checks judge every capability, `cors-reflected-credentials` reports every origin it sees reflected and `open-redirect-param` probes all three parameters, instead of stopping at the first problem. A probe that fails after a finding keeps the finding and the verdict names the probe that failed; the ones after it are not sent. When a CORS preflight reflects an origin, the foreign origins it did not reflect are also asked by GET.
 - A check that was vulnerable and is now `OK` without having judged everything (for example `headers-security-basic` on a redirect, `headers-csp-style-unsafe` with no CSP or `cookies-flags` with a cookie credential) is `not_comparable` against a baseline, not `fixed`.
 - In the report viewer, the `--fail-on` counts of a report compared with a baseline leave out `persisting` checks, as the CLI does.
+- When no check ran, the report viewer says that `--fail-on` exits 5. It used to say that nothing required action.
 - Dependencies: `sha2` 0.11.3, `toml` 1.2.3, `rand` 0.10.3. `targets.toml`, `sentihelx.toml`, the catalog and `expected.toml` are now read as TOML 1.1, so inline tables may span lines or end in a comma, strings accept `\e` and `\xHH`, and seconds are optional in times. Parse error messages changed; quoted values are still masked.
 
 ### Fixed

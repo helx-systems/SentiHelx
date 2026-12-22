@@ -825,9 +825,14 @@ t = render(report({ issues: [] }, baseline({ issues_compared: true }, {})));
 check('compared by key', !t.includes('Issues') && !t.some((s) => s.includes('no issue keys')), t);
 
 t = render(report({ issues: ['x'] }, baseline({}, { class: 'persisting' })));
-check('persisting is excused', t.includes('If you use --fail-on with this baseline: ') && t.includes('high 0') && t.some((s) => s.includes('left probes without an answer')), t);
+check('persisting is excused', t.includes('For --fail-on, counting what is not persisting in the comparison above: ') && t.includes('high 0') && t.some((s) => s.includes('left probes without an answer')), t);
 t = render(report({}));
-check('no baseline', t.includes('If you use --fail-on: ') && t.includes('high 1') && !t.some((s) => s.includes('Persisting checks are not counted') || s.includes('left probes')), t);
+check('no baseline', t.includes('If you use --fail-on: ') && t.includes('high 1') && !t.some((s) => s.includes('not persisting') || s.includes('left probes')), t);
+
+for (const status of ['not_run', 'timed_out']) {
+  t = render(report({ status, vulnerable: false }));
+  check('no check ran: ' + status, t.some((s) => s.startsWith('End of report. No check ran: --fail-on exits with code 5.')) && !t.some((s) => s.includes('Nothing requires') || s.includes('do not change the exit code') || s.includes('If you use --fail-on')), t);
+}
 
 for (const bad of ['abc', 5, null, true, { length: 1 }, [1, null, {}, { toString: null }, ['x']]]) {
   try {

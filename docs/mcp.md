@@ -121,7 +121,7 @@ The result has two text blocks. The first is a notice that text inside the findi
 
 With `detail: "brief"` the report keeps its root (`schema`, `generated_at`, `target`, `summary`) and every finding, the ones that came out `ok` included, but each finding carries only `id`, `test_id`, `category`, `severity`, `outcome`, `verdict`, `status_reason`, `issues` (vulnerable findings only) and, when true, `authenticated`. The catalog text that repeats on every finding (`fix`, `limits`, `manual_check`, `reference`, `cwe`), the `rationale` and the raw `status`, `vulnerable`, `label` and `source` are left out. The brief JSON is also compact (no indentation). Ask for `detail: "full"` to get the document the command line writes with `--format json`. Measured in bytes of JSON, brief and full: on the fixture target of the server's tests (1 vulnerable finding), 1,860 and 9,349 for a `quick` scan (7 findings) and 2,807 and 15,353 for a `full` one (12 findings); on the demo target (`scripts/demo_target.py`), 2,245 and 9,903 for `quick` (7 vulnerable) and 3,861 and 16,640 for `full` (10 vulnerable). With `compare_to_last` and nothing changed, the same scans came to 2,153 and 9,777, 3,101 and 15,782, 2,872 and 10,869, and 4,656 and 17,875.
 
-If no check ran (`summary.ran` is `0`, for example because the target did not answer), the result is a tool error (`isError: true`) with three blocks: a line saying no check ran, the notice and the report. Each finding's `status_reason` says why it did not run. Read `outcome` rather than `vulnerable` alone: a finding with `vulnerable: false` may not have run.
+If no check ran (`summary.ran` is `0`, for example because the target did not answer), the result is a tool error (`isError: true`) with three blocks: a line saying no check ran, the notice and the report. With `compare_to_last` and nothing remembered, a fourth block says there is nothing to compare. Each finding's `status_reason` says why it did not run. Read `outcome` rather than `vulnerable` alone: a finding with `vulnerable: false` may not have run.
 
 Findings of a check that sent the credential carry `"authenticated": true`, and a 401 to such a request is `degraded`. See [Credential](cli.md#credential).
 
@@ -138,8 +138,10 @@ The server remembers, for each target and each check, the last verdict and keys 
 - Only the checks of this scan are compared. Running one check does not forget the others.
 - A check that was `not_run`, `timed_out` or `degraded` keeps what it had.
 - A check that did not judge everything (some probes had no answer, or there was nothing to judge) keeps the keys it did not see, and an `OK` of that kind does not replace a vulnerable verdict.
-- A vulnerable check with no earlier verdict is `new`, for example one that only `full` runs, after a `quick` scan.
-- `generated_at` is that of the latest scan of the target in which a check ran, which may be later than the scan a given verdict comes from.
+- `new` means that the memory does not have it, not that the app got worse. It also covers a check or probe that no earlier scan got an answer from: a vulnerable check that only `full` runs, after a `quick` scan, or a key that a complete scan finds after a partial one (rate limited or timed out) did not reach it.
+- A scan whose request the client cancelled (`notifications/cancelled`) still runs to its end, but is not remembered.
+- `generated_at` is that of the latest scan of the target that wrote a verdict to memory, which may be later than the scan a given verdict comes from. A scan in which no check ran, or whose only answers were `OK`s that did not judge everything over vulnerable verdicts, does not move it.
+- With a cookie `[target.credential]`, `cookies-flags` and `cookies-samesite` never judge everything, so a cookie with a random name adds one key to `not_comparable` on every scan until the server restarts.
 
 The memory lives in the server process: restarting the server, which many clients do between sessions, loses it. When there is nothing remembered for the target, the report has no `baseline` and a last text block says so. To compare across sessions, or to gate CI, save a report and use `sentihelx scan --baseline`.
 
