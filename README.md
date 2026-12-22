@@ -202,7 +202,7 @@ Intervals are Clopper-Pearson. With 20 cases they overlap almost entirely, so th
 - CSP analysis is best effort. `Content-Security-Policy-Report-Only` and `style-src-attr` are not evaluated.
 - Redirects are never followed. The check evaluates the 3xx answer. The two CSP checks and the page headers of `headers-security-basic` (nosniff, Referrer-Policy, framing) are `not_run` on a 3xx, since a browser renders no page from it; HSTS and the version banner are still read. Point `[target.paths]` at the page the redirect lands on. `open-redirect-param` therefore does not see a redirect that follows a login by POST, and with no 3xx on `/login` (a single-page app, a WAF's 403, a 404) it is `not_run`, never `OK`. Set another path with `[target.paths]`.
 - `methods-trace-enabled` is `OK` only on a 405 or 501. A 403, a 404 or a 200 without the echo cannot tell whether TRACE is on, so it is `not_run`.
-- Each request times out after 5 seconds and reads at most 1 MiB of the body.
+- Each request is cut at about 5 seconds, body included (10 at worst), and reads at most 1 MiB of the body.
 - Several targets run one after another, never in parallel.
 - `--baseline` matches checks by id. A renamed check shows as new.
 - SARIF uploads to GitHub Code Scanning (checked in CI on every pull request), but an alert's location shows as `.`: Code Scanning has no place for a URL. See [SARIF](docs/report-schema.md#sarif).

@@ -47,6 +47,7 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 - `auth-bypass-admin` is `not_run` when the path redirects to itself with a trailing slash (`/admin` to `/admin/`), where an open panel was reported as `OK`; set that path in `[target.paths]`.
 - `exposed-files` no longer takes an HTML page whose attributes sit one per line for an exposed `.env`.
 - `open-redirect-param` no longer counts a redirect that only moves the route and passes the parameter on (`/login` to `/login/?next=...` or `/es/login?next=...`) as proof of `OK`; point `[target.paths]` at the page it lands on.
+- A response that drips is cut after the 5-second request limit, which was only applied to each read: the check is `timed_out` instead of waiting for it, or reading a cut body as `OK`. `exposed-files` still judges the start of a large or slow file that did arrive.
 
 ## [0.5.0] - 2026-12-21
 

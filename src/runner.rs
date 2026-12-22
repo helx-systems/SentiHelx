@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::io::Read;
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rand::distributions::Alphanumeric;
 use rand::Rng;
@@ -418,6 +418,8 @@ struct Resp {
     status: u16,
     headers: Vec<(String, String)>,
     body: String,
+    /// The time limit ran out while the body was still arriving: `body` is only its start.
+    cut: bool,
 }
 
 impl Resp {
@@ -471,13 +473,14 @@ fn sensitive_value(v: &str) -> Result<HeaderValue, Stop> {
     Ok(value)
 }
 
-/// A request with the body read bounded by `Read::take` (does not trust Content-Length).
+/// A request with the body read bounded by `Read::take` (does not trust Content-Length) and by `limit`.
 fn fetch(
     client: &Client,
     method: &str,
     url: &str,
     headers: &[(String, String)],
     credential: Option<&(String, String)>,
+    limit: Duration,
 ) -> Result<Resp, Stop> {
     let m = Method::from_bytes(method.to_ascii_uppercase().as_bytes())
         .map_err(|_| Stop::NotRun(format!("invalid HTTP method '{method}'")))?;
@@ -488,6 +491,7 @@ fn fetch(
     if let Some((k, v)) = credential {
         rb = rb.header(k.as_str(), sensitive_value(v)?);
     }
+    let started = Instant::now();
     let resp = rb.send().map_err(net_err)?;
     let status = resp.status().as_u16();
     let resp_headers = resp
@@ -500,27 +504,42 @@ fn fetch(
             )
         })
         .collect();
+    // The client's timeout is per read, so a body that drips would never end: `limit` bounds the whole request.
+    // shortcut: a read already waiting can add one more timeout; a deadline per read if that matters.
+    let mut reader = resp.take(MAX_BODY);
     let mut buf = Vec::new();
-    resp.take(MAX_BODY).read_to_end(&mut buf).map_err(|e| {
-        let timed_out = e.kind() == std::io::ErrorKind::TimedOut
-            || e.get_ref()
-                .and_then(|i| i.downcast_ref::<reqwest::Error>())
-                .is_some_and(reqwest::Error::is_timeout);
-        if timed_out {
-            Stop::TimedOut("reading the body timed out".into())
-        } else {
-            Stop::Degraded(format!("error reading the body: {e}"))
+    let mut chunk = [0u8; 8192];
+    let mut cut = false;
+    while !cut {
+        let n = reader.read(&mut chunk).map_err(|e| {
+            let timed_out = e.kind() == std::io::ErrorKind::TimedOut
+                || e.get_ref()
+                    .and_then(|i| i.downcast_ref::<reqwest::Error>())
+                    .is_some_and(reqwest::Error::is_timeout);
+            if timed_out {
+                Stop::TimedOut("reading the body timed out".into())
+            } else {
+                Stop::Degraded(format!("error reading the body: {e}"))
+            }
+        })?;
+        if n == 0 {
+            break;
         }
-    })?;
+        buf.extend_from_slice(&chunk[..n]);
+        cut = started.elapsed() >= limit && (buf.len() as u64) < MAX_BODY;
+    }
     Ok(Resp {
         status,
         headers: resp_headers,
         body: String::from_utf8_lossy(&buf).into_owned(),
+        cut,
     })
 }
 
 struct Ctx<'a> {
     client: Client,
+    /// Time limit of one request, body included.
+    timeout: Duration,
     origin: String,
     target: &'a Target,
     /// Declared credentials, replaced before the heuristic masking (see `pre_scrub`).
@@ -583,6 +602,7 @@ impl<'a> Ctx<'a> {
         let host = url.host_str().ok_or("target URL has no host")?.to_string();
         Ok(Self {
             client: build_client(&host, addr, timeout)?,
+            timeout,
             origin: url.origin().ascii_serialization(),
             target,
             secrets: secrets(target),
@@ -598,6 +618,22 @@ impl<'a> Ctx<'a> {
         path: &str,
         headers: Vec<(String, String)>,
     ) -> Result<Resp, Stop> {
+        let r = self.exec_any(log, method, path, headers)??;
+        if r.cut {
+            return Err(Stop::TimedOut("reading the body timed out".into()));
+        }
+        Ok(r)
+    }
+
+    /// `exec` for a check that goes on when one request gets no answer: the inner error is that of the request
+    /// itself (network, timeout), the outer one stops the check. The body may be `cut`.
+    fn exec_any(
+        &self,
+        log: &mut Log,
+        method: &str,
+        path: &str,
+        headers: Vec<(String, String)>,
+    ) -> Result<Result<Resp, Stop>, Stop> {
         // Per-request too: a multi-probe check must not keep sending after the first Ctrl+C.
         if crate::is_interrupted() {
             return Err(Stop::NotRun("interrupted by Ctrl+C".into()));
@@ -627,7 +663,18 @@ impl<'a> Ctx<'a> {
             redact::mask_secrets(&pre_scrub(&url, &self.secrets)),
             shown
         ));
-        let resp = fetch(&self.client, method, &url, &headers, credential.as_ref())?;
+        let sent = fetch(
+            &self.client,
+            method,
+            &url,
+            &headers,
+            credential.as_ref(),
+            self.timeout,
+        );
+        let resp = match sent {
+            Ok(resp) => resp,
+            Err(stop) => return Ok(Err(stop)),
+        };
         // Marked only once the target answered: a refused connection carried nothing.
         log.authenticated |= credential.is_some();
         log.response.push_str(&format!(
@@ -664,7 +711,7 @@ impl<'a> Ctx<'a> {
         if credential.is_some() && resp.status == 401 {
             return Err(Stop::Degraded("credential rejected (401)".into()));
         }
-        Ok(resp)
+        Ok(Ok(resp))
     }
 
     /// Whether `r` redirects to another origin, which the scan is not allowed to follow.
@@ -1272,7 +1319,10 @@ impl<'a> Ctx<'a> {
             ("/metrics", "# HELP"),
             ("/server-status", "Apache Server Status"),
         ] {
-            let r = match self.exec(log, &t.method, &format!("{base}{rel}"), vec![]) {
+            let r = match self
+                .exec_any(log, &t.method, &format!("{base}{rel}"), vec![])
+                .and_then(|sent| sent)
+            {
                 Ok(r) => r,
                 // No retry on a failed probe: an already confirmed exposure is not lost.
                 Err(Stop::NotRun(m) | Stop::TimedOut(m) | Stop::Degraded(m))
@@ -1292,6 +1342,16 @@ impl<'a> Ctx<'a> {
                 "marker of {rel}: {}\n\n",
                 if marked { "present" } else { "absent" }
             ));
+            if r.cut && !(r.is_2xx() && marked) {
+                let m = "reading the body timed out";
+                if found.is_empty() {
+                    return Err(Stop::TimedOut(m.into()));
+                }
+                return Ok(format!(
+                    "VULNERABLE: {}; incomplete probes: {rel} ({m})",
+                    found.join("; ")
+                ));
+            }
             if r.is_2xx() && distinct && marked {
                 let marker = if rel == GIT_HEAD && !r.body.trim_start().starts_with("ref: ") {
                     if r.body.trim().len() == 64 {
@@ -3017,7 +3077,14 @@ mod tests {
         let big = "a".repeat(2 * 1024 * 1024);
         let fx = spawn(move |_| reply(200, &[], &big));
         let client = build_client("127.0.0.1", fx.addr, Duration::from_secs(5)).unwrap();
-        let r = match fetch(&client, "GET", &format!("http://{}/", fx.addr), &[], None) {
+        let r = match fetch(
+            &client,
+            "GET",
+            &format!("http://{}/", fx.addr),
+            &[],
+            None,
+            REQUEST_TIMEOUT,
+        ) {
             Ok(r) => r,
             Err(e) => panic!("{}", stop_text(Err(e))),
         };
@@ -3841,6 +3908,7 @@ mod tests {
     fn resp_with(headers: &[(&str, &str)]) -> Resp {
         Resp {
             status: 200,
+            cut: false,
             headers: headers
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -4445,7 +4513,10 @@ http_requests_total{user=\"u-secret\"} 7
     fn fetch_from(addr: SocketAddr, timeout: Duration) -> String {
         let client = build_client("127.0.0.1", addr, timeout).unwrap();
         let url = format!("http://127.0.0.1:{}/", addr.port());
-        stop_text(fetch(&client, "GET", &url, &[], None))
+        stop_text(match fetch(&client, "GET", &url, &[], None, timeout) {
+            Ok(r) if r.cut => Err(Stop::TimedOut("reading the body timed out".into())),
+            other => other,
+        })
     }
 
     #[test]
@@ -6228,5 +6299,70 @@ path_template = \"/r/{id}\"",
             };
             assert!(why.contains("[target.paths]"), "{why}");
         }
+    }
+
+    /// A server that writes the raw answer to each path itself: cut connections and slow bodies.
+    fn raw_site(answer: impl Fn(&str, &mut std::net::TcpStream) + Send + Sync + 'static) -> Fixture {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (answer, counter) = (Arc::new(answer), hits.clone());
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let (answer, counter) = (answer.clone(), counter.clone());
+                thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    answer(head.split_whitespace().nth(1).unwrap_or("/"), &mut stream);
+                });
+            }
+        });
+        Fixture { addr, hits }
+    }
+
+    const NOT_FOUND: &[u8] = b"HTTP/1.1 404 X\r\nContent-Length: 2\r\nConnection: close\r\n\r\nnf";
+
+    /// `start`, then one byte every 100 ms for 3 s, never completing the announced length.
+    fn drip(stream: &mut std::net::TcpStream, start: &str) {
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n{start}");
+        let _ = stream.write_all(head.as_bytes());
+        for _ in 0..30 {
+            thread::sleep(Duration::from_millis(100));
+            if stream.write_all(b"x").is_err() {
+                return;
+            }
+        }
+    }
+
+    fn exposed_within(fx: &Fixture, timeout: Duration) -> Finding {
+        let t = target(format!("http://{}", fx.addr), None);
+        let cat = catalog("exposed_files", "GET", "path = \"/\"");
+        run_with_timeout(&cat, &t, fx.addr, NOW, timeout, &mut |_| {}).remove(0)
+    }
+
+    #[test]
+    fn runner_a_body_that_drips_is_cut_at_the_request_time_limit() {
+        let fx = raw_site(|_, s| drip(s, ""));
+        let started = std::time::Instant::now();
+        let r = fetch_from(fx.addr, Duration::from_millis(500));
+        assert_eq!(r, "TimedOut(reading the body timed out)");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // What did arrive of an exposed file is still read.
+        let fx = raw_site(|path, s| {
+            if path == "/backup.zip" {
+                drip(s, "PK\u{3}\u{4}");
+            } else {
+                let _ = s.write_all(NOT_FOUND);
+            }
+        });
+        let f = exposed_within(&fx, Duration::from_millis(500));
+        assert!(
+            f.evidence.starts_with("VULNERABLE: /backup.zip"),
+            "{:?} {}",
+            f.status,
+            f.evidence
+        );
     }
 }
