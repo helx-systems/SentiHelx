@@ -941,6 +941,12 @@ impl<'a> Ctx<'a> {
     fn auth_bypass(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
         let random = nonce();
         log.probes.push(random.clone());
+        // Next to the protected path, so an app mounted below a prefix answers both.
+        let route = path_of(t)?.split('?').next().unwrap_or_default();
+        let parent = route
+            .trim_end_matches('/')
+            .rsplit_once('/')
+            .map_or("", |(parent, _)| parent);
         let protected = self.exec(log, &t.method, path_of(t)?, vec![])?;
         if self.leaves_origin(&protected) {
             return Err(off_origin_not_run(path_of(t)?, protected.status));
@@ -951,7 +957,12 @@ impl<'a> Ctx<'a> {
                 path_of(t)?
             )));
         }
-        let baseline = self.exec(log, &t.method, &format!("/sentihelx-{random}"), vec![])?;
+        let baseline = self.exec(
+            log,
+            &t.method,
+            &format!("{parent}/sentihelx-{random}"),
+            vec![],
+        )?;
         if protected.status == baseline.status {
             self.site_wide(log, path_of(t)?, protected.status, vec![])?;
         }
@@ -960,7 +971,12 @@ impl<'a> Ctx<'a> {
         if protected.is_2xx() && baseline.is_2xx() && distinct {
             let random = nonce();
             log.probes.push(random.clone());
-            let second = self.exec(log, &t.method, &format!("/sentihelx-{random}"), vec![])?;
+            let second = self.exec(
+                log,
+                &t.method,
+                &format!("{parent}/sentihelx-{random}"),
+                vec![],
+            )?;
             if (second.status, &second.body) != (baseline.status, &baseline.body) {
                 return Err(Stop::NotRun(
                     "two random paths answer differently, so content that differs from them proves nothing: open the path without a session and check by hand".into(),
@@ -6441,5 +6457,22 @@ path_template = \"/r/{id}\"",
         };
         assert!(why.contains("ran out of time"), "{why}");
         assert!(fx.hits() < 12, "{}", fx.hits());
+    }
+
+    #[test]
+    fn runner_auth_bypass_compares_with_a_sibling_of_the_path() {
+        // A single-page app mounted below /app: only paths next to /app/admin answer like it.
+        let fx = spawn(|r| {
+            if r.path.starts_with("/app/") {
+                reply(200, &[], "<div id=root></div>")
+            } else {
+                reply(404, &[], "nf")
+            }
+        });
+        for path in ["/app/admin", "/app/admin/"] {
+            let f = run_one_with_path("auth_bypass_baseline", path, &fx, None);
+            assert!(f.evidence.starts_with("OK"), "{path}: {:?}", f.evidence);
+            assert!(f.request.contains("/app/sentihelx-"), "{}", f.request);
+        }
     }
 }
