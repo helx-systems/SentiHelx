@@ -254,6 +254,9 @@ pub fn render_comparison(c: &Comparison) -> String {
             clean(&c.current_fingerprint)
         ));
     }
+    if let Some(warning) = c.keys_warning() {
+        out.push_str(&format!("- Warning: {}.\n", clean(&warning)));
+    }
     let lists = [
         (Class::Fixed, "Fixed"),
         (Class::New, "New"),
@@ -291,6 +294,7 @@ fn comparison_json(c: &Comparison) -> serde_json::Value {
         "generated_at": c.generated_at.as_deref().map(strip_ansi),
         "fingerprint": strip_ansi(&c.baseline_fingerprint),
         "fingerprint_matches": c.fingerprint_matches,
+        "issues_compared": c.unkeyed.is_empty(),
         "counts": {
             "fixed": c.count(Class::Fixed),
             "new": c.count(Class::New),
@@ -300,7 +304,15 @@ fn comparison_json(c: &Comparison) -> serde_json::Value {
             "no_verdict": c.no_verdict,
         },
         "tests": c.entries.iter().map(|(id, class)| {
-            serde_json::json!({"test_id": strip_ansi(id), "class": class.code()})
+            let mut row = serde_json::json!({"test_id": strip_ansi(id), "class": class.code()});
+            if let Some(d) = c.keys_of_test(id) {
+                for (name, keys) in [("new", &d.new), ("fixed", &d.fixed), ("not_comparable", &d.not_comparable)] {
+                    if !keys.is_empty() {
+                        row[name] = keys.iter().map(|k| strip_ansi(k)).collect();
+                    }
+                }
+            }
+            row
         }).collect::<Vec<_>>(),
     })
 }
@@ -735,6 +747,7 @@ mod tests {
             reference: None,
             authenticated: false,
             issues: vec![],
+            partial: None,
         }
     }
 
@@ -1519,6 +1532,8 @@ mod tests {
             current_fingerprint: "0123456789ab".into(),
             fingerprint_matches: true,
             entries: vec![(id.to_string(), Class::NotComparable)],
+            keys: Vec::new(),
+            unkeyed: Vec::new(),
             clean: 1,
             no_verdict: 2,
         }
@@ -1645,6 +1660,7 @@ mod tests {
                 "fingerprint",
                 "fingerprint_matches",
                 "generated_at",
+                "issues_compared",
                 "tests"
             ]
         );

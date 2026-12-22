@@ -399,6 +399,7 @@ fn finish(
         reference: t.reference.clone(),
         authenticated: log.authenticated,
         issues,
+        partial: log.partial,
     }
 }
 
@@ -415,6 +416,15 @@ impl Stop {
             Stop::NotRun(m) | Stop::TimedOut(m) | Stop::Degraded(m) => m,
         }
     }
+
+    fn status(&self) -> Status {
+        let reason = self.reason().to_string();
+        match self {
+            Stop::NotRun(_) => Status::NotRun(reason),
+            Stop::TimedOut(_) => Status::TimedOut(reason),
+            Stop::Degraded(_) => Status::Degraded(reason),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -424,6 +434,8 @@ struct Log {
     notes: Vec<String>,
     /// Keys of the problems the check found (`Finding.issues`).
     issues: Vec<String>,
+    /// What the check could not judge (`Finding.partial`).
+    partial: Option<Status>,
     /// Random values the check sent; `finish` writes them as `PROBE_SHOWN` in the evidence.
     probes: Vec<String>,
     /// The check is in `CREDENTIAL_CHECKS`: its requests may carry `[target.credential]`.
@@ -443,6 +455,13 @@ struct Resp {
 impl Log {
     fn issue(&mut self, key: impl Into<String>) {
         self.issues.push(key.into());
+    }
+
+    /// A probe without an answer outweighs a part that was not to be judged: it makes the run incomplete.
+    fn partial(&mut self, status: Status) {
+        if !matches!(status, Status::NotRun(_)) || self.partial.is_none() {
+            self.partial = Some(status);
+        }
     }
 }
 
@@ -869,6 +888,8 @@ impl<'a> Ctx<'a> {
             .collect();
         if policies.is_empty() {
             if !script {
+                // Not the same as a CSP that forbids inline styles: nothing was judged.
+                log.partial(Status::NotRun("no Content-Security-Policy".into()));
                 return Ok("OK: no CSP, covered by headers-csp-script-unsafe".into());
             }
             // Nothing is restricted: every key of this check, so a weak CSP added later brings none that is new.
@@ -1016,6 +1037,7 @@ impl<'a> Ctx<'a> {
                 Ok(r) => r,
                 Err(stop) if !found.is_empty() => {
                     unanswered.push(format!("Origin {origin} ({})", stop.reason()));
+                    log.partial(stop.status());
                     break;
                 }
                 Err(stop) => return Err(stop),
@@ -1047,6 +1069,7 @@ impl<'a> Ctx<'a> {
                     Ok(r) => r,
                     Err(stop) if !found.is_empty() => {
                         unanswered.push(format!("Origin {origin} ({})", stop.reason()));
+                        log.partial(stop.status());
                         break;
                     }
                     Err(stop) => return Err(stop),
@@ -1100,6 +1123,7 @@ impl<'a> Ctx<'a> {
                 // The suffix stays unconfirmed; the other reflections are facts.
                 Err(stop) if found.len() > 1 => {
                     unanswered.push(format!("parents of the host ({})", stop.reason()));
+                    log.partial(stop.status());
                     found.remove(at);
                 }
                 Err(stop) => return Err(stop),
@@ -1368,6 +1392,7 @@ impl<'a> Ctx<'a> {
         }
         if redirect {
             issues.push("(the page headers were not checked: the path answered a redirect)".into());
+            log.partial(Status::NotRun("the path answered a redirect".into()));
         }
         Ok(if issues.is_empty() {
             "OK: X-Content-Type-Options, Referrer-Policy and anti-framing protection present".into()
@@ -1482,6 +1507,7 @@ impl<'a> Ctx<'a> {
                     Ok(r) => r,
                     Err(stop) if !hits.is_empty() => {
                         unanswered = Some(format!("?{param}= with {kind} ({})", stop.reason()));
+                        log.partial(stop.status());
                         break 'probes;
                     }
                     Err(stop) => return Err(stop),
@@ -1573,6 +1599,7 @@ impl<'a> Ctx<'a> {
             // shortcut: the check's limit is six request timeouts, enough for four paths that hang.
             if started.elapsed() >= self.timeout * 6 {
                 timed_out = true;
+                log.partial(Status::TimedOut("the check ran out of time".into()));
                 unanswered.push(format!("{rel} (not sent: the check ran out of time)"));
                 continue;
             }
@@ -1581,18 +1608,19 @@ impl<'a> Ctx<'a> {
                 // No retry on a failed probe.
                 Ok(Err(Stop::TimedOut(m))) => {
                     timed_out = true;
+                    log.partial(Status::TimedOut(m.clone()));
                     unanswered.push(format!("{rel} ({m})"));
                     continue;
                 }
-                Ok(Err(Stop::NotRun(m) | Stop::Degraded(m))) => {
-                    unanswered.push(format!("{rel} ({m})"));
+                Ok(Err(stop)) => {
+                    log.partial(stop.status());
+                    unanswered.push(format!("{rel} ({})", stop.reason()));
                     continue;
                 }
                 // What stops the check (429, a gateway error) does not lose a confirmed exposure.
-                Err(Stop::NotRun(m) | Stop::TimedOut(m) | Stop::Degraded(m))
-                    if !found.is_empty() =>
-                {
-                    unanswered.push(format!("{rel} ({m})"));
+                Err(stop) if !found.is_empty() => {
+                    log.partial(stop.status());
+                    unanswered.push(format!("{rel} ({})", stop.reason()));
                     break;
                 }
                 Err(stop) => return Err(stop),
@@ -1606,6 +1634,7 @@ impl<'a> Ctx<'a> {
             ));
             if r.cut && !(r.is_2xx() && marked) {
                 timed_out = true;
+                log.partial(Status::TimedOut("reading the body timed out".into()));
                 unanswered.push(format!("{rel} (reading the body timed out)"));
             }
             if r.is_2xx() && distinct && marked {
@@ -4501,6 +4530,101 @@ mod tests {
             "{}",
             f.evidence
         );
+    }
+
+    /// `partial` marks a verdict that did not judge everything, so `--baseline` does not call the rest fixed.
+    #[test]
+    fn what_a_check_could_not_judge_is_marked() {
+        // No CSP: the style check has nothing to judge; the script check judges it all.
+        assert!(matches!(
+            csp_with(STYLE, None).partial,
+            Some(Status::NotRun(_))
+        ));
+        assert_eq!(csp_with(SCRIPT, None).partial, None);
+        assert_eq!(csp_with(STYLE, Some("default-src 'self'")).partial, None);
+        // A redirect: the page headers were not checked.
+        let fx = spawn(|_| reply(302, &[("Location", "/x"), ("Server", "nginx/1.18.0")], ""));
+        let f = run_one("security_headers", "GET", "path = \"/\"", &fx, None);
+        assert_eq!(f.issues, ["server-version"]);
+        assert!(
+            matches!(f.partial, Some(Status::NotRun(_))),
+            "{:?}",
+            f.partial
+        );
+        // Files: a 429 after a finding, a probe that hangs, and nothing left unasked.
+        let exposed = |answer: fn(&str) -> Option<Reply>| {
+            let fx = spawn(move |r| answer(&r.path));
+            let t = target(format!("http://{}", fx.addr), None);
+            let cat = catalog("exposed_files", "GET", "path = \"/\"");
+            run_with_timeout(
+                &cat,
+                &t,
+                fx.addr,
+                NOW,
+                Duration::from_millis(300),
+                &mut |_| {},
+            )
+            .remove(0)
+        };
+        assert_eq!(exposed(head_of).partial, None);
+        let f = exposed(|p| {
+            if p == "/.env" {
+                reply(429, &[], "slow")
+            } else {
+                head_of(p)
+            }
+        });
+        assert!(
+            matches!(f.partial, Some(Status::Degraded(_))),
+            "{:?}",
+            f.partial
+        );
+        let f = exposed(|p| if p == "/.env" { None } else { head_of(p) });
+        assert!(
+            matches!(f.partial, Some(Status::TimedOut(_))),
+            "{:?}",
+            f.partial
+        );
+        // CORS and redirect probes cut short after a finding.
+        let fx = spawn(|r| match r.h("origin") {
+            Some(o) if o == EVIL_ORIGIN => reply(
+                204,
+                &[
+                    ("Access-Control-Allow-Origin", o),
+                    ("Access-Control-Allow-Credentials", "true"),
+                ],
+                "",
+            ),
+            Some("null") => reply(429, &[], "slow"),
+            _ => reply(204, &[], ""),
+        });
+        let f = run_one("cors_matrix", "OPTIONS", "path = \"/api/*\"", &fx, None);
+        assert!(
+            matches!(f.partial, Some(Status::Degraded(_))),
+            "{:?}",
+            f.partial
+        );
+        let fx = login_server(|param, value| {
+            if param == "redirect" {
+                reply(429, &[], "slow")
+            } else {
+                redirect_to(value)
+            }
+        });
+        assert!(matches!(
+            open_redirect(&fx).partial,
+            Some(Status::Degraded(_))
+        ));
+        let fx = login_server(|_, value| redirect_to(value));
+        assert_eq!(open_redirect(&fx).partial, None);
+    }
+
+    fn head_of(path: &str) -> Option<Reply> {
+        if path == "/.git/HEAD" {
+            reply(200, &[], "ref: refs/heads/main\n")
+        } else {
+            reply(404, &[], "no")
+        }
     }
 
     #[test]

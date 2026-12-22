@@ -126,7 +126,7 @@ When a check gets a 401 or a 500, it asks a second page; if that one answers the
 
 A single `not_run` check does not change the exit code (for example, IDOR without `[target.auth]`). If no check ran at all, as with a target that refuses the connection, `--fail-on` exits 5. In CI, also look at the `status` of the findings or at the `Ran:` line in the Markdown report.
 
-With `--baseline`, exit 4 counts only findings that are not `persisting` (see [Baseline](#baseline)): a check vulnerable in both runs is reported but does not fail the job, and the run prints how many were left out. A `new` finding fails as before, and that includes a check that passed, had no verdict or did not exist in the baseline. Exit 5 does not change: a `timed_out` or `degraded` check at or above the threshold still makes the run incomplete, persisting or not.
+With `--baseline`, exit 4 counts only findings that are not `persisting` (see [Baseline](#baseline)): a check vulnerable in both runs for the same problems is reported but does not fail the job, and the run prints how many were left out. A `new` finding fails as before, and that includes a check that passed, had no verdict or did not exist in the baseline, and a check with a problem the baseline did not have; stderr names the new [issue keys](report-schema.md#issue-keys). A `timed_out` or `degraded` check at or above the threshold still makes the run incomplete, persisting or not. So does a `persisting` one at or above it that left probes without an answer (a timeout, a network error or a 429 after it had already found something): a new problem could be behind them.
 
 A CI job that tolerates known findings and fails on anything new:
 
@@ -153,18 +153,22 @@ sentihelx scan <url> --format json --report before.json
 sentihelx scan <url> --format json --report after.json --baseline before.json
 ```
 
-The baseline must be a `--format json` report of the same target (`sentihelx.report/1`). The run compares by check id and sorts each check into one of four classes:
+The baseline must be a `--format json` report of the same target (`sentihelx.report/1`). The run compares by check id and, inside a check vulnerable in both runs, by [issue key](report-schema.md#issue-keys), and sorts each check into one of four classes:
 
 | Class | Meaning |
 |---|---|
 | `fixed` | Vulnerable before, ran and passed now. |
 | `new` | Vulnerable now; it passed, did not run or did not exist before. |
-| `persisting` | Vulnerable in both runs. |
+| `persisting` | Vulnerable in both runs, with no key that the baseline lacks. |
 | `not_comparable` | One of the two runs has no verdict for it (not run, timed out, degraded), or the check left the catalog. A timeout is never counted as fixed. |
+
+A check vulnerable in both runs with a key that the baseline lacks is `new`. The JSON report lists the keys of each entry in `new`, `fixed` and `not_comparable`. A key that is gone is `fixed` only if the check judged everything: after probes without an answer, on a redirect (`headers-security-basic`) or with no CSP at all (`headers-csp-style-unsafe`), it is `not_comparable`, and so is a whole check that was vulnerable and is now `OK` for one of those reasons.
+
+A baseline written by 0.5 or older has no keys. A check vulnerable in both runs is then `persisting` whatever is wrong with it now, the report says `issues_compared: false`, and stderr and the Markdown report warn: `baseline has no issue keys: a new problem inside <checks> would not fail the gate; review and regenerate it`. A 0.5 binary that reads a newer baseline ignores the keys without a warning, so pin the version in CI.
 
 Checks that passed in both runs, or had no verdict in both, are only counted. With `--fail-on`, `persisting` findings do not fail the run ([Failing a CI job](#failing-a-ci-job)). The comparison appears as a section in the Markdown report, as a `baseline` object in the JSON report and as `baselineState` on each SARIF result.
 
-The command exits 1 before sending any request if the baseline file is unreadable, larger than 4 MiB, not valid JSON, not `sentihelx.report/1`, missing `target` (regenerate it) or from another URL. If the URL matches but the allowlist fingerprint differs, the run continues and warns that the allowlist changed. The report of a target with a `base_path` carries the prefix in its URL (`https://host/app`), so a baseline of another prefix of the same origin (`/admin`) is another target and exits 1. A baseline written by 0.3.0 or older has the origin as its URL; it is accepted for a target with a `base_path` only when its fingerprint equals the current one, which proves the same prefix and allowlist. Changing `base_path` changes the fingerprint and the URL: regenerate the baseline.
+The command exits 1 before sending any request if the baseline file is unreadable, larger than 4 MiB, not valid JSON, not `sentihelx.report/1`, missing `target` (regenerate it), from another URL or with an `issues` value that is not a list of well-formed keys. If the URL matches but the allowlist fingerprint differs, the run continues and warns that the allowlist changed. The report of a target with a `base_path` carries the prefix in its URL (`https://host/app`), so a baseline of another prefix of the same origin (`/admin`) is another target and exits 1. A baseline written by 0.3.0 or older has the origin as its URL; it is accepted for a target with a `base_path` only when its fingerprint equals the current one, which proves the same prefix and allowlist. Changing `base_path` changes the fingerprint and the URL: regenerate the baseline.
 
 ### Interrupting
 
@@ -431,8 +435,8 @@ The report shows a 12-character fingerprint: a SHA-256 prefix over what the allo
 | 1 | config | Invalid configuration, unknown target, unreadable file, bad `--only`, or any error found before a request. Also a report that cannot be written, which happens after the requests were sent. |
 | 2 | declined | You answered no, there was no terminal and no `--yes` or `--i-own-this`, or the command line was invalid. |
 | 3 | id-mismatch | Internal check failed: the triage verdicts do not match the findings. No report is written. This is a bug; please report it. |
-| 4 | findings | `--fail-on`: a vulnerable check at or above the threshold; with `--baseline`, one that is not `persisting`. |
-| 5 | incomplete | `--fail-on`: a check at or above the threshold timed out, hit a network error, got a 429, 502, 503 or 504 or had its credential rejected (401), or no check ran at all. |
+| 4 | findings | `--fail-on`: a vulnerable check at or above the threshold; with `--baseline`, one that is not `persisting` (a new problem inside a check makes it `new`). |
+| 5 | incomplete | `--fail-on`: a check at or above the threshold timed out, hit a network error, got a 429, 502, 503 or 504 or had its credential rejected (401), a `persisting` one left probes without an answer, or no check ran at all. |
 | 130 | interrupted | Ctrl+C. No report is written. |
 
 With several targets the batch exit follows [Several targets](#several-targets).

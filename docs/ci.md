@@ -36,7 +36,7 @@ The report holds requests and response headers, with known secrets masked, and n
 
 ## Review `targets.toml` and the baseline like code
 
-- **The baseline decides what the gate lets through.** A change that adds a check to it as vulnerable makes the job pass on that finding. Never regenerate it inside the job, and do not approve a diff of it that you have not read. It compares by check id, so a new problem under a check that is already vulnerable does not fail the job.
+- **The baseline decides what the gate lets through.** A change that adds a check to it as vulnerable makes the job pass on that finding. Never regenerate it inside the job, and do not approve a diff of it that you have not read. It compares by check id and [issue key](report-schema.md#issue-keys), so a new problem under a check that is already vulnerable fails the job too; a baseline written by 0.5 or older has no keys and only warns, so regenerate it.
 - **`targets.toml` decides where the credential is sent.** A change to `url`, `value_env` or `ca_file` can hand the secret to another server.
 - Do not run these jobs on pull requests with the secret available: whoever writes the branch also writes both files and the job.
 
@@ -156,5 +156,5 @@ The `.sha256` comes from the same release as the archive, so it detects a broken
 | Exit | Meaning |
 |---|---|
 | 4 | A finding at or above `--fail-on` that is not in the baseline. |
-| 5 | The scan is incomplete: a check at or above the threshold timed out or is `degraded`, or no check ran. Look for a down staging, an expired token, a certificate from an internal CA (`ca_file`) or a slow start (`--timeout`). |
+| 5 | The scan is incomplete: a check at or above the threshold timed out or is `degraded`, a finding the baseline excuses left probes without an answer, or no check ran. Look for a down staging, an expired token, a certificate from an internal CA (`ca_file`) or a slow start (`--timeout`). |
 | 1 | Configuration, before any request: for example `SENTIHELX_CRED_STAGING` is not set, which is what happens on a branch that cannot read a protected secret. |

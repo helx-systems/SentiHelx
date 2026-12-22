@@ -41,6 +41,10 @@ pub struct Finding {
     /// Stable keys of each problem of a vulnerable check, sorted, without duplicates; empty otherwise. They are
     /// the contract `--baseline` compares (docs/report-schema.md): never text from the target or a random value.
     pub issues: Vec<String>,
+    /// The check reached its verdict without judging everything: a problem missing from `issues` is not proof that
+    /// it is gone. `TimedOut` or `Degraded` when a probe got no answer, `NotRun` when there was nothing to judge.
+    /// Never written to a report.
+    pub partial: Option<Status>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

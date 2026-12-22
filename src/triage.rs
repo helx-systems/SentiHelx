@@ -283,6 +283,7 @@ mod tests {
             reference: None,
             authenticated: false,
             issues: vec![],
+            partial: None,
         }
     }
 

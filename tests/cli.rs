@@ -2366,6 +2366,342 @@ fn fail_on_with_baseline_fails_only_on_new_findings_and_keeps_exit_5() {
     assert_eq!(code(&o), 5, "{}", err(&o));
 }
 
+// ---- --baseline by issue key ----
+
+const GIT: usize = 1;
+const DOTENV: usize = 2;
+/// `/.env` does not answer within `--timeout 1`.
+const DOTENV_HANGS: usize = 4;
+const ANY_ORIGIN: usize = 8;
+/// The `null` origin gets a 429.
+const NULL_429: usize = 16;
+const NEXT: usize = 32;
+/// `?redirect=` gets a 429.
+const REDIRECT_429: usize = 64;
+
+/// Status line and headers of `GET /`.
+type Root = Arc<std::sync::Mutex<(String, String)>>;
+
+/// Target with switchable problems (`flags`) and a switchable `root` page.
+fn keys_server() -> (Server, Arc<AtomicUsize>, Root) {
+    let flags = Arc::new(AtomicUsize::new(0));
+    let root = Arc::new(std::sync::Mutex::new((
+        String::from("200 OK"),
+        String::new(),
+    )));
+    let (f, r) = (flags.clone(), root.clone());
+    let server = serve(move |req| {
+        let line = req.lines().next().unwrap_or_default();
+        let on = |flag: usize| f.load(Ordering::SeqCst) & flag != 0;
+        let origin = req
+            .lines()
+            .find_map(|l| l.strip_prefix("origin: "))
+            .unwrap_or_default();
+        if line.starts_with("GET / ") {
+            let (status, headers) = r.lock().unwrap().clone();
+            http(&status, &headers, "hello")
+        } else if line.starts_with("GET /.git/HEAD ") && on(GIT) {
+            http("200 OK", "", "ref: refs/heads/main\n")
+        } else if line.starts_with("GET /.env ") && on(DOTENV_HANGS) {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            http("404 Not Found", "", "late")
+        } else if line.starts_with("GET /.env ") && on(DOTENV) {
+            http("200 OK", "", "KEY=value\n")
+        } else if line.starts_with("OPTIONS ") && origin == "null" && on(NULL_429) {
+            http("429 Too Many Requests", "", "slow")
+        } else if line.starts_with("OPTIONS ") && origin == "https://evil.example" && on(ANY_ORIGIN)
+        {
+            http(
+                "204 No Content",
+                "Access-Control-Allow-Origin: https://evil.example\r\nAccess-Control-Allow-Credentials: true\r\n",
+                "",
+            )
+        } else if line.starts_with("OPTIONS ") {
+            http("204 No Content", "Access-Control-Allow-Origin: x\r\n", "")
+        } else if line.starts_with("GET /login?redirect=") && on(REDIRECT_429) {
+            http("429 Too Many Requests", "", "slow")
+        } else if let Some(to) = line.strip_prefix("GET /login?next=").filter(|_| on(NEXT)) {
+            let to = to.split(' ').next().unwrap_or_default();
+            http("302 Found", &format!("Location: {to}\r\n"), "")
+        } else if line.starts_with("GET /login?") {
+            http("302 Found", "Location: /\r\n", "")
+        } else {
+            http("404 Not Found", "", "nothing")
+        }
+    });
+    (server, flags, root)
+}
+
+/// JSON scan of `only` compared with `baseline` under `--fail-on low`; the output and the report.
+fn keys_scan(env: &Env, only: &str, baseline: &Path) -> (Output, serde_json::Value) {
+    let o = bl_scan(
+        env,
+        "json",
+        "now.json",
+        &[
+            "--only",
+            only,
+            "--timeout",
+            "1",
+            "--fail-on",
+            "low",
+            "--baseline",
+            baseline.to_str().unwrap(),
+        ],
+    );
+    let report = env.dir.path().join("now.json");
+    let v = if report.exists() {
+        read_json(&report)
+    } else {
+        serde_json::Value::Null
+    };
+    (o, v)
+}
+
+fn keys_base(env: &Env, only: &str, name: &str) -> PathBuf {
+    bl_ok(&bl_scan(
+        env,
+        "json",
+        name,
+        &["--only", only, "--timeout", "1"],
+    ));
+    env.dir.path().join(name)
+}
+
+/// The baseline as 0.5 wrote it: no `issues` anywhere.
+fn without_issues(path: &Path) -> PathBuf {
+    let mut v = read_json(path);
+    for f in v["findings"].as_array_mut().unwrap() {
+        f.as_object_mut().unwrap().remove("issues");
+    }
+    let old = path.with_extension("old.json");
+    std::fs::write(&old, v.to_string()).unwrap();
+    old
+}
+
+fn bl_entry<'a>(v: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+    v["baseline"]["tests"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no baseline.tests: {v}"))
+        .iter()
+        .find(|t| t["test_id"] == id)
+        .unwrap_or_else(|| panic!("{id} not listed: {v}"))
+}
+
+fn assert_entry(v: &serde_json::Value, id: &str, expected: serde_json::Value) {
+    let mut expected = expected;
+    expected["test_id"] = id.into();
+    assert_eq!(bl_entry(v, id), &expected, "{v}");
+}
+
+#[test]
+fn a_new_problem_inside_a_vulnerable_check_fails_the_gate() {
+    let (t, flags, _) = keys_server();
+    let env = Env::new(t.port, false);
+    flags.store(GIT, Ordering::SeqCst);
+    let base = keys_base(&env, "exposure", "base.json");
+
+    // The same state twice: stable keys.
+    let (o, v) = keys_scan(&env, "exposure", &base);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert_eq!(v["baseline"]["issues_compared"], true);
+    assert_entry(
+        &v,
+        "exposed-files",
+        serde_json::json!({"class": "persisting"}),
+    );
+    assert!(!err(&o).contains("no issue keys"), "{}", err(&o));
+
+    flags.store(GIT | DOTENV, Ordering::SeqCst);
+    let (o, v) = keys_scan(&env, "exposure", &base);
+    assert_eq!(code(&o), 4, "{}", err(&o));
+    assert_entry(
+        &v,
+        "exposed-files",
+        serde_json::json!({"class": "new", "new": ["/.env"]}),
+    );
+    assert!(
+        err(&o).contains("--fail-on: new in exposed-files: /.env"),
+        "{}",
+        err(&o)
+    );
+
+    // One fixed, another in its place: counting problems would pass this.
+    flags.store(DOTENV, Ordering::SeqCst);
+    let (o, v) = keys_scan(&env, "exposure", &base);
+    assert_eq!(code(&o), 4, "{}", err(&o));
+    assert_entry(
+        &v,
+        "exposed-files",
+        serde_json::json!({"class": "new", "new": ["/.env"], "fixed": ["/.git/HEAD"]}),
+    );
+
+    // An empty list is a list: everything found today is new.
+    flags.store(GIT, Ordering::SeqCst);
+    let mut empty = read_json(&base);
+    for f in empty["findings"].as_array_mut().unwrap() {
+        f["issues"] = serde_json::json!([]);
+    }
+    std::fs::write(&base, empty.to_string()).unwrap();
+    let (o, v) = keys_scan(&env, "exposure", &base);
+    assert_eq!(code(&o), 4, "{}", err(&o));
+    assert_entry(
+        &v,
+        "exposed-files",
+        serde_json::json!({"class": "new", "new": ["/.git/HEAD"]}),
+    );
+}
+
+#[test]
+fn a_baseline_without_issue_keys_keeps_its_exit_code_and_warns() {
+    let (t, flags, _) = keys_server();
+    let env = Env::new(t.port, false);
+    flags.store(GIT, Ordering::SeqCst);
+    let old = without_issues(&keys_base(&env, "exposure", "base.json"));
+    flags.store(GIT | DOTENV, Ordering::SeqCst);
+    let (o, v) = keys_scan(&env, "exposure", &old);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert_eq!(v["baseline"]["issues_compared"], false);
+    assert_entry(
+        &v,
+        "exposed-files",
+        serde_json::json!({"class": "persisting"}),
+    );
+    let warning = "baseline has no issue keys: a new problem inside exposed-files would not fail the gate; review and regenerate it";
+    assert!(
+        err(&o).contains(&format!("Warning: {warning}")),
+        "{}",
+        err(&o)
+    );
+    let path = old.to_str().unwrap();
+    bl_ok(&bl_scan(
+        &env,
+        "md",
+        "now.md",
+        &["--only", "exposure", "--baseline", path],
+    ));
+    let md = std::fs::read_to_string(env.dir.path().join("now.md")).unwrap();
+    // Markdown escaping leaves the words alone.
+    assert!(md.contains("- Warning: baseline has no issue keys"), "{md}");
+
+    // Probes cut short still make the run incomplete.
+    flags.store(GIT | DOTENV_HANGS, Ordering::SeqCst);
+    let (o, _) = keys_scan(&env, "exposure", &old);
+    assert_eq!(code(&o), 5, "{}", err(&o));
+}
+
+#[test]
+fn a_known_problem_that_could_not_be_probed_is_not_fixed_and_the_run_is_incomplete() {
+    let (t, flags, _) = keys_server();
+    let env = Env::new(t.port, false);
+    flags.store(GIT | DOTENV, Ordering::SeqCst);
+    let base = keys_base(&env, "exposure", "base.json");
+    flags.store(GIT | DOTENV_HANGS, Ordering::SeqCst);
+    let (o, v) = keys_scan(&env, "exposure", &base);
+    assert_eq!(code(&o), 5, "{}", err(&o));
+    assert_entry(
+        &v,
+        "exposed-files",
+        serde_json::json!({"class": "persisting", "not_comparable": ["/.env"]}),
+    );
+    assert!(v.to_string().find("partial").is_none(), "{v}");
+
+    // CORS and redirect probes cut short, same rule. A new problem still wins with exit 4.
+    for (only, id, found, cut) in [
+        ("cors", "cors-reflected-credentials", ANY_ORIGIN, NULL_429),
+        ("redirect", "open-redirect-param", NEXT, REDIRECT_429),
+    ] {
+        flags.store(found, Ordering::SeqCst);
+        let base = keys_base(&env, only, "base.json");
+        flags.store(found | cut, Ordering::SeqCst);
+        let (o, v) = keys_scan(&env, only, &base);
+        assert_eq!(code(&o), 5, "{only}: {}", err(&o));
+        assert_entry(&v, id, serde_json::json!({"class": "persisting"}));
+    }
+    flags.store(GIT, Ordering::SeqCst);
+    let base = keys_base(&env, "exposure", "base.json");
+    flags.store(GIT | DOTENV | DOTENV_HANGS, Ordering::SeqCst);
+    let (o, _) = keys_scan(&env, "exposure", &base);
+    assert_eq!(code(&o), 5, "{}", err(&o));
+    // (.env hangs, so it is not seen.) Seen and new, with a later probe hanging, is exit 4.
+    flags.store(DOTENV_HANGS, Ordering::SeqCst);
+    let base = keys_base(&env, "exposure", "none.json");
+    flags.store(GIT | DOTENV_HANGS, Ordering::SeqCst);
+    let (o, _) = keys_scan(&env, "exposure", &base);
+    assert_eq!(code(&o), 4, "{}", err(&o));
+}
+
+#[test]
+fn what_a_check_stopped_judging_is_not_fixed() {
+    let (t, _, root) = keys_server();
+    let env = Env::new(t.port, false);
+    let page = |status: &str, headers: &str| {
+        *root.lock().unwrap() = (status.to_string(), headers.to_string());
+    };
+    let script = "headers-csp-script-unsafe";
+    let style = "headers-csp-style-unsafe";
+    // No CSP, then a weak one: half an improvement, nothing new.
+    page("200 OK", "Server: nginx/1.18.0\r\n");
+    let without_csp = keys_base(&env, "headers", "without.json");
+    page(
+        "200 OK",
+        "Server: nginx/1.18.0\r\nContent-Security-Policy: script-src 'unsafe-inline'; style-src 'unsafe-inline'\r\n",
+    );
+    let weak_csp = keys_base(&env, "headers", "weak.json");
+    let (_, v) = keys_scan(&env, "headers", &without_csp);
+    assert_eq!(bl_entry(&v, script)["class"], "persisting", "{v}");
+    assert_eq!(
+        bl_entry(&v, script)["fixed"],
+        serde_json::json!(["any-source", "eval", "missing", "unrestricted"])
+    );
+    // And back: the CSP gone is new for scripts, and is not a fix of the style finding.
+    page("200 OK", "Server: nginx/1.18.0\r\n");
+    let (o, v) = keys_scan(&env, "headers", &weak_csp);
+    assert_eq!(code(&o), 4, "{}", err(&o));
+    assert_eq!(bl_entry(&v, script)["class"], "new", "{v}");
+    assert_entry(
+        &v,
+        style,
+        serde_json::json!({"class": "not_comparable", "not_comparable": ["inline"]}),
+    );
+    // A page that became a redirect: its headers were not looked at. Without keys it would pass as before.
+    page("302 Found", "Location: /x\r\nServer: nginx/1.18.0\r\n");
+    let (o, v) = keys_scan(&env, "headers", &without_csp);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert_entry(
+        &v,
+        "headers-security-basic",
+        serde_json::json!({"class": "persisting", "not_comparable": ["framing", "nosniff", "referrer-policy"]}),
+    );
+}
+
+#[test]
+fn malformed_issues_in_the_baseline_exit_1_before_any_request() {
+    let (t, flags, _) = keys_server();
+    let env = Env::new(t.port, false);
+    flags.store(GIT, Ordering::SeqCst);
+    let base = keys_base(&env, "exposure", "base.json");
+    let sent = t.hits.load(Ordering::SeqCst);
+    for bad in [
+        serde_json::json!(["\u{1b}[2JSEKRIT"]),
+        serde_json::json!("SEKRIT"),
+        serde_json::json!(["S".repeat(65)]),
+    ] {
+        let mut v = read_json(&base);
+        v["findings"][0]["issues"] = bad;
+        std::fs::write(&base, v.to_string()).unwrap();
+        let (o, _) = keys_scan(&env, "exposure", &base);
+        assert_eq!(code(&o), 1, "{}", err(&o));
+        assert!(err(&o).contains("issues is not a list"), "{}", err(&o));
+        assert!(
+            !err(&o).contains("SEKRIT") && !err(&o).contains("SSSS"),
+            "{}",
+            err(&o)
+        );
+    }
+    assert_eq!(t.hits.load(Ordering::SeqCst), sent);
+}
+
 #[test]
 fn without_baseline_md_and_sarif_carry_no_comparison() {
     let (t, _mode, _) = bl_server();

@@ -119,7 +119,7 @@ sentihelx init https://staging.example.com --i-own-this
 sentihelx scan https://staging.example.com --yes --format json --fail-on high
 ```
 
-If no check could run (for example, the target refuses the connection), `--fail-on` exits 5, so a CI job never passes without scanning. With `--baseline`, `--fail-on` fails only on findings that are not in the baseline, so a known, accepted finding does not fail every run ([Failing a CI job](docs/cli.md#failing-a-ci-job)).
+If no check could run (for example, the target refuses the connection), `--fail-on` exits 5, so a CI job never passes without scanning. With `--baseline`, `--fail-on` fails only on problems that are not in the baseline, including a new one inside a check that was already vulnerable, so a known, accepted finding does not fail every run ([Failing a CI job](docs/cli.md#failing-a-ci-job)).
 
 To read a JSON report in a browser, open `tools/report-viewer.html` and drop the file on the page. It makes no network requests.
 
@@ -253,7 +253,7 @@ Intervals are Clopper-Pearson. With 20 cases they overlap almost entirely, so th
 - `methods-trace-enabled` is `OK` only on a 405 or 501. A 403, a 404 or a 200 without the echo cannot tell whether TRACE is on, so it is `not_run`.
 - Each request is cut at about 5 seconds, body included, and at twice that at worst (`scan --timeout` sets another limit, up to 60 seconds). It reads at most 1 MiB of the body.
 - Several targets run one after another, never in parallel.
-- `--baseline` matches checks by id. A renamed check shows as new.
+- `--baseline` matches checks by id and their problems by [issue key](docs/report-schema.md#issue-keys). A renamed check or key shows as new, and so does a cookie with a random name on every run.
 - SARIF uploads to GitHub Code Scanning (checked in CI on every pull request), but an alert's location shows as `.`: Code Scanning has no place for a URL. See [SARIF](docs/report-schema.md#sarif).
 
 ## Security

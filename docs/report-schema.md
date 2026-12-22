@@ -126,8 +126,9 @@ When a probe of `cors-reflected-credentials` or `open-redirect-param` fails afte
 | `generated_at` | string or null | `generated_at` of the baseline report. |
 | `fingerprint` | string | Fingerprint of the baseline report. |
 | `fingerprint_matches` | boolean | Whether it equals the current `target.fingerprint`. |
+| `issues_compared` | boolean | `false` when a check vulnerable in both runs has no `issues` in the baseline (a report of 0.5 or older), so it was compared by id only. Added in 0.6.0. |
 | `counts` | object | Integers: `fixed`, `new`, `persisting`, `not_comparable`, `clean`, `no_verdict`. |
-| `tests` | array | One `{ "test_id": string, "class": string }` for each check in `fixed`, `new`, `persisting` or `not_comparable`. `class` is one of those four words. |
+| `tests` | array | One `{ "test_id": string, "class": string }` for each check in `fixed`, `new`, `persisting` or `not_comparable`. `class` is one of those four words. Since 0.6.0 an entry can also carry the arrays `new`, `fixed` and `not_comparable` of [issue keys](#issue-keys), each present only when it has elements. |
 
 See [Baseline](cli.md#baseline) for what each class means.
 

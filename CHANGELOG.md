@@ -9,10 +9,13 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 - Verdicts change in both directions, so a CI job that uses `--fail-on` can turn red or green without a change in your app. Read the entries below for the checks you gate on.
 - With the default path `/api/*`, `cors-reflected-credentials` is `not_run` on an app that answers no CORS headers there and has no such route. It used to say `OK` without having seen an API route.
 - A full scan sends about 30 requests instead of 25.
+- `--baseline` now compares the problems inside each check, so a CI job that is green today can turn red: a check that was already vulnerable fails the gate when it has a problem the baseline lacks. Regenerate the baseline after reviewing its findings. A baseline without issue keys keeps comparing by check id and warns. A `persisting` finding with probes that got no answer now exits 5.
+- Cookie verdicts carry a 12-hex-digit hash after each weak cookie name (`'sid' [34b36454cab2]`).
 - A credential or identity `value` with a space at either end, or an identity `value` with a control character, exits 1. The target could echo it without the space, and the report would then show it unmasked.
 
 ### Added
 
+- Every vulnerable finding carries `issues`, a stable key per problem, in the JSON report and in the brief MCP result ([Issue keys](docs/report-schema.md#issue-keys)). `--baseline` adds `issues_compared` and, per check, the `new`, `fixed` and `not_comparable` keys.
 - `value_env` in `[target.credential]` and in the `[target.auth]` identities reads the credential from an environment variable, so `targets.toml` can be committed without secrets. It only accepts names that start with `SENTIHELX_CRED_`, and the plan says which variable is sent to which URL. An LLM command never gets these variables. It works in `scan` and `mcp`.
 - `ca_file` per target: a PEM bundle of certificate authorities added to the built-in roots, for that target only, so a staging signed by an internal CA can be scanned. Verification stays on. The certificates are part of the fingerprint.
 - `scan --timeout <seconds>` (1 to 60, default 5) sets how long each request waits, for a staging that answers slowly.
@@ -21,6 +24,8 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ### Changed
 
+- The CSP checks judge every capability, `cors-reflected-credentials` reports every origin it sees reflected and `open-redirect-param` probes all three parameters, instead of stopping at the first problem. A probe that fails after a finding keeps the finding and the verdict names what was not asked.
+- A check that was vulnerable and is now `OK` without having judged everything (`headers-security-basic` on a redirect, `headers-csp-style-unsafe` with no CSP) is `not_comparable` against a baseline, not `fixed`.
 - Dependencies: `sha2` 0.11.3, `toml` 1.2.3, `rand` 0.10.3. `targets.toml`, `sentihelx.toml`, the catalog and `expected.toml` are now read as TOML 1.1, so inline tables may span lines or end in a comma, strings accept `\e` and `\xHH`, and seconds are optional in times. Parse error messages changed; quoted values are still masked.
 
 ### Fixed
