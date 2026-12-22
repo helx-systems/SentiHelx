@@ -69,7 +69,11 @@ fn is_sensitive(name: &str) -> bool {
 
 /// In URL pairs, `code` (exact name) is also sensitive.
 fn is_url_sensitive(name: &str) -> bool {
-    is_sensitive(name) || pct_decode(name).eq_ignore_ascii_case("code")
+    let decoded = pct_decode(name);
+    // `sig` is the signature of an Azure SAS URL.
+    is_sensitive(name)
+        || decoded.eq_ignore_ascii_case("code")
+        || decoded.eq_ignore_ascii_case("sig")
 }
 
 pub fn redact_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
@@ -186,7 +190,10 @@ fn redact_urls_at(text: &str, depth: usize) -> String {
                 || matches!(b[i - 1], b'(' | b'=' | b'<'));
         if url_start {
             let auth = &b[i + 2..];
-            let n = run(auth, |c| !is_url_end(c) && !b"/?#".contains(&c));
+            // A comma does not end the authority: a password may contain one.
+            let n = run(auth, |c| {
+                c == b',' || (!is_url_end(c) && !b"/?#".contains(&c))
+            });
             if let Some(at) = auth[..n].iter().rposition(|&c| c == b'@') {
                 out.push_str(&text[last..i + 2]);
                 out.push_str(MASK);
@@ -195,7 +202,15 @@ fn redact_urls_at(text: &str, depth: usize) -> String {
             i += 2 + n;
         } else if b[i] == b'?' || b[i] == b'#' {
             let stop = |c: u8| is_url_end(c) || (b[i] == b'?' && c == b'#');
-            let n = run(&b[i + 1..], |c| !stop(c));
+            let mut n = run(&b[i + 1..], |c| !stop(c));
+            // A comma ends a segment (lists of URLs), except inside a sensitive value.
+            let mut sensitive = ends_sensitive(&text[i + 1..i + 1 + n]).unwrap_or(false);
+            while sensitive && b.get(i + 1 + n) == Some(&b',') {
+                let start = i + 2 + n;
+                let more = run(&b[start..], |c| !stop(c));
+                sensitive = ends_sensitive(&text[start..start + more]).unwrap_or(true);
+                n += 1 + more;
+            }
             let seg = &text[i + 1..i + 1 + n];
             if b[i] == b'?' || seg.contains('=') {
                 out.push_str(&text[last..=i]);
@@ -218,6 +233,18 @@ fn redact_urls_at(text: &str, depth: usize) -> String {
     }
     out.push_str(&text[last..]);
     out
+}
+
+/// Whether the last pair that starts in `chunk` has a sensitive name; `None` if no pair starts in it.
+fn ends_sensitive(chunk: &str) -> Option<bool> {
+    let (before, last) = match chunk.rsplit_once(['&', ';', '?']) {
+        Some((_, last)) => (true, last),
+        None => (false, chunk),
+    };
+    match last.split_once('=') {
+        Some((k, _)) => Some(is_url_sensitive(k)),
+        None => before.then_some(false),
+    }
 }
 
 fn mask_url_pairs(pairs: &str, depth: usize) -> String {
@@ -1017,6 +1044,40 @@ y"
         assert_eq!(
             mask_secrets("eyJhbGciOiJkaXIifQ.. x"),
             "eyJhbGciOiJkaXIifQ.. x"
+        );
+    }
+
+    #[test]
+    fn a_comma_does_not_cut_a_sensitive_query_or_userinfo_value() {
+        let m = MASK;
+        assert_eq!(
+            redact_urls("https://a.test/?token=abc,REST,more&page=1,2 end"),
+            format!("https://a.test/?token={m}&page=1,2 end")
+        );
+        assert_eq!(
+            redact_urls("https://a.test/?a=1&code=abc,REST&token=x,TAIL"),
+            format!("https://a.test/?a=1&code={m}&token={m}")
+        );
+        assert_eq!(
+            redact_urls("/cb?next=/x?token=abc,REST"),
+            format!("/cb?next=/x?token={m}")
+        );
+        assert_eq!(
+            redact_urls("https://user:ab,REST@a.test/x"),
+            format!("https://{m}@a.test/x")
+        );
+        // A list of URLs stays separate when the last value is not sensitive.
+        assert_eq!(
+            redact_urls("https://a.test/?x=1,https://b.test/?code=S"),
+            format!("https://a.test/?x=1,https://b.test/?code={m}")
+        );
+    }
+
+    #[test]
+    fn azure_sas_signature_is_sensitive_in_urls() {
+        assert_eq!(
+            redact_urls("https://a.blob.test/c?sv=2024&sig=FAKEVALUE%3D"),
+            format!("https://a.blob.test/c?sv=2024&sig={MASK}")
         );
     }
 
