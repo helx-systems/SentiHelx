@@ -8,6 +8,10 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 - Release archives carry a GitHub build attestation, which `gh attestation verify` checks. The release workflow builds with a read-only token and uploads from a separate job that runs no repository code; it refuses a tag that is not on `main` and never overwrites a published release.
 
+### Changed
+
+- Dependencies: `sha2` 0.11.3, `toml` 1.2.3. `targets.toml`, `sentihelx.toml`, the catalog and `expected.toml` are now read as TOML 1.1, so inline tables may span lines or end in a comma, strings accept `\e` and `\xHH`, and seconds are optional in times. Parse error messages changed; quoted values are still masked.
+
 ## [0.5.0] - 2026-12-21
 
 ### Upgrading from 0.4.3
