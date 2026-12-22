@@ -46,6 +46,7 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 - `idor-second-identity` is `not_run` for a public resource: before `VULNERABLE` it asks for it without a credential (a fourth GET, only then). The demo target's IDOR now requires a signed-in user.
 - `auth-bypass-admin` is `not_run` when the path redirects to itself with a trailing slash (`/admin` to `/admin/`), where an open panel was reported as `OK`; set that path in `[target.paths]`.
 - `exposed-files` no longer takes an HTML page whose attributes sit one per line for an exposed `.env`.
+- `open-redirect-param` no longer counts a redirect that only moves the route and passes the parameter on (`/login` to `/login/?next=...` or `/es/login?next=...`) as proof of `OK`; point `[target.paths]` at the page it lands on.
 
 ## [0.5.0] - 2026-12-21
 

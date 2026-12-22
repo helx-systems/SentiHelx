@@ -1194,6 +1194,7 @@ impl<'a> Ctx<'a> {
             ("a protocol-relative URL", format!("//{host}/")),
         ];
         let mut redirects = 0;
+        let mut forwarded = false;
         let mut last = 0;
         for (i, (param, (kind, payload))) in REDIRECT_PARAMS
             .iter()
@@ -1222,12 +1223,19 @@ impl<'a> Ctx<'a> {
                         r.status
                     ));
                 }
-                // The same route on another origin is the site moving (apex to www, http to https): it says
-                // nothing about what that route does with the parameter.
-                let moved = self.leaves_origin(&r)
-                    && Url::parse(location).is_ok_and(|to| to.path() == path);
-                redirects += u32::from(!moved);
+                // The same route again (a trailing slash, a language prefix, www or https) says nothing: the
+                // page that decides what to do with the parameter was not asked.
+                match moved_route(&self.origin, location, path, &host) {
+                    Some(Move::WithParameter) => forwarded = true,
+                    Some(Move::Origin) => {}
+                    None => redirects += 1,
+                }
             }
+        }
+        if redirects == 0 && forwarded {
+            return Err(Stop::NotRun(format!(
+                "{path} only redirects to a page that receives the parameter: point [target.paths] open-redirect-param at that page"
+            )));
         }
         if redirects == 0 {
             return Err(Stop::NotRun(format!(
@@ -1560,6 +1568,32 @@ fn lands_on(origin: &str, location: &str, host: &str) -> bool {
     Url::parse(origin)
         .and_then(|base| base.join(location))
         .is_ok_and(|url| url.host_str().is_some_and(|h| h.eq_ignore_ascii_case(host)))
+}
+
+enum Move {
+    /// The route moved and the parameter travels with it.
+    WithParameter,
+    /// The route moved to another origin and the parameter was dropped.
+    Origin,
+}
+
+/// Whether `location` is the requested `path` somewhere else, not a destination chosen from the parameter.
+fn moved_route(origin: &str, location: &str, path: &str, host: &str) -> Option<Move> {
+    let url = Url::parse(origin).ok()?.join(location).ok()?;
+    if !url
+        .path()
+        .trim_end_matches('/')
+        .ends_with(path.trim_end_matches('/'))
+    {
+        return None;
+    }
+    if url
+        .query_pairs()
+        .any(|(_, v)| v.to_ascii_lowercase().contains(host))
+    {
+        return Some(Move::WithParameter);
+    }
+    (url.origin().ascii_serialization() != origin).then_some(Move::Origin)
 }
 
 /// Methods `methods_allow_dangerous` looks for in `Allow` and `Public` (PATCH and CONNECT do not count).
@@ -6172,5 +6206,27 @@ path_template = \"/r/{id}\"",
         });
         let f = exposed(&fx);
         assert!(f.evidence.starts_with("OK"), "{}", f.evidence);
+    }
+
+    #[test]
+    fn runner_open_redirect_that_only_carries_the_host_in_the_query_cannot_tell() {
+        // Canonicalization: /login -> /login/?next=... (the route behind it was never reached).
+        for to in ["/login/?", "/es/login?"] {
+            let fx = spawn(move |r| {
+                let query = r.path.split_once('?').map_or("", |(_, q)| q);
+                reply(301, &[("Location", &format!("{to}{query}"))], "")
+            });
+            let f = run_one(
+                "open_redirect_param",
+                "GET",
+                "path = \"/login\"",
+                &fx,
+                None,
+            );
+            let Status::NotRun(why) = &f.status else {
+                panic!("{to}: {:?} {}", f.status, f.evidence)
+            };
+            assert!(why.contains("[target.paths]"), "{why}");
+        }
     }
 }
