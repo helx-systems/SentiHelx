@@ -56,7 +56,8 @@ if ((10#$major > 0 || 10#$minor > 5 || (10#$minor == 5 && 10#$patch >= 1))); the
     --source-ref "refs/tags/v$version" || die "attestation verification failed for $archive"
 fi
 
-if [[ $ext == zip ]]; then unzip -q "$archive"; else tar -xzf "$archive"; fi
+# Windows runners have no unzip in bash, and only the system tar reads a zip.
+if [[ $ext == zip ]]; then "$SYSTEMROOT/System32/tar.exe" -xf "$archive"; else tar -xzf "$archive"; fi
 bin="$dl/$name/sentihelx"
 cd "$workspace"
 
