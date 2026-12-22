@@ -39,6 +39,7 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 - The description of the MCP `scan` tool no longer says that `list_checks` returns the omitted catalog text; only `detail: "full"` does.
 
 - `auth-bypass-admin` is `not_run`, not `VULNERABLE`, when two random paths answer differently (a single-page app with a nonce or a CSRF token in every page). It costs one more GET, only when the protected path and the baseline are both 2xx.
+- `idor-second-identity` reads two controls first (each identity its own resource) and reports `VULNERABLE` only when identity B gets exactly what A gets, and not what B gets for itself. An error answered with 200, a server that ignores the id or a single-page app is no longer a finding, and a dead credential or a wrong path is `not_run` instead of `OK`. It sends three GETs instead of one. Identity A's `expires_at` now counts too.
 
 ## [0.5.0] - 2026-12-21
 

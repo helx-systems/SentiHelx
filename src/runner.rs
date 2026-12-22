@@ -839,25 +839,68 @@ impl<'a> Ctx<'a> {
         let Some(auth) = &self.target.auth else {
             return Err(Stop::NotRun("second identity missing".into()));
         };
-        let expired = config::identity_expired(&auth.identity_b, now)
-            .map_err(|e| Stop::NotRun(format!("invalid credential date: {e}")))?;
-        if expired {
-            return Err(Stop::NotRun("credential expired".into()));
+        for identity in [&auth.identity_a, &auth.identity_b] {
+            if config::identity_expired(identity, now)
+                .map_err(|e| Stop::NotRun(format!("invalid credential date: {e}")))?
+            {
+                return Err(Stop::NotRun("credential expired".into()));
+            }
         }
         let tpl = t
             .path_template
             .as_deref()
             .ok_or_else(|| Stop::NotRun("the check does not define path_template".into()))?;
-        let path = tpl.replace("{id}", &auth.identity_a.resource_id);
-        let r = self.exec(log, &t.method, &path, vec![credential(&auth.identity_b)])?;
-        Ok(if r.is_2xx() && !r.body.trim().is_empty() {
-            format!(
+        let mut get = |who: &Identity, owner: &Identity| {
+            let path = tpl.replace("{id}", &owner.resource_id);
+            self.exec(log, &t.method, &path, vec![credential(who)])
+        };
+        let (a, b) = (&auth.identity_a, &auth.identity_b);
+        // Controls: without both identities reading their own resource, B's answer on A's proves nothing.
+        let own = |name: &str, r: Resp| {
+            if r.is_2xx() && !r.body.trim().is_empty() {
+                return Ok(r);
+            }
+            Err(Stop::NotRun(format!(
+                "identity {name} could not read its own resource ({}, {} bytes): check its value and resource_id, and the path in [target.paths]",
+                r.status,
+                r.body.len()
+            )))
+        };
+        let a_own = own("A", get(a, a)?)?;
+        let b_own = own("B", get(b, b)?)?;
+        let cross = get(b, a)?;
+        if cross.status >= 500 {
+            return Err(Stop::NotRun(format!(
+                "identity B received {} on A's resource, which neither refuses nor serves it: check the server log",
+                cross.status
+            )));
+        }
+        if !cross.is_2xx() || cross.body.trim().is_empty() {
+            return Ok(format!(
+                "OK: identity B received {} on A's resource",
+                cross.status
+            ));
+        }
+        if a_own.body == b_own.body {
+            return Err(Stop::NotRun(
+                "both resources answer the same content, so the id does not select it: point [target.paths] at an API route that returns each identity's own data".into(),
+            ));
+        }
+        if cross.body == b_own.body {
+            Ok(format!(
+                "OK: identity B received its own data ({}) on A's resource",
+                cross.status
+            ))
+        } else if cross.body == a_own.body {
+            Ok(format!(
                 "VULNERABLE: identity B read identity A's resource ({})",
-                r.status
-            )
+                cross.status
+            ))
         } else {
-            format!("OK: identity B received {} on A's resource", r.status)
-        })
+            Err(Stop::NotRun(
+                "identity B received content that is neither A's resource nor its own (a timestamp or a token in the body, or an error answered with 200): open A's resource as B and check by hand".into(),
+            ))
+        }
     }
 
     /// Only names and flags of each `Set-Cookie`: the value never leaves this function.
@@ -2153,7 +2196,11 @@ mod tests {
 
     #[test]
     fn runner_idor_detects_cross_read() {
-        let fx = spawn(|_| reply(200, &[], "{\"owner\":\"a\",\"email\":\"a@x.test\"}"));
+        let fx = spawn(|r| {
+            let owner = if r.path.ends_with("42") { 'a' } else { 'b' };
+            let body = format!("{{\"owner\":\"{owner}\",\"email\":\"{owner}@x.test\"}}");
+            reply(200, &[], &body)
+        });
         let f = run_one(
             "idor_cross_identity",
             "GET",
@@ -2278,6 +2325,9 @@ mod tests {
                 "cookies-samesite" => Some("no cookies set"),
                 "methods-allow-dangerous" => Some("no Allow or Public header"),
                 "methods-trace-enabled" => Some("method not allowed"),
+                "idor-second-identity" => Some(
+                    "identity A could not read its own resource (404, 7 bytes): check its value and resource_id, and the path in [target.paths]",
+                ),
                 "open-redirect-param" => Some("/login answered 404: there is no such route"),
                 _ => None,
             };
@@ -2390,7 +2440,7 @@ mod tests {
 
     #[test]
     fn runner_override_idor_uses_the_new_template_with_id_of_a() {
-        let (fx, seen) = recording(&["/v1/orders/42"]);
+        let (fx, seen) = recording(&["/v1/orders/42", "/v1/orders/77"]);
         let f = run_paths(
             "idor_cross_identity",
             IDOR_LINE,
@@ -2398,17 +2448,26 @@ mod tests {
             Some(auth(None)),
             &[("t", "/v1/orders/{id}")],
         );
-        assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
         assert!(f.request.contains("/v1/orders/42"), "{}", f.request);
         let seen = seen.lock().unwrap();
-        assert_eq!(*seen, vec!["/v1/orders/42".to_string()]);
+        assert_eq!(
+            *seen,
+            ["/v1/orders/42", "/v1/orders/77", "/v1/orders/42"]
+        );
     }
 
     #[test]
     fn runner_without_override_idor_uses_the_catalog_template() {
-        let (fx, seen) = recording(&["/api/resource/42"]);
+        let (fx, seen) = recording(&["/api/resource/42", "/api/resource/77"]);
         run_paths("idor_cross_identity", IDOR_LINE, &fx, Some(auth(None)), &[]);
-        assert_eq!(*seen.lock().unwrap(), vec!["/api/resource/42".to_string()]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "/api/resource/42",
+                "/api/resource/77",
+                "/api/resource/42"
+            ]
+        );
     }
 
     #[test]
@@ -2439,7 +2498,14 @@ mod tests {
 
     #[test]
     fn runner_idor_403_is_not_a_finding() {
-        let fx = spawn(|_| reply(403, &[], "forbidden"));
+        let fx = spawn(|r| {
+            let b = r.h("cookie").unwrap_or("").contains("-b-");
+            if b && r.path.ends_with("42") {
+                reply(403, &[], "forbidden")
+            } else {
+                reply(200, &[], &r.path)
+            }
+        });
         let f = run_one(
             "idor_cross_identity",
             "GET",
@@ -4527,7 +4593,14 @@ http_requests_total{user=\"u-secret\"} 7
     #[test]
     fn runner_idor_200_with_empty_body_is_ok() {
         for body in ["", "  \n"] {
-            let fx = spawn(move |_| reply(200, &[], body));
+            let fx = spawn(move |r| {
+                let b = r.h("cookie").unwrap_or("").contains("-b-");
+                if b && r.path.ends_with("42") {
+                    reply(200, &[], body)
+                } else {
+                    reply(200, &[], &r.path)
+                }
+            });
             let f = run_one(
                 "idor_cross_identity",
                 "GET",
@@ -4803,7 +4876,11 @@ http_requests_total{user=\"u-secret\"} 7
     fn runner_idor_secret_does_not_appear_in_the_finding() {
         let fx = spawn(|r| {
             let echoed = r.h("cookie").unwrap_or("").to_string();
-            reply(200, &[("Set-Cookie", &echoed)], &format!("hello {echoed}"))
+            reply(
+                200,
+                &[("Set-Cookie", &echoed)],
+                &format!("hello {}", r.path),
+            )
         });
         let f = run_one(
             "idor_cross_identity",
@@ -5634,5 +5711,80 @@ path_template = \"/r/{id}\"",
         assert!(why.contains("two random paths"), "{why}");
         assert!(f.evidence.is_empty(), "{}", f.evidence);
         assert_eq!(fx.hits(), 3);
+    }
+
+    /// `/api/resource/{id}` answered by `f(bearer of the request, id)`.
+    fn idor_with(f: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static) -> Finding {
+        let fx = spawn(move |r| {
+            let who = r.h("cookie").unwrap_or("");
+            let who = if who.contains("-b-") { "b" } else { "a" };
+            let (status, body) = f(who, r.path.rsplit('/').next().unwrap_or(""));
+            reply(status, &[], &body)
+        });
+        run_one(
+            "idor_cross_identity",
+            "GET",
+            IDOR_LINE,
+            &fx,
+            Some(auth(None)),
+        )
+    }
+
+    #[test]
+    fn runner_idor_needs_the_controls_before_it_says_anything() {
+        let not_run = |f: Finding, part: &str| {
+            let Status::NotRun(why) = &f.status else {
+                panic!("{:?}: {}", f.status, f.evidence)
+            };
+            assert!(why.contains(part), "{why}");
+        };
+        // A cannot read its own resource (dead token, wrong id, wrong path).
+        not_run(idor_with(|_, _| (404, "no".into())), "identity A");
+        // B cannot read its own resource (dead credential): its 401 on A's proves nothing.
+        not_run(
+            idor_with(|who, id| match who {
+                "a" => (200, format!("item {id}")),
+                _ => (401, "{}".into()),
+            }),
+            "identity B",
+        );
+        // The id is not what selects the content (a single-page app, an error answered with 200).
+        not_run(idor_with(|_, _| (200, "<div></div>".into())), "same content");
+        // B gets something that is neither A's resource nor its own.
+        not_run(
+            idor_with(|who, id| match (who, id) {
+                ("b", "42") => (200, "something else".into()),
+                _ => (200, format!("item {id}")),
+            }),
+            "by hand",
+        );
+        // An error page to A's resource is not a refusal.
+        not_run(
+            idor_with(|who, id| match (who, id) {
+                ("b", "42") => (500, "boom".into()),
+                _ => (200, format!("item {id}")),
+            }),
+            "500",
+        );
+    }
+
+    #[test]
+    fn runner_idor_verdicts_after_the_controls() {
+        let real = idor_with(|_, id| (200, format!("item {id}")));
+        assert!(
+            real.evidence.starts_with("VULNERABLE"),
+            "{}",
+            real.evidence
+        );
+        assert_eq!(real.request.matches("GET ").count(), 3);
+        // B is refused.
+        let refused = idor_with(|who, id| match (who, id) {
+            ("b", "42") => (403, "no".into()),
+            _ => (200, format!("item {id}")),
+        });
+        assert!(refused.evidence.starts_with("OK"), "{}", refused.evidence);
+        // The server ignores the id and hands every identity its own data.
+        let own = idor_with(|who, _| (200, format!("data of {who}")));
+        assert!(own.evidence.starts_with("OK"), "{}", own.evidence);
     }
 }

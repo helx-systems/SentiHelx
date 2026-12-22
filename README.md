@@ -184,7 +184,7 @@ Intervals are Clopper-Pearson. With 20 cases they overlap almost entirely, so th
 | `headers-csp-style-unsafe` | headers | low | `style-src` or `default-src` allows `'unsafe-inline'` |
 | `cors-reflected-credentials` | cors | high | A foreign or `null` origin is reflected together with `Access-Control-Allow-Credentials: true` |
 | `auth-bypass-admin` | auth | critical | `/admin` answers 2xx with different content than a random nonexistent path |
-| `idor-second-identity` | idor | critical | A second identity can read the first one's resource. Needs two identities in `targets.toml` |
+| `idor-second-identity` | idor | critical | A second identity gets the same body as the first on the first one's resource. Needs two identities in `targets.toml` |
 | `cookies-flags` | cookies | medium | A cookie without `HttpOnly`, or on https without `Secure` |
 | `cookies-samesite` | cookies | low | `SameSite=None` without `Secure` (on http too), or a `SameSite` value other than `Strict`, `Lax` or `None`. A cookie with no `SameSite` is listed, not flagged |
 | `headers-security-basic` | headers | low | Missing `nosniff`, `Referrer-Policy` or anti-framing; weak or missing HSTS on https; version numbers in `Server` or `X-Powered-By` |
