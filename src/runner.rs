@@ -583,6 +583,21 @@ fn csp_is_nonce_or_hash(v: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"+/_-".contains(&c))
 }
 
+/// The source of a script directive that admits any host, if there is one.
+fn csp_any_source<'a>(values: &[&'a str]) -> Option<&'a str> {
+    if values
+        .iter()
+        .any(|v| v.eq_ignore_ascii_case("'strict-dynamic'"))
+    {
+        return None;
+    }
+    values.iter().copied().find(|v| {
+        ["*", "http:", "https:", "data:"]
+            .iter()
+            .any(|any| v.eq_ignore_ascii_case(any))
+    })
+}
+
 /// Does this directive allow `kind`? A valid nonce/hash overrides `'unsafe-inline'` (CSP3), also in
 /// styles; `'strict-dynamic'` overrides it only in scripts.
 fn csp_permits(values: &[&str], kind: &str, script: bool) -> bool {
@@ -862,6 +877,25 @@ impl<'a> Ctx<'a> {
                 .all(|g| g.as_ref().is_none_or(|(_, v)| csp_permits(v, kind, script)))
             {
                 return Ok(format!("VULNERABLE: {name} allows {kind}"));
+            }
+        }
+        // `*` or a bare scheme lets a script come from anywhere; 'strict-dynamic' makes the browser ignore them.
+        if script {
+            let open: Vec<_> = policies
+                .iter()
+                .map(|p| {
+                    CSP_SCRIPT_ELEM
+                        .iter()
+                        .find_map(|name| csp_directive(p, name).map(|v| (*name, v)))
+                        .map(|(name, v)| (name, csp_any_source(&v)))
+                })
+                .collect();
+            if open.iter().flatten().all(|(_, source)| source.is_some()) {
+                if let Some((name, Some(source))) = open.iter().flatten().next() {
+                    return Ok(format!(
+                        "VULNERABLE: {name} allows {source}, so a script can come from anywhere"
+                    ));
+                }
             }
         }
         let (own, kinds): (&str, &[&str]) = if script {
@@ -6473,6 +6507,27 @@ path_template = \"/r/{id}\"",
             let f = run_one_with_path("auth_bypass_baseline", path, &fx, None);
             assert!(f.evidence.starts_with("OK"), "{path}: {:?}", f.evidence);
             assert!(f.request.contains("/app/sentihelx-"), "{}", f.request);
+        }
+    }
+
+    #[test]
+    fn runner_csp_a_script_source_that_allows_any_host_is_vulnerable() {
+        for csp in [
+            "script-src *",
+            "script-src https:",
+            "default-src http:",
+            "script-src 'self' data:",
+            "script-src 'nonce-abc123' https:",
+        ] {
+            let f = csp_with(SCRIPT, Some(csp));
+            assert!(f.evidence.starts_with("VULNERABLE"), "{csp}: {}", f.evidence);
+        }
+        for csp in [
+            "script-src 'strict-dynamic' 'nonce-abc123' https: 'unsafe-inline'",
+            "script-src 'self' https://cdn.example; img-src data: *",
+        ] {
+            let f = csp_with(SCRIPT, Some(csp));
+            assert!(f.evidence.starts_with("OK"), "{csp}: {}", f.evidence);
         }
     }
 }

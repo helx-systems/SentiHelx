@@ -50,6 +50,7 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 - A response that drips is cut after the 5-second request limit, which was only applied to each read: the check is `timed_out` instead of waiting for it, or reading a cut body as `OK`. `exposed-files` still judges the start of a large or slow file that did arrive.
 - `exposed-files` goes on with the other paths when one gets no answer (a server that never answers `/.env`, or closes the connection on `/.git/`), for up to six request timeouts. It is `VULNERABLE` if another is exposed; if not, `timed_out` or `degraded` naming the unanswered paths, never `OK`. A 429 or a gateway error still stops it.
 - `auth-bypass-admin` compares with a random path next to the protected one (`/app/sentihelx-...` for `/app/admin`), so a single-page app mounted below a prefix is no longer reported as an open panel.
+- `headers-csp-script-unsafe` is `VULNERABLE` when script elements may come from anywhere (`*`, `http:`, `https:`, `data:`) and `'strict-dynamic'` does not override it.
 
 ## [0.5.0] - 2026-12-21
 

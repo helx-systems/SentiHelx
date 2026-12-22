@@ -180,7 +180,7 @@ Intervals are Clopper-Pearson. With 20 cases they overlap almost entirely, so th
 
 | Check | Category | Severity | Flags |
 |---|---|---|---|
-| `headers-csp-script-unsafe` | headers | medium | No CSP, or `script-src` or `default-src` allows `'unsafe-inline'` or `'unsafe-eval'` |
+| `headers-csp-script-unsafe` | headers | medium | No CSP, or `script-src` or `default-src` allows `'unsafe-inline'` or `'unsafe-eval'`, or scripts may come from anywhere (`*`, `https:`, `data:`) |
 | `headers-csp-style-unsafe` | headers | low | `style-src` or `default-src` allows `'unsafe-inline'` |
 | `cors-reflected-credentials` | cors | high | A foreign or `null` origin is reflected together with `Access-Control-Allow-Credentials: true` |
 | `auth-bypass-admin` | auth | critical | `/admin` answers 2xx with different content than a random nonexistent path |
