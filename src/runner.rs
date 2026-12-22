@@ -910,34 +910,53 @@ impl<'a> Ctx<'a> {
 
     fn cors(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
         let path = path_of(t)?;
-        let mut found = None;
-        let mut preflight_cors = false;
-        let mut preflight_status = 0;
-        let mut preflight_left = false;
-        // Lookalikes of the own origin: what an `endsWith(host)` or `startsWith(origin)` allowlist lets in.
-        let host = self.origin.split_once("://").map_or("", |(_, host)| host);
-        let suffix = format!("https://evil{host}");
-        let prefix = format!("{}.evil.example", self.origin);
-        for origin in [self.origin.as_str(), EVIL_ORIGIN, "null", &suffix, &prefix] {
-            let headers = vec![
-                ("Origin".into(), origin.into()),
-                ("Access-Control-Request-Method".into(), "GET".into()),
-            ];
-            let r = self.exec(log, &t.method, path, headers)?;
-            preflight_cors |= r.header("access-control-allow-origin").is_some();
-            preflight_status = r.status;
-            preflight_left = self.leaves_origin(&r);
-            if origin != self.origin && reflects_with_credentials(&r, origin) && found.is_none() {
-                found = Some(origin.to_string());
+        let ask = |log: &mut Log, method: &str, origin: &str| {
+            let mut headers = vec![("Origin".into(), origin.to_string())];
+            if method != "GET" {
+                headers.push(("Access-Control-Request-Method".into(), "GET".into()));
+            }
+            self.exec(log, method, path, headers)
+        };
+        let host = Url::parse(&self.origin)
+            .ok()
+            .and_then(|url| url.domain().map(str::to_string));
+        let port = self
+            .origin
+            .rsplit_once(':')
+            .filter(|(_, port)| port.parse::<u16>().is_ok())
+            .map_or(String::new(), |(_, port)| format!(":{port}"));
+        // Lookalikes of the own host: what an `endsWith(host)` or `startsWith(origin)` allowlist lets in. An IP has
+        // none that a browser accepts, and a port before `.evil.example` would not be a valid origin either.
+        let suffix = host.as_ref().map(|h| format!("https://evil{h}{port}"));
+        let prefix = host.as_ref().and_then(|h| {
+            let (scheme, _) = self.origin.split_once("://")?;
+            Some(format!("{scheme}://{h}.evil.example"))
+        });
+        // The suffix goes last: it is the one that may be the owner's, so any other reflection is reported first.
+        let foreign: Vec<&str> = [EVIL_ORIGIN, "null"]
+            .into_iter()
+            .chain(prefix.as_deref())
+            .chain(suffix.as_deref())
+            .collect();
+        // The method and the origin of the first reflection.
+        let mut found: Option<(&str, &str)> = None;
+        let own = ask(log, &t.method, &self.origin)?;
+        let mut preflight_cors = own.header("access-control-allow-origin").is_some();
+        let mut last = own;
+        for origin in &foreign {
+            last = ask(log, &t.method, origin)?;
+            preflight_cors |= last.header("access-control-allow-origin").is_some();
+            if found.is_none() && reflects_with_credentials(&last, origin) {
+                found = Some((&t.method, origin));
             }
         }
         if found.is_none() {
-            if preflight_left {
-                return Err(off_origin_not_run(path, preflight_status));
+            if self.leaves_origin(&last) {
+                return Err(off_origin_not_run(path, last.status));
             }
             // With an Origin, like every request of this check, so no other header takes its name.
             let origin = vec![("Origin".into(), self.origin.clone())];
-            self.site_wide(log, path, preflight_status, origin)?;
+            self.site_wide(log, path, last.status, origin)?;
         }
         // Some servers answer CORS only on the request itself (nginx `add_header`, Express routes).
         if found.is_none() && !preflight_cors {
@@ -946,23 +965,58 @@ impl<'a> Ctx<'a> {
                     "no preflight answered with CORS headers and GET is not in allowed_methods: allow it so the response itself can be read".into(),
                 ));
             }
-            let headers = vec![("Origin".into(), EVIL_ORIGIN.into())];
-            let r = self.exec(log, "GET", path, headers)?;
-            if reflects_with_credentials(&r, EVIL_ORIGIN) {
-                found = Some(EVIL_ORIGIN.to_string());
-            } else if !r.is_2xx() {
-                return Err(Stop::NotRun(format!(
-                    "no preflight answered with CORS headers and GET {path} answered {}: point [target.paths] cors-reflected-credentials at an existing API route",
-                    r.status
-                )));
+            let mut route_exists = false;
+            for origin in &foreign {
+                let r = ask(log, "GET", origin)?;
+                if reflects_with_credentials(&r, origin) {
+                    found = Some(("GET", origin));
+                    break;
+                }
+                // Either there is no such route, or it refuses foreign origins: the own origin tells.
+                if !r.is_2xx() && !route_exists {
+                    let own = ask(log, "GET", &self.origin)?;
+                    if !own.is_2xx() {
+                        return Err(Stop::NotRun(format!(
+                            "no preflight answered with CORS headers and GET {path} answered {}: point [target.paths] cors-reflected-credentials at an existing API route",
+                            own.status
+                        )));
+                    }
+                }
+                route_exists = true;
             }
         }
-        Ok(match found {
-            Some(o) => format!(
-                "VULNERABLE: reflects the origin '{o}' with Access-Control-Allow-Credentials: true"
-            ),
-            None => "OK: does not reflect foreign origins or null together with credentials".into(),
-        })
+        let Some((method, mut origin)) = found else {
+            return Ok(
+                "OK: does not reflect foreign origins or null together with credentials".into(),
+            );
+        };
+        // `evilapp.example.com` is also a subdomain of `example.com`, which its owner may allow on purpose: find the
+        // highest parent whose subdomains are all allowed, then ask from just outside it.
+        let outside;
+        if Some(origin) == suffix.as_deref() {
+            let mut allowed = None;
+            let mut rest = host.as_deref().unwrap_or_default();
+            while let Some((_, parent)) = rest.split_once('.').filter(|(_, p)| p.contains('.')) {
+                let sibling = format!("https://sentihelx.{parent}{port}");
+                if !reflects_with_credentials(&ask(log, method, &sibling)?, &sibling) {
+                    break;
+                }
+                allowed = Some(parent);
+                rest = parent;
+            }
+            if let Some(parent) = allowed {
+                outside = format!("https://evil{parent}{port}");
+                if !reflects_with_credentials(&ask(log, method, &outside)?, &outside) {
+                    return Err(Stop::NotRun(format!(
+                        "every subdomain of {parent} is allowed with credentials, and no other origin tried is: that is a finding only if someone else can publish on one of them"
+                    )));
+                }
+                origin = &outside;
+            }
+        }
+        Ok(format!(
+            "VULNERABLE: reflects the origin '{origin}' with Access-Control-Allow-Credentials: true"
+        ))
     }
 
     fn auth_bypass(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
@@ -993,13 +1047,14 @@ impl<'a> Ctx<'a> {
         if protected.status == baseline.status {
             self.site_wide(log, path_of(t)?, protected.status, vec![])?;
         }
-        if protected.status == 204 {
-            return Err(Stop::NotRun(
-                "the protected path answers 204 with no body, so there is no content to judge: point [target.paths] at the page or API route that shows data".into(),
-            ));
+        if protected.is_2xx() && protected.body.trim().is_empty() {
+            return Err(Stop::NotRun(format!(
+                "the protected path answers {} with no body, so there is no content to judge: point [target.paths] at the page or API route that shows data",
+                protected.status
+            )));
         }
         let distinct = !baseline.is_2xx() || protected.body != baseline.body;
-        if protected.is_2xx() && distinct && is_script_shell(&protected.body) {
+        if protected.is_2xx() && is_script_shell(&protected.body) {
             return Err(Stop::NotRun(
                 "the protected path answers an empty page that JavaScript fills in, which does not tell a login from an open panel: open it without a session, or point [target.paths] at the API route that serves its data".into(),
             ));
@@ -1323,7 +1378,7 @@ impl<'a> Ctx<'a> {
                         r.status
                     ));
                 }
-                // The same route again (a trailing slash, a language prefix, www or https) says nothing: the
+                // The same route again (a trailing slash, a language prefix, www or https) or a sign-in page says nothing: the
                 // page that decides what to do with the parameter was not asked.
                 match moved_route(&self.origin, location, path, &host) {
                     Some(Move::WithParameter) => forwarded = true,
@@ -1332,9 +1387,9 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
-        if redirects == 0 && forwarded {
+        if forwarded {
             return Err(Stop::NotRun(format!(
-                "{path} only redirects to a page that receives the parameter: point [target.paths] open-redirect-param at that page"
+                "{path} redirects to a page that receives the parameter: point [target.paths] open-redirect-param at that page"
             )));
         }
         if redirects == 0 {
@@ -1580,12 +1635,14 @@ fn has_password_field(body: &str) -> bool {
 /// An HTML page with scripts and nothing else to read: no text, no field, no frame and no data for the script.
 fn is_script_shell(body: &str) -> bool {
     let mut page = body.to_ascii_lowercase();
-    // shortcut: data is recognized by a quoted JSON key (inline, or in an attribute as Inertia does); a
-    // `{users:[..]}` literal is not, and gives not_run instead of a finding.
+    // shortcut: data is recognized by a quoted JSON key, plain or escaped (inline, or in an attribute as Inertia
+    // does); a `{users:[..]}` literal is not, and gives not_run instead of a finding.
     if !page.contains("<script")
-        || ["\":", "&quot;:", "<input", "<iframe", "<frame"]
-            .iter()
-            .any(|content| page.contains(content))
+        || [
+            "\":", "\" :", "&quot;:", "&#34;:", "\\u0022:", "<input", "<iframe", "<frame",
+        ]
+        .iter()
+        .any(|content| page.contains(content))
     {
         return false;
     }
@@ -1596,12 +1653,17 @@ fn is_script_shell(body: &str) -> bool {
         ("<noscript", "</noscript>"),
         ("<title", "</title>"),
     ] {
-        while let Some(start) = page.find(open) {
-            let Some(len) = page[start..].find(close) else {
+        let mut kept = String::new();
+        let mut rest = page.as_str();
+        while let Some((before, block)) = rest.split_once(open) {
+            let Some((_, after)) = block.split_once(close) else {
                 return false;
             };
-            page.replace_range(start..start + len + close.len(), "");
+            kept.push_str(before);
+            rest = after;
         }
+        kept.push_str(rest);
+        page = kept;
     }
     page.split('<')
         .enumerate()
@@ -1773,29 +1835,28 @@ fn lands_on(origin: &str, location: &str, host: &str) -> bool {
 }
 
 enum Move {
-    /// The route moved and the parameter travels with it.
+    /// The parameter travels to the page that decides what to do with it.
     WithParameter,
     /// The route moved to another origin and the parameter was dropped.
     Origin,
 }
 
-/// Whether `location` is the requested `path` somewhere else, not a destination chosen from the parameter.
+/// Whether `location` says nothing about the parameter: the requested `path` somewhere else, or a local page that
+/// receives the made-up `host` in its query.
 fn moved_route(origin: &str, location: &str, path: &str, host: &str) -> Option<Move> {
     let url = Url::parse(origin).ok()?.join(location).ok()?;
-    if !url
+    let local = url.origin().ascii_serialization() == origin;
+    let same_route = url
         .path()
         .trim_end_matches('/')
-        .ends_with(path.trim_end_matches('/'))
-    {
-        return None;
-    }
-    if url
+        .ends_with(path.trim_end_matches('/'));
+    let carried = url
         .query_pairs()
-        .any(|(_, v)| v.to_ascii_lowercase().contains(host))
-    {
+        .any(|(_, v)| v.to_ascii_lowercase().contains(host));
+    if carried && (local || same_route) {
         return Some(Move::WithParameter);
     }
-    (url.origin().ascii_serialization() != origin).then_some(Move::Origin)
+    (same_route && !local).then_some(Move::Origin)
 }
 
 /// Methods `methods_allow_dangerous` looks for in `Allow` and `Public` (PATCH and CONNECT do not count).
@@ -2368,7 +2429,7 @@ mod tests {
             None,
         );
         assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
-        assert_eq!(f.request.matches("OPTIONS ").count(), 5);
+        assert_eq!(f.request.matches("OPTIONS ").count(), 3);
         assert!(f
             .request
             .to_ascii_lowercase()
@@ -2693,11 +2754,11 @@ mod tests {
         let cat = load_catalog(crate::config::DEFAULT_CATALOG).unwrap();
         let findings = run(&cat, &t, fx.addr, NOW, &mut |_| {});
         let seen = seen.lock().unwrap();
-        // 1 + 1 csp, 5 preflights + 1 GET of cors, 2 auth-bypass, 1 idor, 1 cookies, 1 samesite, 1 headers, 1 baseline + 11 probes of
+        // 1 + 1 csp, 3 preflights (an IP has no lookalikes) + 2 GETs of cors, 2 auth-bypass, 1 idor, 1 cookies, 1 samesite, 1 headers, 1 baseline + 11 probes of
         // exposed-files, 1 allow-dangerous, 1 open-redirect (its first answer is a 404, which stops it); TRACE is not
         // in the allowed methods and sends nothing.
-        assert_eq!(seen.len(), 28, "{seen:?}");
-        assert_eq!(fx.hits(), 28);
+        assert_eq!(seen.len(), 27, "{seen:?}");
+        assert_eq!(fx.hits(), 27);
         assert!(seen.iter().all(|p| p.starts_with("/app/")), "{seen:?}");
         // Only the path: the open-redirect probe carries `https://` in its query on purpose.
         assert!(
@@ -3763,14 +3824,13 @@ mod tests {
     #[test]
     fn runner_open_redirect_needs_the_exact_host_not_a_lookalike() {
         // Each of these carries the made-up host in the Location and none of them lands on it.
-        let lookalikes: [fn(&str) -> String; 7] = [
+        let lookalikes: [fn(&str) -> String; 6] = [
             |h| format!("https://{h}.attacker.com/"),
             |h| format!("//{h}.attacker.com/"),
             |h| format!("https://evil{h}/"),
             |h| format!("https://{h}@attacker.com/"),
             |h| format!("https://attacker.com/?next=https://{h}/"),
             |h| format!("https://attacker.com/#{h}"),
-            |h| format!("/landing?from={h}"),
         ];
         for lookalike in lookalikes {
             let fx = login_server(move |_, value| {
@@ -3785,6 +3845,42 @@ mod tests {
             );
             assert_eq!(fx.hits(), 6);
         }
+    }
+
+    #[test]
+    fn runner_open_redirect_to_a_page_that_gets_the_parameter_or_to_another_origin_is_not_run() {
+        let fx = login_server(|_, value| redirect_to(&format!("/auth/signin?next={value}")));
+        let f = open_redirect(&fx);
+        assert!(
+            matches!(&f.status, Status::NotRun(m) if m.contains("receives the parameter")),
+            "{:?} {}",
+            f.status,
+            f.evidence
+        );
+        // An app that knows only `next` drops the others: the page that decides was still not asked.
+        let fx = login_server(|param, value| {
+            if param == "next" {
+                redirect_to(&format!("/auth/signin?next={value}"))
+            } else {
+                redirect_to("/auth/signin")
+            }
+        });
+        let f = open_redirect(&fx);
+        assert!(
+            matches!(&f.status, Status::NotRun(m) if m.contains("receives the parameter")),
+            "{:?} {}",
+            f.status,
+            f.evidence
+        );
+        // The same route on www, without the parameter.
+        let fx = login_server(|_, _| redirect_to("https://www.example.test/login"));
+        let f = open_redirect(&fx);
+        assert!(
+            matches!(f.status, Status::NotRun(_)),
+            "{:?} {}",
+            f.status,
+            f.evidence
+        );
     }
 
     #[test]
@@ -5638,12 +5734,12 @@ path_template = \"/r/{id}\"",
         }
 
         #[test]
-        fn only_the_listed_checks_send_it_and_ten_of_thirty_three_requests_carry_it() {
+        fn only_the_listed_checks_send_it_and_eight_of_thirty_one_requests_carry_it() {
             let (fx, seen) = gated("authorization", format!("Bearer {CANARY}"));
             let findings = scan(&fx, &target_with(&fx, Some(bearer())));
             // The wall answers 401 to the anonymous redirect probes: no 3xx, so all six are sent and none is OK.
-            assert_eq!(seen.lock().unwrap().len(), 33);
-            assert_eq!(count(&seen, "authorization"), 10);
+            assert_eq!(seen.lock().unwrap().len(), 31);
+            assert_eq!(count(&seen, "authorization"), 8);
             // One header per request, never two.
             for (_, headers) in seen.lock().unwrap().iter() {
                 let n = headers.iter().filter(|(k, _)| k == "authorization").count();
@@ -6199,8 +6295,9 @@ path_template = \"/r/{id}\"",
         assert!(own.evidence.starts_with("OK"), "{}", own.evidence);
     }
 
-    /// CORS answered by `allows(method, origin, own origin)`; `get` is the status of a GET.
-    fn cors_with(
+    /// CORS of a target at `host` answered by `allows(method, origin, own origin)`; `get` is the status of a GET.
+    fn cors_at(
+        host: &str,
         get: u16,
         allows: impl Fn(&str, &str, &str) -> bool + Send + Sync + 'static,
     ) -> Finding {
@@ -6221,25 +6318,118 @@ path_template = \"/r/{id}\"",
                 reply(status, &[], "")
             }
         });
-        run_one("cors_matrix", "OPTIONS", "path = \"/api/*\"", &fx, None)
+        let cat = catalog("cors_matrix", "OPTIONS", "path = \"/api/*\"");
+        let t = target(format!("http://{host}:{}", fx.addr.port()), None);
+        run(&cat, &t, fx.addr, NOW, &mut |_| {}).remove(0)
+    }
+
+    fn cors_with(
+        get: u16,
+        allows: impl Fn(&str, &str, &str) -> bool + Send + Sync + 'static,
+    ) -> Finding {
+        cors_at("example.test", get, allows)
     }
 
     #[test]
     fn runner_cors_tries_lookalikes_of_the_own_origin() {
         let suffix = cors_with(200, |_, o, own| o.ends_with(&own["http://".len()..]));
         assert!(
-            suffix.evidence.starts_with("VULNERABLE"),
+            suffix.evidence.contains("'https://evilexample.test:"),
             "{}",
             suffix.evidence
         );
-        let prefix = cors_with(200, |_, o, own| o.starts_with(own));
+        let prefix = cors_with(200, |_, o, _| o.starts_with("http://example.test"));
         assert!(
-            prefix.evidence.starts_with("VULNERABLE"),
+            prefix
+                .evidence
+                .contains("'http://example.test.evil.example'"),
             "{}",
             prefix.evidence
         );
         let exact = cors_with(200, |_, o, own| o == own);
         assert!(exact.evidence.starts_with("OK"), "{}", exact.evidence);
+    }
+
+    #[test]
+    fn runner_cors_does_not_try_origins_a_browser_cannot_send() {
+        // With the port in it, no other origin starts with this one.
+        let port = cors_with(200, |_, o, own| o.starts_with(own));
+        assert!(port.evidence.starts_with("OK"), "{}", port.evidence);
+        let ip = cors_at("127.0.0.1", 200, |_, o, own| {
+            o.ends_with(&own["http://".len()..])
+        });
+        assert!(ip.evidence.starts_with("OK"), "{}", ip.evidence);
+        assert_eq!(ip.request.matches("OPTIONS ").count(), 3);
+    }
+
+    #[test]
+    fn runner_cors_tells_the_own_subdomains_from_a_loose_suffix() {
+        let domain = |o: &str| {
+            o.trim_start_matches("https://")
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .to_string()
+        };
+        // On purpose: any subdomain of example.test.
+        let wildcard = cors_at("app.example.test", 200, move |_, o, own| {
+            o == own || domain(o).ends_with(".example.test")
+        });
+        assert!(
+            matches!(&wildcard.status, Status::NotRun(m) if m.contains("subdomain of example.test")),
+            "{:?} {}",
+            wildcard.status,
+            wildcard.evidence
+        );
+        // The same, several levels below the domain.
+        let deep = cors_at("api.staging.example.test", 200, move |_, o, own| {
+            o == own || domain(o).ends_with(".example.test")
+        });
+        assert!(
+            matches!(&deep.status, Status::NotRun(m) if m.contains("subdomain of example.test")),
+            "{:?} {}",
+            deep.status,
+            deep.evidence
+        );
+        // The end is not anchored: app.example.test.evil.example gets in too.
+        for only_get in [false, true] {
+            let open_end = cors_at("app.example.test", 200, move |m, o, _| {
+                (m == "GET" || !only_get)
+                    && o.trim_start_matches("https://")
+                        .trim_start_matches("http://")
+                        .contains(".example.test")
+            });
+            assert!(
+                open_end
+                    .evidence
+                    .contains("'http://app.example.test.evil.example'"),
+                "{:?} {}",
+                open_end.status,
+                open_end.evidence
+            );
+        }
+        // The dot is missing: evilexample.test gets in too. Read from a GET as well as from a preflight.
+        for only_get in [false, true] {
+            let loose = cors_at("app.example.test", 200, move |m, o, _| {
+                (m == "GET" || !only_get) && domain(o).ends_with("example.test")
+            });
+            assert!(
+                loose.evidence.contains("'https://evilexample.test:"),
+                "{:?} {}",
+                loose.status,
+                loose.evidence
+            );
+        }
+        // Only what ends in the whole host.
+        let host = cors_at("app.example.test", 200, move |_, o, _| {
+            domain(o).ends_with("app.example.test")
+        });
+        assert!(
+            host.evidence.contains("'https://evilapp.example.test:"),
+            "{:?} {}",
+            host.status,
+            host.evidence
+        );
     }
 
     #[test]
@@ -6252,12 +6442,60 @@ path_template = \"/r/{id}\"",
         );
         let none = cors_with(200, |_, _, _| false);
         assert!(none.evidence.starts_with("OK"), "{}", none.evidence);
-        assert_eq!(none.request.matches("GET http").count(), 1);
+        assert_eq!(none.request.matches("GET http").count(), 4);
+        let null_only = cors_with(200, |m, o, _| m == "GET" && o == "null");
+        assert!(
+            null_only.evidence.starts_with("VULNERABLE"),
+            "{}",
+            null_only.evidence
+        );
         let missing = cors_with(404, |_, _, _| false);
         let Status::NotRun(why) = &missing.status else {
             panic!("{:?}: {}", missing.status, missing.evidence)
         };
         assert!(why.contains("[target.paths]"), "{why}");
+    }
+
+    #[test]
+    fn runner_cors_a_get_that_refuses_foreign_origins_is_an_answer() {
+        // 200 for the own origin, 403 for the rest, and no CORS headers in any preflight.
+        let refusing = |reflected: &'static str| {
+            let fx = spawn(move |r| {
+                let origin = r.h("origin").unwrap_or("").to_string();
+                let own = format!("http://{}", r.h("host").unwrap_or(""));
+                if r.method != "GET" {
+                    reply(204, &[], "")
+                } else if origin == reflected {
+                    reply(
+                        200,
+                        &[
+                            ("Access-Control-Allow-Origin", &origin),
+                            ("Access-Control-Allow-Credentials", "true"),
+                        ],
+                        "",
+                    )
+                } else {
+                    reply(if origin == own { 200 } else { 403 }, &[], "")
+                }
+            });
+            run_one("cors_matrix", "OPTIONS", "path = \"/api/*\"", &fx, None)
+        };
+        let strict = refusing("nothing");
+        assert!(
+            strict.evidence.starts_with("OK"),
+            "{:?} {}",
+            strict.status,
+            strict.evidence
+        );
+        // The own origin is asked once.
+        assert_eq!(strict.request.matches("GET http").count(), 3);
+        let null = refusing("null");
+        assert!(
+            null.evidence.starts_with("VULNERABLE"),
+            "{:?} {}",
+            null.status,
+            null.evidence
+        );
     }
 
     const SITE_CHECKS: [(&str, &str, &str); 6] = [
@@ -6605,27 +6843,29 @@ path_template = \"/r/{id}\"",
     }
 
     #[test]
-    fn runner_auth_bypass_204_without_a_body_is_not_run() {
-        let fx = spawn(|r| {
-            if r.path == "/admin" {
-                reply(204, &[], "")
-            } else {
-                reply(404, &[], "nf")
-            }
-        });
-        let f = run_one(
-            "auth_bypass_baseline",
-            "GET",
-            "path = \"/admin\"",
-            &fx,
-            None,
-        );
-        assert!(
-            matches!(f.status, Status::NotRun(_)),
-            "{:?} {}",
-            f.status,
-            f.evidence
-        );
+    fn runner_auth_bypass_2xx_without_a_body_is_not_run() {
+        for status in [200, 204] {
+            let fx = spawn(move |r| {
+                if r.path == "/admin" {
+                    reply(status, &[], "")
+                } else {
+                    reply(404, &[], "nf")
+                }
+            });
+            let f = run_one(
+                "auth_bypass_baseline",
+                "GET",
+                "path = \"/admin\"",
+                &fx,
+                None,
+            );
+            assert!(
+                matches!(f.status, Status::NotRun(_)),
+                "{:?} {}",
+                f.status,
+                f.evidence
+            );
+        }
     }
 
     #[test]
@@ -6658,12 +6898,30 @@ path_template = \"/r/{id}\"",
                 f.evidence
             );
         }
+        // The same shell on every path: the panel was not seen either.
+        let fx = spawn(|_| reply(200, &[], "<div id=app></div><script src=a.js></script>"));
+        let f = run_one(
+            "auth_bypass_baseline",
+            "GET",
+            "path = \"/admin\"",
+            &fx,
+            None,
+        );
+        assert!(
+            matches!(&f.status, Status::NotRun(m) if m.contains("JavaScript")),
+            "{:?} {}",
+            f.status,
+            f.evidence
+        );
         for content in [
             "<script src=a.js></script><h1>Users</h1>",
             "<script src=a.js></script><input type=password>",
             "<script src=a.js></script><iframe src=/panel></iframe>",
             "<div id=app></div><script>window.data = {\"users\": [1]}</script>",
             "<div id=app data-page=\"{&quot;users&quot;:[1]}\"></div><script src=a.js></script>",
+            "<div id=app data-page=\"{&#34;users&#34;:[1]}\"></div><script src=a.js></script>",
+            "<div id=app></div><script>go(JSON.parse('{\\u0022users\\u0022:[1]}'))</script>",
+            "<div id=app></div><script>window.data = {\"users\" : [1]}</script>",
             "<div id=app></div><script>unclosed",
             "<div id=app></div>",
             "ok",

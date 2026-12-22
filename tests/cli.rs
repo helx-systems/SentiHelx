@@ -3738,7 +3738,7 @@ fn scan_with_base_path_sends_every_request_below_the_prefix() {
     let o = env.scan(&env.url(), &["--yes"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     let lines = request_lines(&t);
-    assert_eq!(lines.len(), 27, "{lines:?}");
+    assert_eq!(lines.len(), 26, "{lines:?}");
     assert!(
         lines
             .iter()
@@ -4133,7 +4133,7 @@ fn a_target_credential_reaches_only_its_checks_and_never_the_output() {
             .iter()
             .filter(|r| r.contains(&format!("authorization: Bearer {CRED_CANARY}")))
             .count();
-        assert_eq!((seen.len(), carried), (34, 11), "{fmt}");
+        assert_eq!((seen.len(), carried), (33, 10), "{fmt}");
         surfaces.push(out(&o));
         surfaces.push(err(&o));
         for entry in std::fs::read_dir(env.dir.path()).unwrap().flatten() {

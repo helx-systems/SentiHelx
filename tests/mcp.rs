@@ -1198,7 +1198,7 @@ fn a_scan_behind_a_login_marks_the_checks_that_saw_it_and_never_leaks_the_creden
 /// Without `[target.auth]` and with TRACE not allowed, a full scan sends 23 requests plus the 6 `open-redirect-param`
 /// probes the login wall answers 401 (docs/cli.md); 8 of them carry the credential.
 #[test]
-fn a_full_scan_behind_a_login_sends_34_requests_and_11_carry_the_credential() {
+fn a_full_scan_behind_a_login_sends_33_requests_and_10_carry_the_credential() {
     let t = login_wall_server();
     let (dir, path) =
         env_with_credential(t.port, &format!("type = \"bearer\"\nvalue = \"{CRED}\""));
@@ -1215,7 +1215,7 @@ fn a_full_scan_behind_a_login_sends_34_requests_and_11_carry_the_credential() {
                 .any(|l| l == format!("authorization: Bearer {CRED}"))
         })
         .count();
-    assert_eq!((seen.len(), carried), (34, 11), "{seen:?}");
+    assert_eq!((seen.len(), carried), (33, 10), "{seen:?}");
 }
 
 #[test]
