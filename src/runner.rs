@@ -898,6 +898,15 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
+        if !script
+            && !policies.iter().any(|p| {
+                CSP_STYLE_ELEM
+                    .iter()
+                    .any(|name| csp_directive(p, name).is_some())
+            })
+        {
+            return Ok("OK: the CSP has no style-src-elem, style-src or default-src, so it does not restrict styles; this check flags only a directive that allows 'unsafe-inline'".into());
+        }
         let (own, kinds): (&str, &[&str]) = if script {
             ("script-src", &["'unsafe-inline'", "'unsafe-eval'"])
         } else {
@@ -6630,5 +6639,16 @@ path_template = \"/r/{id}\"",
         let f = exposed(&fx);
         assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
         assert!(f.evidence.contains("/.env") && f.evidence.contains("/openapi.json"));
+    }
+
+    #[test]
+    fn runner_csp_without_a_style_directive_says_styles_are_not_restricted() {
+        let f = csp_with(STYLE, Some("script-src 'self'"));
+        assert_eq!(
+            f.evidence,
+            "OK: the CSP has no style-src-elem, style-src or default-src, so it does not restrict styles; this check flags only a directive that allows 'unsafe-inline'"
+        );
+        let f = csp_with(STYLE, Some("style-src 'self'"));
+        assert!(f.evidence.contains("does not allow"), "{}", f.evidence);
     }
 }

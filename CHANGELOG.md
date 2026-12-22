@@ -54,6 +54,7 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 - `auth-bypass-admin` is `not_run`, not `VULNERABLE`, when the protected path answers 204 with no body.
 - `cookies-flags` and `cookies-samesite` skip a `Set-Cookie` that removes a cookie (empty value, `Max-Age=0` or an `Expires` in a past year).
 - `exposed-files` recognizes a `.env` or `openapi.json` that starts with a byte order mark.
+- `headers-csp-style-unsafe` no longer says a CSP "does not allow 'unsafe-inline'" when no directive restricts styles at all; the outcome is still `ok`.
 
 ## [0.5.0] - 2026-12-21
 
