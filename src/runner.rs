@@ -928,13 +928,7 @@ impl<'a> Ctx<'a> {
         let host = self.origin.split_once("://").map_or("", |(_, host)| host);
         let suffix = format!("https://evil{host}");
         let prefix = format!("{}.evil.example", self.origin);
-        for origin in [
-            self.origin.as_str(),
-            EVIL_ORIGIN,
-            "null",
-            &suffix,
-            &prefix,
-        ] {
+        for origin in [self.origin.as_str(), EVIL_ORIGIN, "null", &suffix, &prefix] {
             let headers = vec![
                 ("Origin".into(), origin.into()),
                 ("Access-Control-Request-Method".into(), "GET".into()),
@@ -2823,10 +2817,7 @@ mod tests {
         );
         assert!(f.request.contains("/v1/orders/42"), "{}", f.request);
         let seen = seen.lock().unwrap();
-        assert_eq!(
-            *seen,
-            ["/v1/orders/42", "/v1/orders/77", "/v1/orders/42"]
-        );
+        assert_eq!(*seen, ["/v1/orders/42", "/v1/orders/77", "/v1/orders/42"]);
     }
 
     #[test]
@@ -2835,11 +2826,7 @@ mod tests {
         run_paths("idor_cross_identity", IDOR_LINE, &fx, Some(auth(None)), &[]);
         assert_eq!(
             *seen.lock().unwrap(),
-            [
-                "/api/resource/42",
-                "/api/resource/77",
-                "/api/resource/42"
-            ]
+            ["/api/resource/42", "/api/resource/77", "/api/resource/42"]
         );
     }
 
@@ -6138,7 +6125,10 @@ path_template = \"/r/{id}\"",
             "identity B",
         );
         // The id is not what selects the content (a single-page app, an error answered with 200).
-        not_run(idor_with(|_, _| (200, "<div></div>".into())), "same content");
+        not_run(
+            idor_with(|_, _| (200, "<div></div>".into())),
+            "same content",
+        );
         // B gets something that is neither A's resource nor its own.
         not_run(
             idor_with(|who, id| match (who, id) {
@@ -6160,11 +6150,7 @@ path_template = \"/r/{id}\"",
     #[test]
     fn runner_idor_verdicts_after_the_controls() {
         let real = idor_with(|_, id| (200, format!("item {id}")));
-        assert!(
-            real.evidence.starts_with("VULNERABLE"),
-            "{}",
-            real.evidence
-        );
+        assert!(real.evidence.starts_with("VULNERABLE"), "{}", real.evidence);
         // Three with a credential and one without, only because B got A's resource.
         assert_eq!(real.request.matches("GET ").count(), 4);
         assert_eq!(real.request.matches("Cookie: ").count(), 3);
@@ -6181,7 +6167,10 @@ path_template = \"/r/{id}\"",
     }
 
     /// CORS answered by `allows(method, origin, own origin)`; `get` is the status of a GET.
-    fn cors_with(get: u16, allows: impl Fn(&str, &str, &str) -> bool + Send + Sync + 'static) -> Finding {
+    fn cors_with(
+        get: u16,
+        allows: impl Fn(&str, &str, &str) -> bool + Send + Sync + 'static,
+    ) -> Finding {
         let fx = spawn(move |r| {
             let origin = r.h("origin").unwrap_or("").to_string();
             let own = format!("http://{}", r.h("host").unwrap_or(""));
@@ -6251,9 +6240,10 @@ path_template = \"/r/{id}\"",
     fn runner_a_401_or_500_on_the_whole_site_is_not_run() {
         for status in [401, 500] {
             let fx = spawn(move |_| reply(status, &[], "wall"));
-            for (check, method, path) in SITE_CHECKS
-                .into_iter()
-                .chain([("cors_matrix", "OPTIONS", "path = \"/api/*\"")])
+            for (check, method, path) in
+                SITE_CHECKS
+                    .into_iter()
+                    .chain([("cors_matrix", "OPTIONS", "path = \"/api/*\"")])
             {
                 let f = run_one(check, method, path, &fx, None);
                 let Status::NotRun(why) = &f.status else {
@@ -6408,13 +6398,7 @@ path_template = \"/r/{id}\"",
                 let query = r.path.split_once('?').map_or("", |(_, q)| q);
                 reply(301, &[("Location", &format!("{to}{query}"))], "")
             });
-            let f = run_one(
-                "open_redirect_param",
-                "GET",
-                "path = \"/login\"",
-                &fx,
-                None,
-            );
+            let f = run_one("open_redirect_param", "GET", "path = \"/login\"", &fx, None);
             let Status::NotRun(why) = &f.status else {
                 panic!("{to}: {:?} {}", f.status, f.evidence)
             };
@@ -6423,7 +6407,9 @@ path_template = \"/r/{id}\"",
     }
 
     /// A server that writes the raw answer to each path itself: cut connections and slow bodies.
-    fn raw_site(answer: impl Fn(&str, &mut std::net::TcpStream) + Send + Sync + 'static) -> Fixture {
+    fn raw_site(
+        answer: impl Fn(&str, &mut std::net::TcpStream) + Send + Sync + 'static,
+    ) -> Fixture {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let hits = Arc::new(AtomicUsize::new(0));
@@ -6570,7 +6556,11 @@ path_template = \"/r/{id}\"",
             "script-src 'nonce-abc123' https:",
         ] {
             let f = csp_with(SCRIPT, Some(csp));
-            assert!(f.evidence.starts_with("VULNERABLE"), "{csp}: {}", f.evidence);
+            assert!(
+                f.evidence.starts_with("VULNERABLE"),
+                "{csp}: {}",
+                f.evidence
+            );
         }
         for csp in [
             "script-src 'strict-dynamic' 'nonce-abc123' https: 'unsafe-inline'",
