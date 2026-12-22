@@ -48,6 +48,7 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 - `exposed-files` no longer takes an HTML page whose attributes sit one per line for an exposed `.env`.
 - `open-redirect-param` no longer counts a redirect that only moves the route and passes the parameter on (`/login` to `/login/?next=...` or `/es/login?next=...`) as proof of `OK`; point `[target.paths]` at the page it lands on.
 - A response that drips is cut after the 5-second request limit, which was only applied to each read: the check is `timed_out` instead of waiting for it, or reading a cut body as `OK`. `exposed-files` still judges the start of a large or slow file that did arrive.
+- `exposed-files` goes on with the other paths when one gets no answer (a server that never answers `/.env`, or closes the connection on `/.git/`), for up to six request timeouts. It is `VULNERABLE` if another is exposed; if not, `timed_out` or `degraded` naming the unanswered paths, never `OK`. A 429 or a gateway error still stops it.
 
 ## [0.5.0] - 2026-12-21
 

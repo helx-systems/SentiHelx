@@ -124,7 +124,7 @@ path = "/"                 # base of the probes /.git/HEAD, /.git/config, /.env,
 check = "exposed_files"
 criterion = "It is a problem if any probe (.git, .env, .DS_Store, backup.zip, /actuator/env, /openapi.json, /swagger.json, /api-docs, /metrics, /server-status) answers 2xx with a body different from the baseline (random path) and that probe's marker line says present. The body is omitted on purpose: status, size and marker are shown. If that is not enough to decide, needs_review."
 fix = "Configure the web server or reverse proxy to explicitly deny internet access to hidden files and folders that start with a dot (e.g. /.git, /.env, /.DS_Store), to backups such as backup.zip and to debug or documentation endpoints (/actuator/env, /openapi.json, /swagger.json, /api-docs, /metrics, /server-status), returning 404 Not Found or requiring authentication."
-limits = "The report omits the body of each probe on purpose. A 2xx that differs from the baseline may be a custom page that answers every path, and only a short list of known paths is tried."
+limits = "The report omits the body of each probe on purpose. Paths that do not answer are named, and after six request timeouts the rest are not sent. A 2xx that differs from the baseline may be a custom page that answers every path, and only a short list of known paths is tried."
 manual_check = "Open the flagged path in a private browser window and look at the content: a real .git/HEAD starts with 'ref:', a real .env holds KEY=value lines, and API docs list endpoints."
 reference = "https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/02-Configuration_and_Deployment_Management_Testing/05-Enumerate_Infrastructure"
 

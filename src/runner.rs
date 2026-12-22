@@ -1306,6 +1306,10 @@ impl<'a> Ctx<'a> {
             vec![],
         )?;
         let mut found = Vec::new();
+        // Probes without an answer: a server that hangs on one path still has the others to be asked.
+        let mut unanswered = Vec::new();
+        let mut timed_out = false;
+        let started = Instant::now();
         for (rel, default_marker) in [
             (GIT_HEAD, "ref: "),
             (GIT_CONFIG, "[core]"),
@@ -1319,19 +1323,30 @@ impl<'a> Ctx<'a> {
             ("/metrics", "# HELP"),
             ("/server-status", "Apache Server Status"),
         ] {
-            let r = match self
-                .exec_any(log, &t.method, &format!("{base}{rel}"), vec![])
-                .and_then(|sent| sent)
-            {
-                Ok(r) => r,
-                // No retry on a failed probe: an already confirmed exposure is not lost.
+            // shortcut: the check's limit is six request timeouts, enough for four paths that hang.
+            if started.elapsed() >= self.timeout * 6 {
+                timed_out = true;
+                unanswered.push(format!("{rel} (not sent: the check ran out of time)"));
+                continue;
+            }
+            let r = match self.exec_any(log, &t.method, &format!("{base}{rel}"), vec![]) {
+                Ok(Ok(r)) => r,
+                // No retry on a failed probe.
+                Ok(Err(Stop::TimedOut(m))) => {
+                    timed_out = true;
+                    unanswered.push(format!("{rel} ({m})"));
+                    continue;
+                }
+                Ok(Err(Stop::NotRun(m) | Stop::Degraded(m))) => {
+                    unanswered.push(format!("{rel} ({m})"));
+                    continue;
+                }
+                // What stops the check (429, a gateway error) does not lose a confirmed exposure.
                 Err(Stop::NotRun(m) | Stop::TimedOut(m) | Stop::Degraded(m))
                     if !found.is_empty() =>
                 {
-                    return Ok(format!(
-                        "VULNERABLE: {}; incomplete probes: {rel} ({m})",
-                        found.join("; ")
-                    ));
+                    unanswered.push(format!("{rel} ({m})"));
+                    break;
                 }
                 Err(stop) => return Err(stop),
             };
@@ -1343,14 +1358,8 @@ impl<'a> Ctx<'a> {
                 if marked { "present" } else { "absent" }
             ));
             if r.cut && !(r.is_2xx() && marked) {
-                let m = "reading the body timed out";
-                if found.is_empty() {
-                    return Err(Stop::TimedOut(m.into()));
-                }
-                return Ok(format!(
-                    "VULNERABLE: {}; incomplete probes: {rel} ({m})",
-                    found.join("; ")
-                ));
+                timed_out = true;
+                unanswered.push(format!("{rel} (reading the body timed out)"));
             }
             if r.is_2xx() && distinct && marked {
                 let marker = if rel == GIT_HEAD && !r.body.trim_start().starts_with("ref: ") {
@@ -1369,6 +1378,14 @@ impl<'a> Ctx<'a> {
                 ));
             }
         }
+        if found.is_empty() && !unanswered.is_empty() {
+            let why = format!("incomplete probes: {}", unanswered.join(", "));
+            return Err(if timed_out {
+                Stop::TimedOut(why)
+            } else {
+                Stop::Degraded(why)
+            });
+        }
         if found.is_empty() {
             let asked = format!("{base}/sentihelx-{random}");
             if self.leaves_origin(&baseline) {
@@ -1382,7 +1399,11 @@ impl<'a> Ctx<'a> {
                 baseline.status
             )
         } else {
-            format!("VULNERABLE: {}", found.join("; "))
+            let mut verdict = format!("VULNERABLE: {}", found.join("; "));
+            if !unanswered.is_empty() {
+                verdict += &format!("; incomplete probes: {}", unanswered.join(", "));
+            }
+            verdict
         })
     }
 }
@@ -6364,5 +6385,61 @@ path_template = \"/r/{id}\"",
             f.status,
             f.evidence
         );
+    }
+
+    #[test]
+    fn runner_exposed_files_goes_on_after_a_probe_without_an_answer() {
+        // One path closes the connection without a byte, another never answers, a third is exposed.
+        let site = |exposed: bool| {
+            raw_site(move |path, s| match path {
+                "/.git/HEAD" => {}
+                "/.env" => thread::sleep(Duration::from_secs(2)),
+                "/metrics" if exposed => {
+                    let body = "# HELP up x\n";
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 200 X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+                _ => {
+                    let _ = s.write_all(NOT_FOUND);
+                }
+            })
+        };
+        let fx = site(true);
+        let f = exposed_within(&fx, Duration::from_millis(500));
+        assert!(
+            f.evidence.starts_with("VULNERABLE: /metrics"),
+            "{:?} {}",
+            f.status,
+            f.evidence
+        );
+        assert!(f.evidence.contains("/.env") && f.evidence.contains("/.git/HEAD"));
+        assert_eq!(fx.hits(), 12);
+        let fx = site(false);
+        let f = exposed_within(&fx, Duration::from_millis(500));
+        let Status::TimedOut(why) = &f.status else {
+            panic!("{:?}: {}", f.status, f.evidence)
+        };
+        assert!(why.contains("/.env") && why.contains("/.git/HEAD"), "{why}");
+        assert_eq!(fx.hits(), 12);
+    }
+
+    #[test]
+    fn runner_exposed_files_stops_at_its_own_time_limit_and_is_not_ok() {
+        let fx = raw_site(|path, s| {
+            if path.starts_with("/sentihelx-") {
+                let _ = s.write_all(NOT_FOUND);
+            } else {
+                thread::sleep(Duration::from_secs(2));
+            }
+        });
+        let f = exposed_within(&fx, Duration::from_millis(200));
+        let Status::TimedOut(why) = &f.status else {
+            panic!("{:?}: {}", f.status, f.evidence)
+        };
+        assert!(why.contains("ran out of time"), "{why}");
+        assert!(fx.hits() < 12, "{}", fx.hits());
     }
 }
