@@ -149,10 +149,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: scan
-        uses: helx-systems/SentiHelx@v0.5.1 # release tags of this repository cannot move
+        uses: helx-systems/SentiHelx@v0.6.0 # release tags of this repository cannot move
         with:
           url: https://staging.example.com
-          version: "0.5.1"
+          version: "0.6.0"
           targets: .github/sentihelx-targets.toml
           fail-on: high
           format: sarif
