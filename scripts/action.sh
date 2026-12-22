@@ -62,6 +62,7 @@ bin="$dl/$name/sentihelx"
 cd "$workspace"
 
 report="sentihelx-report.$INPUT_FORMAT"
+[[ ! ${INPUT_BASELINE:-} -ef $report ]] || die "baseline is $report, the file this action writes: commit the baseline under another name"
 # A report left by an earlier step must not pass for this run's.
 rm -f -- "$report"
 args=(scan "$INPUT_URL" --yes "--targets=$INPUT_TARGETS" "--format=$INPUT_FORMAT" "--report=$report")
