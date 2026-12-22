@@ -976,6 +976,14 @@ impl<'a> Ctx<'a> {
                 cross.status
             ))
         } else if cross.body == a_own.body {
+            // Anyone reads a public resource: asked only here, so a normal scan sends three requests.
+            let path = tpl.replace("{id}", &a.resource_id);
+            let anonymous = self.exec(log, &t.method, &path, vec![])?;
+            if anonymous.is_2xx() && anonymous.body == a_own.body {
+                return Err(Stop::NotRun(
+                    "the resource is public (it answers the same without any credential): use a private one as identity A's resource_id".into(),
+                ));
+            }
             Ok(format!(
                 "VULNERABLE: identity B read identity A's resource ({})",
                 cross.status
@@ -2315,6 +2323,9 @@ mod tests {
     #[test]
     fn runner_idor_detects_cross_read() {
         let fx = spawn(|r| {
+            if r.h("cookie").is_none() {
+                return reply(401, &[], "sign in");
+            }
             let owner = if r.path.ends_with("42") { 'a' } else { 'b' };
             let body = format!("{{\"owner\":\"{owner}\",\"email\":\"{owner}@x.test\"}}");
             reply(200, &[], &body)
@@ -4997,6 +5008,9 @@ http_requests_total{user=\"u-secret\"} 7
     fn runner_idor_secret_does_not_appear_in_the_finding() {
         let fx = spawn(|r| {
             let echoed = r.h("cookie").unwrap_or("").to_string();
+            if echoed.is_empty() {
+                return reply(401, &[], "sign in");
+            }
             reply(
                 200,
                 &[("Set-Cookie", &echoed)],
@@ -5837,8 +5851,10 @@ path_template = \"/r/{id}\"",
     /// `/api/resource/{id}` answered by `f(bearer of the request, id)`.
     fn idor_with(f: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static) -> Finding {
         let fx = spawn(move |r| {
-            let who = r.h("cookie").unwrap_or("");
-            let who = if who.contains("-b-") { "b" } else { "a" };
+            let Some(cookie) = r.h("cookie") else {
+                return reply(401, &[], "sign in");
+            };
+            let who = if cookie.contains("-b-") { "b" } else { "a" };
             let (status, body) = f(who, r.path.rsplit('/').next().unwrap_or(""));
             reply(status, &[], &body)
         });
@@ -5897,13 +5913,16 @@ path_template = \"/r/{id}\"",
             "{}",
             real.evidence
         );
-        assert_eq!(real.request.matches("GET ").count(), 3);
+        // Three with a credential and one without, only because B got A's resource.
+        assert_eq!(real.request.matches("GET ").count(), 4);
+        assert_eq!(real.request.matches("Cookie: ").count(), 3);
         // B is refused.
         let refused = idor_with(|who, id| match (who, id) {
             ("b", "42") => (403, "no".into()),
             _ => (200, format!("item {id}")),
         });
         assert!(refused.evidence.starts_with("OK"), "{}", refused.evidence);
+        assert_eq!(refused.request.matches("GET ").count(), 3);
         // The server ignores the id and hands every identity its own data.
         let own = idor_with(|who, _| (200, format!("data of {who}")));
         assert!(own.evidence.starts_with("OK"), "{}", own.evidence);
@@ -6073,5 +6092,23 @@ path_template = \"/r/{id}\"",
             let f = run_one(check, "GET", path, &fx, None);
             assert!(f.evidence.starts_with("OK"), "{check}: {:?}", f.status);
         }
+    }
+
+    #[test]
+    fn runner_idor_on_a_public_resource_is_not_run() {
+        // A public repository: B reads A's, and so does a request without any credential.
+        let fx = spawn(|r| reply(200, &[], &format!("repository {}", r.path)));
+        let f = run_one(
+            "idor_cross_identity",
+            "GET",
+            IDOR_LINE,
+            &fx,
+            Some(auth(None)),
+        );
+        let Status::NotRun(why) = &f.status else {
+            panic!("{:?}: {}", f.status, f.evidence)
+        };
+        assert!(why.contains("public"), "{why}");
+        assert_eq!(fx.hits(), 4);
     }
 }

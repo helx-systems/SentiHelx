@@ -43,6 +43,7 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 - `cors-reflected-credentials` also tries two lookalikes of the target's origin (`https://evil<host>` and `<origin>.evil.example`), so an `endsWith` or `startsWith` allowlist is found. When no preflight answers with CORS headers it reads a GET with a foreign `Origin`, and is `not_run` if that GET is not 2xx: with the default path `/api/*`, point `[target.paths]` at a real API route. Up to six requests instead of three.
 - A site that answers 401 or 500 to everything (an access wall on staging, a broken deploy) no longer gives `OK` or `VULNERABLE` verdicts: the CSP, CORS, cookie, header, exposed-file and `auth-bypass-admin` checks are `not_run`. A second page (`/` or a random path) has to answer the same status, so a protected path that alone answers 401 is still `OK`. It costs one GET, only when a check gets a 401 or 500.
 - A redirect to another origin (apex to www, http to https) is no longer an `OK`: `auth-bypass-admin`, `cors-reflected-credentials`, `cookies-flags` and `exposed-files` are `not_run` and ask for that origin in `targets.toml`, and `open-redirect-param` does not count a move of the same route. A local redirect to `/login` is still `OK`.
+- `idor-second-identity` is `not_run` for a public resource: before `VULNERABLE` it asks for it without a credential (a fourth GET, only then). The demo target's IDOR now requires a signed-in user.
 
 ## [0.5.0] - 2026-12-21
 

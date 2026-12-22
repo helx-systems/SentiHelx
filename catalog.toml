@@ -68,7 +68,7 @@ path_template = "/api/resource/{id}"
 check = "idor_cross_identity"
 criterion = "A reads its resource, B reads its own, then B asks for A's. A problem only if B gets the same 2xx body A gets and it differs from B's own. A 401, 403, 404, empty body or B's own data is not a problem. If a control read fails, both bodies match or B gets something else, the check did not run. Credentials are in redacted headers."
 fix = "Validate ownership or authorization of the requested resource against the authenticated user's identifier in the database query or service layer, never blindly trusting IDs from the URL."
-limits = "Tries one resource of each identity and compares the bodies byte by byte, so a timestamp or a token in the body leaves it without a verdict. A resource that is public looks like cross access, and other resource types are not tried."
+limits = "Tries one resource of each identity and compares the bodies byte by byte, so a timestamp or a token in the body leaves it without a verdict. A public resource (an anonymous request gets the same) is not judged, and other resource types are not tried."
 manual_check = "Sign in as identity B in a private window, open the same URL of A's resource, and check whether the page shows data that belongs only to A."
 reference = "https://cheatsheetseries.owasp.org/cheatsheets/Insecure_Direct_Object_Reference_Prevention_Cheat_Sheet.html"
 

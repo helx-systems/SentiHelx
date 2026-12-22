@@ -121,6 +121,12 @@ def make_handler(fixed: bool):
                     token == "demo_token_bob" and resource_id == "2"
                 )
 
+                if token not in ("demo_token_alice", "demo_token_bob"):
+                    self.send_response(401)
+                    self.end_headers()
+                    self.wfile.write(b'{"error": "Unauthorized"}')
+                    return
+
                 if fixed:
                     if is_authorized:
                         self.send_response(200)
@@ -132,7 +138,7 @@ def make_handler(fixed: bool):
                         self.end_headers()
                         self.wfile.write(b'{"error": "Forbidden"}')
                 else:
-                    # Vulnerable: any token reads any resource (IDOR)
+                    # Vulnerable: any signed-in user reads any resource (IDOR)
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.end_headers()
