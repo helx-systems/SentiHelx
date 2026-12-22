@@ -282,6 +282,7 @@ mod tests {
             manual_check: None,
             reference: None,
             authenticated: false,
+            issues: vec![],
         }
     }
 

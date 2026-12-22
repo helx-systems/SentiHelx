@@ -177,6 +177,7 @@ fn synthetic_finding(e: &Entry, order: usize) -> Finding {
         manual_check: None,
         reference: None,
         authenticated: false,
+        issues: vec![],
     }
 }
 
@@ -559,6 +560,7 @@ mod tests {
             manual_check: None,
             reference: None,
             authenticated: false,
+            issues: vec![],
         };
         let rows = [row("a"), row("a"), row("b"), row("no-criterion")];
         let crit = |ca: &str| {

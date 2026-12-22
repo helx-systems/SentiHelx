@@ -1764,7 +1764,12 @@ pub fn target_fingerprint(target: &Target) -> String {
     if let (Some(ca), Some(a)) = (&target.ca_file, canonical.as_array_mut()) {
         a.push(serde_json::json!({ "ca": ca.digest }));
     }
-    let digest = Sha256::digest(canonical.to_string().as_bytes());
+    hex12(canonical.to_string().as_bytes())
+}
+
+/// First 12 hex digits of the SHA-256 of `bytes`.
+pub(crate) fn hex12(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
     digest.iter().take(6).map(|b| format!("{b:02x}")).collect()
 }
 

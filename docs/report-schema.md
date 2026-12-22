@@ -91,9 +91,33 @@ A unit test in `src/report.rs` fixes the keys listed below. It fails if one is r
 | `manual_check` | string or null | One manual step to confirm the finding, from the catalog. |
 | `reference` | string or null | Link from the catalog. |
 | `cwe` | string or null | `CWE-<number>` from the catalog. |
+| `issues` | array of strings, only when `vulnerable` | One stable key per problem found, sorted and without duplicates. See [Issue keys](#issue-keys). Added in 0.6.0. |
 | `authenticated` | boolean, only when `true` | Present, and `true`, when a request of the check carried `[target.credential]`: the verdict is about what a logged-in client sees. Absent otherwise. |
 
 The report holds no raw request or response. `verdict`, `status_reason` and `rationale` can still contain text from the target: treat them as untrusted.
+
+### Issue keys
+
+`issues` names what is wrong inside a vulnerable check, so two runs can be compared problem by problem (`--baseline`). The keys are part of the contract: a key is never text from the target or a random value the scan sent, and renaming one would read as a new problem.
+
+| `test_id` | Keys |
+|---|---|
+| `headers-csp-script-unsafe` | `missing` (no CSP; all the others come with it), `unrestricted` (no directive governs one of the capabilities), `inline`, `inline-attr`, `eval`, `any-source` (`*`, `http:`, `https:`, `data:`, or nothing restricting script elements) |
+| `headers-csp-style-unsafe` | `unrestricted` (comes with `inline`), `inline` |
+| `cors-reflected-credentials` | `any-origin`, `null-origin`, `lookalike-prefix`, `lookalike-suffix`: one per origin that was seen reflected |
+| `auth-bypass-admin` | `reachable` |
+| `idor-second-identity` | `cross-read` |
+| `cookies-flags` | `no-httponly:<h>`, `no-secure:<h>` |
+| `cookies-samesite` | `none-insecure:<h>`, `invalid:<h>` |
+| `headers-security-basic` | `nosniff`, `referrer-policy`, `framing`, `hsts-missing` (no policy in force: absent, no valid `max-age`, or `max-age=0`; comes with `hsts-weak`), `hsts-weak`, `server-version`, `x-powered-by-version` |
+| `exposed-files` | The path of each exposed file, such as `/.env` or `/.git/HEAD` |
+| `methods-allow-dangerous` | `TRACE`, `TRACK`, `PUT`, `DELETE` |
+| `methods-trace-enabled` | `trace-echo` |
+| `open-redirect-param` | `next`, `redirect`, `return_to` |
+
+`<h>` is the first 12 hex digits of the SHA-256 of the cookie name as the report shows it; the verdict prints it next to the name (`'sid' [34b36454cab2]`). Names that are masked share the hash of `[REDACTED]`. It is an identifier, not a secret. A cookie with a random name (`ASPSESSIONID...`) gets a new key on every run.
+
+When a probe of `cors-reflected-credentials` or `open-redirect-param` fails after something was already found, the finding keeps it and the verdict ends with `; incomplete probes: ...`.
 
 ### baseline
 

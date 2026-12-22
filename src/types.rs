@@ -38,6 +38,9 @@ pub struct Finding {
     /// At least one request of the check carried `[target.credential]`: its verdict is about what a logged-in
     /// client sees, not the login wall.
     pub authenticated: bool,
+    /// Stable keys of each problem of a vulnerable check, sorted, without duplicates; empty otherwise. They are
+    /// the contract `--baseline` compares (docs/report-schema.md): never text from the target or a random value.
+    pub issues: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
