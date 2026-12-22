@@ -229,11 +229,11 @@ Intervals are Clopper-Pearson. With 20 cases they overlap almost entirely, so th
 
 | Check | Category | Severity | Flags |
 |---|---|---|---|
-| `headers-csp-script-unsafe` | headers | medium | No CSP, or `script-src` or `default-src` allows `'unsafe-inline'` or `'unsafe-eval'` |
-| `headers-csp-style-unsafe` | headers | low | `style-src` or `default-src` allows `'unsafe-inline'` |
-| `cors-reflected-credentials` | cors | high | A foreign or `null` origin is reflected together with `Access-Control-Allow-Credentials: true` |
-| `auth-bypass-admin` | auth | critical | `/admin` answers 2xx with different content than a random nonexistent path |
-| `idor-second-identity` | idor | critical | A second identity can read the first one's resource. Needs two identities in `targets.toml` |
+| `headers-csp-script-unsafe` | headers | medium | No CSP, or `script-src` or `default-src` allows `'unsafe-inline'` or `'unsafe-eval'`, or scripts may come from anywhere (`*`, `https:`, `data:`) |
+| `headers-csp-style-unsafe` | headers | low | `style-src` or `default-src` allows `'unsafe-inline'`, or the CSP has neither |
+| `cors-reflected-credentials` | cors | high | A foreign, `null` or lookalike origin is reflected together with `Access-Control-Allow-Credentials: true` |
+| `auth-bypass-admin` | auth | critical | `/admin` answers 2xx with different content than a random nonexistent path next to it |
+| `idor-second-identity` | idor | critical | A second identity gets the same body as the first on the first one's resource. Needs two identities in `targets.toml` |
 | `cookies-flags` | cookies | medium | A cookie without `HttpOnly`, or on https without `Secure` |
 | `cookies-samesite` | cookies | low | `SameSite=None` without `Secure` (on http too), or a `SameSite` value other than `Strict`, `Lax` or `None`. A cookie with no `SameSite` is listed, not flagged |
 | `headers-security-basic` | headers | low | Missing `nosniff`, `Referrer-Policy` or anti-framing; weak or missing HSTS on https; version numbers in `Server` or `X-Powered-By` |
@@ -244,14 +244,14 @@ Intervals are Clopper-Pearson. With 20 cases they overlap almost entirely, so th
 
 ## Known limits
 
-- Twelve low-impact checks: a few GET and OPTIONS requests each, one TRACE if you allow it, and up to six GETs to probe a redirect. No exploitation or fuzzing, and PUT, DELETE and PATCH are never sent, whatever `allowed_methods` says. They look at what the server sends back; they do not test your application logic. A clean run covers only what each check probes.
+- Twelve low-impact checks: a few GET and OPTIONS requests each (five CORS preflights, eleven paths and a baseline for exposed files), one TRACE if you allow it, and up to six GETs to probe a redirect: about 30 requests for a full scan. No exploitation or fuzzing, and PUT, DELETE and PATCH are never sent, whatever `allowed_methods` says. They look at what the server sends back; they do not test your application logic. A clean run covers only what each check probes.
 - Reports never hold a response body. They mask common secret shapes in headers and URLs, but not every one: an opaque token with no recognizable prefix or loose hex or base64 passes through. Read a report before you share it.
 - `cookies-flags` cannot judge `Secure` on an `http://` target and skips it (`cookies-samesite` does flag `SameSite=None` without `Secure` on http). It exempts `XSRF-TOKEN` and `csrftoken` from `HttpOnly`, and no other cookie.
-- `auth-bypass-admin` cannot tell a login page from an admin page. It flags any 2xx that differs from the random path, says when the body has a password field, and asks to verify by hand.
+- `auth-bypass-admin` cannot tell a login page from an admin page. It flags any 2xx that differs from the random path, says when the body has a password field, and asks to verify by hand. A page that JavaScript fills in from nothing is `not_run`.
 - CSP analysis is best effort. `Content-Security-Policy-Report-Only` and `style-src-attr` are not evaluated.
 - Redirects are never followed. The check evaluates the 3xx answer. The two CSP checks and the page headers of `headers-security-basic` (nosniff, Referrer-Policy, framing) are `not_run` on a 3xx, since a browser renders no page from it; HSTS and the version banner are still read. Point `[target.paths]` at the page the redirect lands on. `open-redirect-param` therefore does not see a redirect that follows a login by POST, and with no 3xx on `/login` (a single-page app, a WAF's 403, a 404) it is `not_run`, never `OK`. Set another path with `[target.paths]`.
 - `methods-trace-enabled` is `OK` only on a 405 or 501. A 403, a 404 or a 200 without the echo cannot tell whether TRACE is on, so it is `not_run`.
-- Each request times out after 5 seconds and reads at most 1 MiB of the body.
+- Each request is cut at about 5 seconds, body included (10 at worst), and reads at most 1 MiB of the body.
 - Several targets run one after another, never in parallel.
 - `--baseline` matches checks by id. A renamed check shows as new.
 - SARIF uploads to GitHub Code Scanning (checked in CI on every pull request), but an alert's location shows as `.`: Code Scanning has no place for a URL. See [SARIF](docs/report-schema.md#sarif).
