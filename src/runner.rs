@@ -864,13 +864,12 @@ impl<'a> Ctx<'a> {
                 })
                 .collect();
             let Some((name, _)) = governing.iter().flatten().next() else {
-                if script {
-                    return Ok(
-                        "VULNERABLE: the CSP does not restrict scripts (no script-src or default-src)"
-                            .into(),
-                    );
+                return Ok(if script {
+                    "VULNERABLE: the CSP does not restrict scripts (no script-src or default-src)"
+                } else {
+                    "VULNERABLE: the CSP does not restrict styles (no style-src-elem, style-src or default-src)"
                 }
-                continue;
+                .into());
             };
             if governing
                 .iter()
@@ -897,15 +896,6 @@ impl<'a> Ctx<'a> {
                     ));
                 }
             }
-        }
-        if !script
-            && !policies.iter().any(|p| {
-                CSP_STYLE_ELEM
-                    .iter()
-                    .any(|name| csp_directive(p, name).is_some())
-            })
-        {
-            return Ok("OK: the CSP has no style-src-elem, style-src or default-src, so it does not restrict styles; this check flags only a directive that allows 'unsafe-inline'".into());
         }
         let (own, kinds): (&str, &[&str]) = if script {
             ("script-src", &["'unsafe-inline'", "'unsafe-eval'"])
@@ -1009,6 +999,11 @@ impl<'a> Ctx<'a> {
             ));
         }
         let distinct = !baseline.is_2xx() || protected.body != baseline.body;
+        if protected.is_2xx() && distinct && is_script_shell(&protected.body) {
+            return Err(Stop::NotRun(
+                "the protected path answers an empty page that JavaScript fills in, which does not tell a login from an open panel: open it without a session, or point [target.paths] at the API route that serves its data".into(),
+            ));
+        }
         // A catch-all that changes on every request differs from any baseline: a second random path tells.
         if protected.is_2xx() && baseline.is_2xx() && distinct {
             let random = nonce();
@@ -1582,6 +1577,40 @@ fn has_password_field(body: &str) -> bool {
         .contains("type=password")
 }
 
+/// An HTML page with scripts and nothing else to read: no text, no field, no frame and no data for the script.
+fn is_script_shell(body: &str) -> bool {
+    let mut page = body.to_ascii_lowercase();
+    // shortcut: data is recognized by a quoted JSON key (inline, or in an attribute as Inertia does); a
+    // `{users:[..]}` literal is not, and gives not_run instead of a finding.
+    if !page.contains("<script")
+        || ["\":", "&quot;:", "<input", "<iframe", "<frame"]
+            .iter()
+            .any(|content| page.contains(content))
+    {
+        return false;
+    }
+    for (open, close) in [
+        ("<!--", "-->"),
+        ("<script", "</script>"),
+        ("<style", "</style>"),
+        ("<noscript", "</noscript>"),
+        ("<title", "</title>"),
+    ] {
+        while let Some(start) = page.find(open) {
+            let Some(len) = page[start..].find(close) else {
+                return false;
+            };
+            page.replace_range(start..start + len + close.len(), "");
+        }
+    }
+    page.split('<')
+        .enumerate()
+        .all(|(i, part)| match part.split_once('>') {
+            Some((_, text)) if i > 0 => text.trim().is_empty(),
+            _ => part.trim().is_empty(),
+        })
+}
+
 /// `cookie_flags` verdict over the `Set-Cookie` lines. `Secure` is only required on https;
 /// `HttpOnly` is not required of the `CSRF_COOKIES` cookies (exact name).
 fn cookie_verdict(lines: &[&str], https: bool) -> String {
@@ -2138,7 +2167,7 @@ mod tests {
             (true, false)
         );
         assert_eq!(
-            csp_pair(Some("script-src 'self' 'unsafe-eval'")),
+            csp_pair(Some("default-src 'self'; script-src 'self' 'unsafe-eval'")),
             (true, false)
         );
     }
@@ -2208,8 +2237,8 @@ mod tests {
     #[test]
     fn runner_csp_unsafe_default_src_without_own_directive() {
         assert_eq!(csp_pair(Some("default-src 'unsafe-inline'")), (true, true));
-        // without script-src or default-src scripts are not restricted; style is not a finding
-        assert_eq!(csp_pair(Some("frame-ancestors 'self'")), (true, false));
+        // without a directive of their own or default-src, neither scripts nor styles are restricted
+        assert_eq!(csp_pair(Some("frame-ancestors 'self'")), (true, true));
     }
 
     /// Like `csp_with`, but with one `Content-Security-Policy` header per policy.
@@ -6070,7 +6099,11 @@ path_template = \"/r/{id}\"",
         let n = Arc::new(AtomicUsize::new(0));
         let fx = spawn(move |_| {
             let nonce = n.fetch_add(1, Ordering::SeqCst);
-            reply(200, &[], &format!("<script nonce=\"{nonce}\"></script>"))
+            reply(
+                200,
+                &[],
+                &format!("<script nonce=\"{nonce}\"></script><h1>Home</h1>"),
+            )
         });
         let f = run_one(
             "auth_bypass_baseline",
@@ -6596,6 +6629,56 @@ path_template = \"/r/{id}\"",
     }
 
     #[test]
+    fn runner_auth_bypass_on_a_page_filled_in_by_javascript_is_not_run() {
+        let admin = |body: &'static str| {
+            let fx = spawn(move |r| {
+                if r.path == "/admin" {
+                    reply(200, &[], body)
+                } else {
+                    reply(404, &[], "nf")
+                }
+            });
+            run_one(
+                "auth_bypass_baseline",
+                "GET",
+                "path = \"/admin\"",
+                &fx,
+                None,
+            )
+        };
+        for shell in [
+            "<!DOCTYPE html><html><head><title>Admin</title><!-- a > b --><script type=\"module\" src=\"/a.js\"></script></head><body><div id=\"app\"></div></body></html>",
+            "<div id=root></div><NOSCRIPT>Enable JavaScript</NOSCRIPT><script>window.x = 1 < 2;</script>",
+        ] {
+            let f = admin(shell);
+            assert!(
+                matches!(&f.status, Status::NotRun(m) if m.contains("JavaScript")),
+                "{shell}: {:?} {}",
+                f.status,
+                f.evidence
+            );
+        }
+        for content in [
+            "<script src=a.js></script><h1>Users</h1>",
+            "<script src=a.js></script><input type=password>",
+            "<script src=a.js></script><iframe src=/panel></iframe>",
+            "<div id=app></div><script>window.data = {\"users\": [1]}</script>",
+            "<div id=app data-page=\"{&quot;users&quot;:[1]}\"></div><script src=a.js></script>",
+            "<div id=app></div><script>unclosed",
+            "<div id=app></div>",
+            "ok",
+        ] {
+            let f = admin(content);
+            assert!(
+                f.evidence.starts_with("VULNERABLE"),
+                "{content}: {:?} {}",
+                f.status,
+                f.evidence
+            );
+        }
+    }
+
+    #[test]
     fn runner_cookies_that_are_being_deleted_are_not_judged() {
         for line in [
             "flash=; Path=/",
@@ -6632,11 +6715,11 @@ path_template = \"/r/{id}\"",
     }
 
     #[test]
-    fn runner_csp_without_a_style_directive_says_styles_are_not_restricted() {
+    fn runner_csp_without_a_style_directive_is_vulnerable() {
         let f = csp_with(STYLE, Some("script-src 'self'"));
         assert_eq!(
             f.evidence,
-            "OK: the CSP has no style-src-elem, style-src or default-src, so it does not restrict styles; this check flags only a directive that allows 'unsafe-inline'"
+            "VULNERABLE: the CSP does not restrict styles (no style-src-elem, style-src or default-src)"
         );
         let f = csp_with(STYLE, Some("style-src 'self'"));
         assert!(f.evidence.contains("does not allow"), "{}", f.evidence);

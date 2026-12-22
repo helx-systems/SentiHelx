@@ -4,6 +4,33 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+### Upgrading from 0.5.1
+
+- Verdicts change in both directions, so a CI job that uses `--fail-on` can turn red or green without a change in your app. Read the entries below for the checks you gate on.
+- With the default path `/api/*`, `cors-reflected-credentials` is `not_run` on an app that answers no CORS headers there and has no such route. It used to say `OK` without having seen an API route.
+- A full scan sends about 30 requests instead of 25.
+
+### Fixed
+
+- `auth-bypass-admin` is `not_run`, not `VULNERABLE`, when two random paths answer differently (a single-page app with a nonce or a CSRF token in every page). It costs one more GET, only when the protected path and the baseline are both 2xx.
+- `idor-second-identity` reads two controls first (each identity its own resource) and reports `VULNERABLE` only when identity B gets exactly what A gets, and not what B gets for itself. An error answered with 200, a server that ignores the id or a single-page app is no longer a finding, and a dead credential or a wrong path is `not_run` instead of `OK`. It sends three GETs instead of one. Identity A's `expires_at` now counts too.
+- `cors-reflected-credentials` also tries two lookalikes of the target's origin (`https://evil<host>` and `<origin>.evil.example`), so an `endsWith` or `startsWith` allowlist is found. When no preflight answers with CORS headers it reads a GET with a foreign `Origin`, and is `not_run` if that GET is not 2xx: with the default path `/api/*`, point `[target.paths]` at a real API route. Up to six requests instead of three.
+- A site that answers 401 or 500 to everything (an access wall on staging, a broken deploy) no longer gives `OK` or `VULNERABLE` verdicts: the CSP, CORS, cookie, header, exposed-file and `auth-bypass-admin` checks are `not_run`. A second page (`/` or a random path) has to answer the same status, so a protected path that alone answers 401 is still `OK`. It costs one GET, only when a check gets a 401 or 500.
+- A redirect to another origin (apex to www, http to https) is no longer an `OK`: `auth-bypass-admin`, `cors-reflected-credentials`, `cookies-flags` and `exposed-files` are `not_run` and ask for that origin in `targets.toml`, and `open-redirect-param` does not count a move of the same route. A local redirect to `/login` is still `OK`.
+- `idor-second-identity` is `not_run` for a public resource: before `VULNERABLE` it asks for it without a credential (a fourth GET, only then). The demo target's IDOR now requires a signed-in user.
+- `auth-bypass-admin` is `not_run` when the path redirects to itself with a trailing slash (`/admin` to `/admin/`), where an open panel was reported as `OK`; set that path in `[target.paths]`.
+- `exposed-files` no longer takes an HTML page whose attributes sit one per line for an exposed `.env`.
+- `open-redirect-param` no longer counts a redirect that only moves the route and passes the parameter on (`/login` to `/login/?next=...` or `/es/login?next=...`) as proof of `OK`; point `[target.paths]` at the page it lands on.
+- A response that drips is cut after the 5-second request limit, which was only applied to each read: the check is `timed_out` instead of waiting for it, or reading a cut body as `OK`. `exposed-files` still judges the start of a large or slow file that did arrive.
+- `exposed-files` goes on with the other paths when one gets no answer (a server that never answers `/.env`, or closes the connection on `/.git/`), for up to six request timeouts. It is `VULNERABLE` if another is exposed; if not, `timed_out` or `degraded` naming the unanswered paths, never `OK`. A 429 or a gateway error still stops it.
+- `auth-bypass-admin` compares with a random path next to the protected one (`/app/sentihelx-...` for `/app/admin`), so a single-page app mounted below a prefix is no longer reported as an open panel.
+- `headers-csp-script-unsafe` is `VULNERABLE` when script elements may come from anywhere (`*`, `http:`, `https:`, `data:`) and `'strict-dynamic'` does not override it.
+- `auth-bypass-admin` is `not_run`, not `VULNERABLE`, when the protected path answers 204 with no body.
+- `cookies-flags` and `cookies-samesite` skip a `Set-Cookie` that removes a cookie (empty value, `Max-Age=0` or an `Expires` in a past year).
+- `exposed-files` recognizes a `.env` or `openapi.json` that starts with a byte order mark.
+- `headers-csp-style-unsafe` is `VULNERABLE` when the CSP has no `style-src-elem`, `style-src` or `default-src`: that restricts styles less than the `'unsafe-inline'` it already flagged. Without any CSP it is still `ok`, covered by `headers-csp-script-unsafe`.
+- `auth-bypass-admin` is `not_run`, not `VULNERABLE`, when the page is an empty shell that JavaScript fills in (PocketBase's `/_/`): it has scripts and no text, field, frame or data, so it does not tell a login from an open panel.
+
 ## [0.5.1] - 2026-12-21
 
 ### Upgrading from 0.5.0
@@ -46,24 +73,6 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 - A `--fail-on` threshold that no selected, enabled check can reach (for example `--only headers --fail-on high`) now exits 1 before any request, naming the highest severity of the selection. Before, it always exited 0.
 - A closed stderr no longer crashes a scan (exit 101, no report). Progress and warnings are dropped, the report is written and the exit code is the gate's.
 - The description of the MCP `scan` tool no longer says that `list_checks` returns the omitted catalog text; only `detail: "full"` does.
-
-- `auth-bypass-admin` is `not_run`, not `VULNERABLE`, when two random paths answer differently (a single-page app with a nonce or a CSRF token in every page). It costs one more GET, only when the protected path and the baseline are both 2xx.
-- `idor-second-identity` reads two controls first (each identity its own resource) and reports `VULNERABLE` only when identity B gets exactly what A gets, and not what B gets for itself. An error answered with 200, a server that ignores the id or a single-page app is no longer a finding, and a dead credential or a wrong path is `not_run` instead of `OK`. It sends three GETs instead of one. Identity A's `expires_at` now counts too.
-- `cors-reflected-credentials` also tries two lookalikes of the target's origin (`https://evil<host>` and `<origin>.evil.example`), so an `endsWith` or `startsWith` allowlist is found. When no preflight answers with CORS headers it reads a GET with a foreign `Origin`, and is `not_run` if that GET is not 2xx: with the default path `/api/*`, point `[target.paths]` at a real API route. Up to six requests instead of three.
-- A site that answers 401 or 500 to everything (an access wall on staging, a broken deploy) no longer gives `OK` or `VULNERABLE` verdicts: the CSP, CORS, cookie, header, exposed-file and `auth-bypass-admin` checks are `not_run`. A second page (`/` or a random path) has to answer the same status, so a protected path that alone answers 401 is still `OK`. It costs one GET, only when a check gets a 401 or 500.
-- A redirect to another origin (apex to www, http to https) is no longer an `OK`: `auth-bypass-admin`, `cors-reflected-credentials`, `cookies-flags` and `exposed-files` are `not_run` and ask for that origin in `targets.toml`, and `open-redirect-param` does not count a move of the same route. A local redirect to `/login` is still `OK`.
-- `idor-second-identity` is `not_run` for a public resource: before `VULNERABLE` it asks for it without a credential (a fourth GET, only then). The demo target's IDOR now requires a signed-in user.
-- `auth-bypass-admin` is `not_run` when the path redirects to itself with a trailing slash (`/admin` to `/admin/`), where an open panel was reported as `OK`; set that path in `[target.paths]`.
-- `exposed-files` no longer takes an HTML page whose attributes sit one per line for an exposed `.env`.
-- `open-redirect-param` no longer counts a redirect that only moves the route and passes the parameter on (`/login` to `/login/?next=...` or `/es/login?next=...`) as proof of `OK`; point `[target.paths]` at the page it lands on.
-- A response that drips is cut after the 5-second request limit, which was only applied to each read: the check is `timed_out` instead of waiting for it, or reading a cut body as `OK`. `exposed-files` still judges the start of a large or slow file that did arrive.
-- `exposed-files` goes on with the other paths when one gets no answer (a server that never answers `/.env`, or closes the connection on `/.git/`), for up to six request timeouts. It is `VULNERABLE` if another is exposed; if not, `timed_out` or `degraded` naming the unanswered paths, never `OK`. A 429 or a gateway error still stops it.
-- `auth-bypass-admin` compares with a random path next to the protected one (`/app/sentihelx-...` for `/app/admin`), so a single-page app mounted below a prefix is no longer reported as an open panel.
-- `headers-csp-script-unsafe` is `VULNERABLE` when script elements may come from anywhere (`*`, `http:`, `https:`, `data:`) and `'strict-dynamic'` does not override it.
-- `auth-bypass-admin` is `not_run`, not `VULNERABLE`, when the protected path answers 204 with no body.
-- `cookies-flags` and `cookies-samesite` skip a `Set-Cookie` that removes a cookie (empty value, `Max-Age=0` or an `Expires` in a past year).
-- `exposed-files` recognizes a `.env` or `openapi.json` that starts with a byte order mark.
-- `headers-csp-style-unsafe` no longer says a CSP "does not allow 'unsafe-inline'" when no directive restricts styles at all; the outcome is still `ok`.
 
 ## [0.5.0] - 2026-12-21
 
