@@ -177,6 +177,14 @@ enum Format {
 }
 
 impl Format {
+    fn name(self) -> &'static str {
+        match self {
+            Format::Md => "md",
+            Format::Json => "json",
+            Format::Sarif => "sarif",
+        }
+    }
+
     fn default_report(self) -> &'static str {
         match self {
             Format::Md => "sentihelx-report.md",
@@ -226,9 +234,9 @@ struct ScanArgs {
     /// Defaults to `sentihelx-report.md`, `sentihelx-report.json` or `sentihelx-report.sarif` depending on --format (or env SENTIHELX_REPORT, or [paths]); `-` writes the report to stdout and creates no file
     #[arg(long)]
     report: Option<PathBuf>,
-    /// Report format: md (humans), json or sarif 2.1.0 (CI)
-    #[arg(long, value_enum, default_value = "md")]
-    format: Format,
+    /// Report format: md (humans), json or sarif 2.1.0 (CI). Several, comma-separated, write one file each under the default names (no --report)
+    #[arg(long, value_enum, value_delimiter = ',', default_value = "md")]
+    format: Vec<Format>,
     /// Compare with a previous JSON report (sentihelx.report/1) of the same target
     #[arg(long)]
     baseline: Option<PathBuf>,
@@ -397,7 +405,8 @@ fn main() -> ExitCode {
 struct Planned<'a> {
     target: &'a Target,
     prepared: scan::Prepared,
-    report_path: PathBuf,
+    /// One per `--format`, in the order given.
+    reports: Vec<(Format, PathBuf)>,
 }
 
 /// The allowlist as a scan uses it: the environment it may read and the directory `ca_file` is relative to.
@@ -429,13 +438,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         && args.targets.is_none()
         && env_var("SENTIHELX_TARGETS").is_none_or(|v| v.is_empty())
         && file.paths.as_ref().is_some_and(|p| p.targets.is_some());
-    let report_path = settings::resolve_report(
-        args.report.as_deref(),
-        &env_var,
-        &file,
-        args.format.default_report(),
-    )
-    .map_err(config_err)?;
+    let bases = report_bases(args, &file)?;
     // Read here so that a refused or broken catalog stops the run before `offer_to_add` writes anything.
     let catalog = read_catalog(&args.catalog, &file)?;
     let mut targets = match std::fs::read_to_string(&targets_path) {
@@ -469,7 +472,8 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     };
     let n = urls.len();
     if n > 1 {
-        check_batch(args, &report_path)?;
+        // `-` only gets here with one format.
+        check_batch(args, &bases[0].1)?;
     } else if let Err(e) = scan::authorize(&targets, &urls[0]) {
         if matches!(e, scan::AuthError::Ambiguous { .. }) {
             return Err(CliError::new(EXIT_CONFIG, e.to_string()));
@@ -516,7 +520,11 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     if n > 1 {
         reject_repeated_entries(&selected)?;
     }
-    let report_paths = report_paths(&report_path, &selected)?;
+    // Per format, the path of each target.
+    let by_format = bases
+        .iter()
+        .map(|(format, base)| Ok((*format, report_paths(base, &selected)?)))
+        .collect::<Result<Vec<_>, CliError>>()?;
 
     // The baseline (one target only, see `check_batch`) is read and validated in full before resolving DNS or
     // sending anything (and before writing the report, which may be the same file).
@@ -533,7 +541,9 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         .map_err(|e: baseline::BaselineError| config_err(e))?;
     if args.fail_on.is_some() {
         if let Some(path) = args.baseline.as_deref() {
-            reject_report_over_baseline(&report_paths[0], path)?;
+            for (_, paths) in &by_format {
+                reject_report_over_baseline(&paths[0], path)?;
+            }
         }
     }
 
@@ -549,8 +559,8 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     // Every target is prepared (credential freshness, path overrides, DNS pin) before the first request.
     let planned = selected
         .iter()
-        .zip(report_paths)
-        .map(|(&target, report_path)| {
+        .enumerate()
+        .map(|(i, &target)| {
             let mut prepared = scan::prepare(&catalog, target, &filter).map_err(|e| {
                 let msg = match e {
                     scan::ScanError::PathOverrides(e) => {
@@ -569,7 +579,10 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
             Ok(Planned {
                 target,
                 prepared,
-                report_path,
+                reports: by_format
+                    .iter()
+                    .map(|(format, paths)| (*format, paths[i].clone()))
+                    .collect(),
             })
         })
         .collect::<Result<Vec<_>, CliError>>()?;
@@ -608,6 +621,40 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         return run_target(args, backend.as_ref(), &planned[0], baseline.as_ref());
     }
     run_batch(args, backend.as_ref(), &planned)
+}
+
+/// The report file of each format before the per-target suffix. One format keeps `--report`, the environment
+/// and `[paths]`; with several, one path cannot name them all, so each takes its default name.
+fn report_bases(
+    args: &ScanArgs,
+    file: &settings::FileConfig,
+) -> Result<Vec<(Format, PathBuf)>, CliError> {
+    let resolve = |default: &str| {
+        settings::resolve_report(args.report.as_deref(), &env_var, file, default)
+            .map_err(config_err)
+    };
+    if let [format] = args.format[..] {
+        return Ok(vec![(format, resolve(format.default_report())?)]);
+    }
+    for (i, format) in args.format.iter().enumerate() {
+        if args.format[..i].contains(format) {
+            return Err(config_err(format!(
+                "--format names {} twice. Fix: list each format once",
+                format.name()
+            )));
+        }
+    }
+    // With no default, anything resolved was chosen by the operator or a file.
+    if args.report.is_some() || !resolve("")?.as_os_str().is_empty() {
+        return Err(config_err(
+            "--format with several formats writes one file per format, under its default name. Fix: drop --report (also SENTIHELX_REPORT and [paths].report), or ask for one format",
+        ));
+    }
+    Ok(args
+        .format
+        .iter()
+        .map(|&f| (f, PathBuf::from(f.default_report())))
+        .collect())
 }
 
 /// A gate that rewrites its own baseline turns this run's findings into `persisting` ones for the next.
@@ -802,7 +849,12 @@ fn run_batch(
                 } else {
                     format!(": {}", strip_ansi(why))
                 };
-                eprintln!("  {url}  {}  exit {code}{why}", p.report_path.display());
+                let files: Vec<String> = p
+                    .reports
+                    .iter()
+                    .map(|(_, path)| path.display().to_string())
+                    .collect();
+                eprintln!("  {url}  {}  exit {code}{why}", files.join(", "));
             }
             Some((code, why)) => eprintln!("  {url}  no report  exit {code}: {}", strip_ansi(why)),
             None => eprintln!("  {url}  not run"),
@@ -835,7 +887,7 @@ fn run_target(
     let Planned {
         target,
         prepared,
-        report_path,
+        reports,
     } = planned;
     let fingerprint = config::target_fingerprint(target);
     let catalog = &prepared.catalog;
@@ -882,48 +934,48 @@ fn run_target(
     }
 
     let cwes = catalog.cwes();
-    let writer = AtomicFileWriter {
-        path: report_path.clone(),
-    };
     // `--report -` (also via env or [paths]): the report goes to stdout and no file is created.
-    let to_stdout = report_path.as_path() == Path::new("-");
-    triage::publish(
-        &findings,
-        &outcome.verdicts,
-        || match args.format {
-            Format::Md => {
-                let mut md = render_report_with(&findings, &outcome.verdicts, &now, &cwes);
-                if let Some(c) = &comparison {
-                    md.push_str(&render_comparison(c));
+    let to_stdout = |path: &Path| path == Path::new("-");
+    for (format, path) in reports {
+        let writer = AtomicFileWriter { path: path.clone() };
+        triage::publish(
+            &findings,
+            &outcome.verdicts,
+            || match format {
+                Format::Md => {
+                    let mut md = render_report_with(&findings, &outcome.verdicts, &now, &cwes);
+                    if let Some(c) = &comparison {
+                        md.push_str(&render_comparison(c));
+                    }
+                    md
                 }
-                md
-            }
-            Format::Json => render_json_with(
-                &findings,
-                &outcome.verdicts,
-                &target.scan_url(),
-                &fingerprint,
-                &now,
-                &cwes,
-                comparison.as_ref(),
-            ),
-            Format::Sarif => render_sarif_with(
-                &findings,
-                &outcome.verdicts,
-                &target.scan_url(),
-                &cwes,
-                comparison.as_ref(),
-            ),
-        },
-        &|content| {
-            if to_stdout {
-                write_stdout(content)
-            } else {
-                writer.write_report(content)
-            }
-        },
-    )
-    .map_err(|e| CliError::new(e.exit_code() as u8, e))?;
+                Format::Json => render_json_with(
+                    &findings,
+                    &outcome.verdicts,
+                    &target.scan_url(),
+                    &fingerprint,
+                    &now,
+                    &cwes,
+                    comparison.as_ref(),
+                ),
+                Format::Sarif => render_sarif_with(
+                    &findings,
+                    &outcome.verdicts,
+                    &target.scan_url(),
+                    &cwes,
+                    comparison.as_ref(),
+                ),
+            },
+            &|content| {
+                if to_stdout(path) {
+                    write_stdout(content)
+                } else {
+                    writer.write_report(content)
+                }
+            },
+        )
+        .map_err(|e| CliError::new(e.exit_code() as u8, e))?;
+    }
 
     if backend.is_none() {
         eprintln!(
@@ -940,10 +992,12 @@ fn run_target(
     if let Some(c) = &comparison {
         eprintln!("{}", c.summary());
     }
-    if to_stdout {
-        eprintln!("Report: written to stdout");
-    } else {
-        eprintln!("Report: {}", report_path.display());
+    for (_, path) in reports {
+        if to_stdout(path) {
+            eprintln!("Report: written to stdout");
+        } else {
+            eprintln!("Report: {}", path.display());
+        }
     }
 
     if let Some(threshold) = args.fail_on {

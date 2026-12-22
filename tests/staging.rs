@@ -531,3 +531,159 @@ fn timeout_outside_1_to_60_is_refused_before_any_request() {
     }
     assert_eq!(server.hits.load(Ordering::SeqCst), 0);
 }
+
+// ---- --format with several formats
+
+#[test]
+fn several_formats_write_one_report_each_from_a_single_scan() {
+    let server = ok_server();
+    let url = url_of(&server);
+    let dir = project(&url, "");
+    let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+    let single = run(
+        dir.path(),
+        &["scan", &url, "--yes", "--only", "headers"],
+        &[],
+    );
+    assert_eq!(single.status.code(), Some(0), "{}", stderr(&single));
+    let requests = server.hits.swap(0, Ordering::SeqCst);
+
+    let out = run(
+        dir.path(),
+        &[
+            "scan",
+            &url,
+            "--yes",
+            "--only",
+            "headers",
+            "--format",
+            "json,sarif,md",
+        ],
+        &[],
+    );
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert_eq!(
+        server.hits.load(Ordering::SeqCst),
+        requests,
+        "one scan only"
+    );
+    let json: serde_json::Value = serde_json::from_str(&read("sentihelx-report.json")).unwrap();
+    assert_eq!(json["schema"], "sentihelx.report/1");
+    let sarif: serde_json::Value = serde_json::from_str(&read("sentihelx-report.sarif")).unwrap();
+    assert_eq!(sarif["version"], "2.1.0");
+    assert!(read("sentihelx-report.md").starts_with('#'));
+    for name in ["json", "sarif", "md"] {
+        assert!(
+            err.contains(&format!("Report: sentihelx-report.{name}")),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn several_formats_and_several_targets_name_each_report_by_format_and_target() {
+    let (a, b) = (ok_server(), ok_server());
+    let dir = project(&url_of(&a), "");
+    let mut targets = std::fs::read_to_string(dir.path().join("targets.toml")).unwrap();
+    targets.push_str(&format!(
+        "[[target]]\nurl = \"{}\"\nowner = true\nallow_private = true\nallowed_methods = [\"GET\"]\n",
+        url_of(&b)
+    ));
+    std::fs::write(dir.path().join("targets.toml"), targets).unwrap();
+    let out = run(
+        dir.path(),
+        &[
+            "scan",
+            "--all",
+            "--yes",
+            "--only",
+            "headers",
+            "--format",
+            "json,sarif",
+        ],
+        &[],
+    );
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    for port in [a.port, b.port] {
+        for ext in ["json", "sarif"] {
+            let name = format!("sentihelx-report-127.0.0.1-{port}.{ext}");
+            assert!(dir.path().join(&name).is_file(), "{name}: {err}");
+        }
+    }
+}
+
+#[test]
+fn several_formats_refuse_a_single_report_path_and_repeats_before_any_request() {
+    let server = ok_server();
+    let url = url_of(&server);
+    let dir = project(&url, "");
+    std::fs::write(
+        dir.path().join("paths.toml"),
+        "[paths]\nreport = \"out.json\"\n",
+    )
+    .unwrap();
+    let base = ["scan", url.as_str(), "--yes", "--format", "json,sarif"];
+    let path_message = "--format with several formats writes one file per format";
+    let cases: [(&[&str], &[(&str, &OsStr)], i32, &str); 5] = [
+        (&["--report", "out.json"], &[], 1, path_message),
+        (&["--report", "-"], &[], 1, path_message),
+        (
+            &[],
+            &[("SENTIHELX_REPORT", "out.json".as_ref())],
+            1,
+            path_message,
+        ),
+        (&["--config", "paths.toml"], &[], 1, path_message),
+        (&["--format", "json"], &[], 1, "--format names json twice"),
+    ];
+    for (extra, envs, code, message) in cases {
+        let mut args = base.to_vec();
+        args.extend(extra);
+        let out = run(dir.path(), &args, envs);
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(code), "{extra:?}: {err}");
+        assert!(err.contains(message), "{extra:?}: {err}");
+    }
+    assert_eq!(server.hits.load(Ordering::SeqCst), 0);
+    assert!(!dir.path().join("out.json").exists());
+}
+
+#[test]
+fn the_gate_refuses_to_overwrite_its_baseline_with_any_of_the_formats() {
+    let server = ok_server();
+    let url = url_of(&server);
+    let dir = project(&url, "");
+    let first = run(
+        dir.path(),
+        &[
+            "scan", &url, "--yes", "--only", "headers", "--format", "json",
+        ],
+        &[],
+    );
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    server.hits.store(0, Ordering::SeqCst);
+    // The default JSON name is the baseline here, and it is the second format.
+    let out = run(
+        dir.path(),
+        &[
+            "scan",
+            &url,
+            "--yes",
+            "--only",
+            "headers",
+            "--format",
+            "sarif,json",
+            "--baseline",
+            "sentihelx-report.json",
+            "--fail-on",
+            "low",
+        ],
+        &[],
+    );
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("would overwrite the baseline"), "{err}");
+    assert_eq!(server.hits.load(Ordering::SeqCst), 0);
+}

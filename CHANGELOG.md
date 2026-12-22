@@ -9,6 +9,7 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 - `value_env` in `[target.credential]` and in the `[target.auth]` identities reads the credential from an environment variable, so `targets.toml` can be committed without secrets. It only accepts names that start with `SENTIHELX_CRED_`, and the plan says which variable is sent to which URL. It works in `scan` and `mcp`.
 - `ca_file` per target: a PEM bundle of certificate authorities added to the built-in roots, for that target only, so a staging signed by an internal CA can be scanned. Verification stays on. The certificates are part of the fingerprint.
 - `scan --timeout <seconds>` (1 to 60, default 5) sets how long each request waits, for a staging that answers slowly.
+- `scan --format json,sarif` writes several report formats from one scan, one file each under the default names; `--report` is for a single format.
 
 ### Upgrading from 0.5.0
 
