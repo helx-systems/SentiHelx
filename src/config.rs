@@ -487,6 +487,11 @@ fn mask_quoted_values(msg: &str) -> String {
     if msg.starts_with("unknown field") {
         return msg.to_string();
     }
+    // The value may hold a backtick, which serde does not escape: the schema list starts at the last match.
+    if let Some(rest) = msg.strip_prefix("unknown variant `") {
+        let expected = rest.rfind("`, expected ").map_or("", |i| &rest[i..]);
+        return format!("unknown variant `***{expected}");
+    }
     let mut out = String::with_capacity(msg.len());
     let mut open: Option<char> = None;
     let mut chars = msg.char_indices();
@@ -557,6 +562,26 @@ mod toml_err_tests {
                 panic!("must not load: {value}")
             };
             assert!(!e.to_string().contains("FAKEVALUE"), "{e}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_variant_with_a_backtick_is_masked_whole() {
+        // serde does not escape a backtick inside the value it quotes with backticks.
+        for value in [
+            "x`FAKEVALUE",
+            "x`, expected FAKEVALUE",
+            "x`, expected `FAKEVALUE",
+        ] {
+            let src = format!(
+                "[[target]]\nurl = \"https://example.com\"\nowner = true\nallowed_methods = [\"GET\"]\n[target.credential]\ntype = \"{value}\"\nvalue = \"v\"\n"
+            );
+            let Err(e) = load_targets(&src) else {
+                panic!("must not load: {value}")
+            };
+            let e = e.to_string();
+            assert!(!e.contains("FAKEVALUE"), "{e}");
+            assert!(e.contains("expected one of `bearer`"), "{e}");
         }
     }
 
