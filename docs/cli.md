@@ -15,7 +15,8 @@ SentiHelx sends requests only to URLs listed in `targets.toml` with `owner = tru
 
 ```
 sentihelx scan <url>... [--profile quick|full | --only <categories>] [--dry-run] [--yes]
-                        [--format md|json|sarif] [--report <path>] [--baseline <file>]
+                        [--format md|json|sarif[,...]] [--report <path>] [--baseline <file>]
+                        [--timeout <seconds>]
                         [--llm <preset>] [--fail-on <severity>]
 sentihelx scan --all    [same flags except --baseline]
 ```
@@ -41,11 +42,25 @@ Plan, progress and the summary go to stderr. The only things written to stdout a
 | `--only <a,b>` | Run only these categories, comma-separated. Valid names: `auth`, `cookies`, `cors`, `exposure`, `headers`, `idor`, `methods`, `redirect`. An unknown name exits 1 and lists the valid ones. |
 | `--dry-run` | Print the plan and exit 0 without sending a request. |
 | `--yes` | Skip the confirmation before the requests. It never adds a target to `targets.toml`. |
-| `--format md\|json\|sarif` | Report format. Default `md`. |
+| `--format md\|json\|sarif` | Report format. Default `md`. Several, comma-separated, write one report each: see [Several formats](#several-formats). |
 | `--report <path>` | Where to write the report. Default `sentihelx-report.md`, `sentihelx-report.json` or `sentihelx-report.sarif`, by format. `-` writes the report to stdout and creates no file. An existing file is replaced. |
+| `--timeout <seconds>` | How long each request waits for the target, a whole number from 1 to 60. Default 5. A check whose request runs out is `timed_out`, which with `--fail-on` exits 5 at or above the threshold. Raise it for a staging that starts cold or sits behind a VPN. |
 | `--baseline <file>` | Compare this run with an earlier `--format json` report of the same target. See [Baseline](#baseline). |
 | `--llm <preset>` | Label findings with an LLM: `claude` or `ollama:<model>`. See [LLM triage](#llm-triage). |
 | `--fail-on <severity>` | Exit 4 or 5 when findings reach `low`, `medium`, `high` or `critical`. See [Failing a CI job](#failing-a-ci-job). |
+
+### Several formats
+
+`--format json,sarif` scans once and writes one report per format, so a CI job can upload the SARIF and keep the JSON for the baseline without scanning twice:
+
+```bash
+sentihelx scan https://staging.example.com --yes --format json,sarif
+# writes sentihelx-report.json and sentihelx-report.sarif
+```
+
+- Each file takes the default name of its format, in the current directory. One path cannot name several files, so `--report` (including `-`), `SENTIHELX_REPORT` and `[paths].report` exit 1 with more than one format. Listing a format twice also exits 1. All of this happens before any request.
+- With [several targets](#several-targets), each file gets the target's slug: `sentihelx-report-<slug>.json`, `sentihelx-report-<slug>.sarif`.
+- With `--baseline` and `--fail-on`, none of the files may be the baseline: keep it under another name, such as `sentihelx-baseline.json`.
 
 ### Several targets
 
@@ -126,6 +141,8 @@ sentihelx scan https://staging.example.com --yes --format json --report sentihel
 
 With `--fail-on`, `--report` cannot be the baseline file: the run exits 1 before sending any request. Without `--fail-on` it is allowed, to refresh the baseline.
 
+Complete GitHub Actions and GitLab CI workflows are in [ci.md](ci.md).
+
 The baseline decides what the gate lets through, so review a change to it like a change to code: a pull request that edits it can hide a finding. Regenerate it after you fix or accept findings.
 
 ### Baseline
@@ -164,7 +181,7 @@ The evidence comes from the target, so treat it as untrusted text. Backends:
 | Backend | How | Notes |
 |---|---|---|
 | Preset | `--llm claude` runs `claude -p --tools ""`. `--llm ollama:<model>` runs `ollama run <model>`. | Text-only, no tools. The model name accepts `A-Z a-z 0-9 . _ : / -` and cannot start with `-`. |
-| Command | `--llm-cmd "<command>"` | Your command may have tools, so SentiHelx prints a warning. Use it only for CLIs you have set to text-only mode. The command runs without `SENTIHELX_LLM_KEY` in its environment. On Windows a bare name is looked up on `PATH`, not in the current directory. |
+| Command | `--llm-cmd "<command>"` | Your command may have tools, so SentiHelx prints a warning. Use it only for CLIs you have set to text-only mode. The command runs without `SENTIHELX_LLM_KEY` or any `SENTIHELX_CRED_*` in its environment. On Windows a bare name is looked up on `PATH`, not in the current directory. |
 | HTTP | `--llm-url <url> --llm-model <name>` | OpenAI-compatible chat completions. Put an optional key in `SENTIHELX_LLM_KEY`; it goes out as a Bearer token. With a key, `http://` is accepted only for `127.0.0.1`, `::1` and `localhost`. |
 
 `--llm claude` sends the evidence to Claude through the Claude Code CLI. `--llm ollama:<model>` stays on your machine if Ollama does.
@@ -261,7 +278,7 @@ report = "sentihelx-report.md"
 
 ## targets.toml
 
-The allowlist. SentiHelx never sends a request to a URL that is not here. Keep the file out of version control: it can hold credentials.
+The allowlist. SentiHelx never sends a request to a URL that is not here. A file with a literal `value` holds credentials: keep it out of version control. With [`value_env`](#credentials-from-the-environment) it holds none and can be committed.
 
 ```toml
 [[target]]
@@ -325,7 +342,7 @@ expires_at = "2099-12-31T00:00:00Z"   # optional, RFC 3339
 |---|---|
 | `type` | `bearer` (sent as `Authorization: Bearer <value>`), `cookie` (`value` is the `Cookie` header, such as `sid=abc; theme=dark`) or `header` (sent as `<name>: <value>`). |
 | `name` | Required with `header`, forbidden with the other two types. An HTTP header name. These are rejected because the HTTP layer or the checks set them: `Cookie` (use `type = "cookie"`), `Host`, `Origin`, `Content-Length`, `Transfer-Encoding`, `Connection`, `TE`, `Upgrade`, `Expect`, `Keep-Alive`, `Trailer`, `Proxy-Authorization`, `Accept-Encoding` and any `Access-Control-*`. `Authorization` is allowed, for Basic and other schemes. |
-| `value` | 8 to 4096 printable ASCII characters. |
+| `value` or `value_env` | The credential, 8 to 4096 printable ASCII characters with no space at either end. Set exactly one: `value` writes it in the file, `value_env` names the environment variable it is read from. See [Credentials from the environment](#credentials-from-the-environment). |
 | `expires_at` | Optional, RFC 3339. |
 
 A bad value, a wrong `name` or an unknown key aborts the load with exit 1. No message repeats the `value` or the `name`.
@@ -343,7 +360,38 @@ Things to know:
 - Redirects are never followed, so the credential never leaves the target's origin. For the same reason a rejected credential that the target answers with a 302 to `/login` shows only the note `redirect 302 not followed`: use a target that answers 401.
 - `[target.paths]` overrides are not checked for logout URLs. An override that points a check at `/logout` logs the session out. A session that dies mid-scan shows as `degraded`. Use a test account.
 - A baseline taken without the credential compared with a run that has it can show checks as `fixed`, because the first run read the login page. The fingerprint warning is the only signal: take a new baseline.
-- Not supported: a scripted login, token refresh, MFA, or passing the credential on the command line. The value lives in `targets.toml`, which stays out of version control.
+- Not supported: a scripted login, token refresh, MFA, or passing the credential on the command line. A `targets.toml` with a literal `value` stays out of version control.
+
+### Credentials from the environment
+
+`value_env` replaces `value` in `[target.credential]`, `[target.auth.identity_a]` and `[target.auth.identity_b]`:
+
+```toml
+[target.credential]
+type = "bearer"
+value_env = "SENTIHELX_CRED_STAGING"
+```
+
+- The variable is read when `targets.toml` is loaded, by `scan` and by `mcp` (from the environment the MCP client gives the server). Every entry of the file is resolved, not only the one being scanned: if a variable is not set, is empty or is not valid UTF-8, the command exits 1 before sending anything and names the variable. `init` reads none.
+- The value gets the same validation and masking as `value`, and the fingerprint does not change between the two.
+- The name must be `SENTIHELX_CRED_` followed by `A-Z`, `0-9` or `_`. `targets.toml` decides both the variable and the server that receives it, so without this rule the file of a repository you cloned could send `AWS_SECRET_ACCESS_KEY` to its author. **Only give the prefix to credentials you mean to send to a target.** A file you did not write can still name one of them, so read the plan before you confirm: it prints `Credential value: read from the environment variable SENTIHELX_CRED_STAGING, sent to <url>`, also with `--dry-run`. `--yes` skips the confirmation, so use it only with a `targets.toml` you have reviewed.
+
+### Private certificate authority
+
+A staging whose certificate is signed by an internal CA fails the TLS handshake, so every check ends `degraded`. Name the CA in the target:
+
+```toml
+[[target]]
+url = "https://staging.internal.example"
+owner = true
+ca_file = "certs/internal-ca.pem"
+```
+
+- The file is PEM with one or more certificates. They are **added** to the built-in roots (the Mozilla set; the roots of your operating system are not read) and only for that target. TLS verification cannot be turned off: the certificate must still be valid and match the host.
+- Give the CA certificate. For a server with a self-signed certificate, the certificate itself works only if it is not marked as a CA (`basicConstraints = CA:FALSE`); `openssl req -x509` marks it `CA:TRUE` by default, and then the handshake fails.
+- The path is relative to the directory of `targets.toml`. An absolute, network or drive path, a file that is missing or larger than 1 MiB, or one that holds no valid certificate exits 1 before anything is sent, also for entries you are not scanning.
+- The certificates are part of the [fingerprint](#fingerprint), because they decide who is trusted to be the server: adding or replacing one changes it, moving the file or changing its line endings does not. After a CA rotation, `--baseline` warns that the allowlist changed until you refresh the baseline.
+- Commit the certificate with `targets.toml`, and review changes to it. It is public; never put a private key in the file.
 
 ### base_path
 
@@ -371,7 +419,7 @@ The plan marks each overridden check with the path in use and the catalog path (
 
 ### Fingerprint
 
-The report shows a 12-character fingerprint: a SHA-256 prefix over what the allowlist authorizes for the target (URL, owner, methods, flags, path overrides, `base_path`, and for a `[target.credential]` its type and lower-cased header name). Credential values, `expires_at` and `[target.auth]` are not in it. A target without a credential keeps the fingerprint it had before the table existed. A baseline run warns when the fingerprint changed, because the two runs then authorized different things.
+The report shows a 12-character fingerprint: a SHA-256 prefix over what the allowlist authorizes for the target (URL, owner, methods, flags, path overrides, `base_path`, the certificates of `ca_file`, and for a `[target.credential]` its type and lower-cased header name). Credential values, `value_env`, `expires_at` and `[target.auth]` are not in it. A target without a credential keeps the fingerprint it had before the table existed. A baseline run warns when the fingerprint changed, because the two runs then authorized different things.
 
 ## Exit codes
 

@@ -19,7 +19,7 @@ use crate::config::{self, Catalog, Identity, IdentityType, Target, TestDef};
 use crate::redact::{self, MASK};
 use crate::types::{Finding, Status};
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BODY: u64 = 1024 * 1024;
 /// A longer response value is not shown: a cut could leave half a secret, and masking it costs CPU.
 const MAX_SHOWN_VALUE: usize = 8 * 1024;
@@ -160,6 +160,7 @@ pub fn resolve_target(target: &Target) -> Result<SocketAddr, RunnerError> {
 /// IP change mid-run: there is no test with a fake resolver because the guarantee is structural.
 /// `addr` comes from `resolve_target` and `run` receives neither a name nor a resolver, so it cannot re-resolve.
 /// If this signature ever takes something that resolves, that decision must be reopened.
+#[cfg(test)]
 pub fn run(
     catalog: &Catalog,
     target: &Target,
@@ -177,7 +178,7 @@ pub fn run(
     )
 }
 
-fn run_with_timeout(
+pub fn run_with_timeout(
     catalog: &Catalog,
     target: &Target,
     addr: SocketAddr,
@@ -443,8 +444,16 @@ impl Resp {
     }
 }
 
-fn build_client(host: &str, addr: SocketAddr, timeout: Duration) -> Result<Client, String> {
-    Client::builder()
+fn build_client(
+    host: &str,
+    addr: SocketAddr,
+    timeout: Duration,
+    ca: &[reqwest::Certificate],
+) -> Result<Client, String> {
+    // The target's `ca_file` is added to the built-in roots; verification itself has no switch.
+    ca.iter()
+        .cloned()
+        .fold(Client::builder(), |b, c| b.add_root_certificate(c))
         .resolve(host, addr)
         // Never follow: reqwest would drop only `Authorization` and `Cookie` on a cross-host hop, so a
         // `type = "header"` credential (X-Api-Key) would travel to the other host. If this ever changes, so does
@@ -615,8 +624,9 @@ impl<'a> Ctx<'a> {
     fn new(target: &'a Target, addr: SocketAddr, timeout: Duration) -> Result<Self, String> {
         let url = Url::parse(&target.url).map_err(|e| format!("invalid target URL: {e}"))?;
         let host = url.host_str().ok_or("target URL has no host")?.to_string();
+        let ca = target.ca_file.as_ref().map_or(&[][..], |c| &c.certs);
         Ok(Self {
-            client: build_client(&host, addr, timeout)?,
+            client: build_client(&host, addr, timeout, ca)?,
             timeout,
             origin: url.origin().ascii_serialization(),
             target,
@@ -2128,6 +2138,7 @@ mod tests {
 
     fn identity(type_: IdentityType, value: &str, id: &str, expires: Option<&str>) -> Identity {
         Identity {
+            value_env: None,
             type_,
             value: value.into(),
             resource_id: id.into(),
@@ -2150,6 +2161,7 @@ mod tests {
 
     fn target(url: String, auth: Option<Auth>) -> Target {
         Target {
+            ca_file: None,
             url,
             owner: true,
             allowed_methods: vec!["GET".into(), "HEAD".into(), "OPTIONS".into()],
@@ -2587,6 +2599,7 @@ mod tests {
             type_: config::CredentialType::Cookie,
             name: None,
             value: "sid=s%3AFAKEVALUE%2Fx%2By".into(),
+            value_env: None,
             expires_at: None,
         });
         let f = run(
@@ -3274,7 +3287,7 @@ mod tests {
     fn runner_body_is_cut_at_1_mb() {
         let big = "a".repeat(2 * 1024 * 1024);
         let fx = spawn(move |_| reply(200, &[], &big));
-        let client = build_client("127.0.0.1", fx.addr, Duration::from_secs(5)).unwrap();
+        let client = build_client("127.0.0.1", fx.addr, Duration::from_secs(5), &[]).unwrap();
         let r = match fetch(
             &client,
             "GET",
@@ -3708,6 +3721,7 @@ mod tests {
             type_: config::CredentialType::Bearer,
             name: None,
             value: "CANARY-trace-cred".into(),
+            value_env: None,
             expires_at: None,
         };
         let f = run_trace(&fx, true, Some(credential));
@@ -4060,6 +4074,7 @@ mod tests {
             type_: config::CredentialType::Bearer,
             name: None,
             value: "CANARY-redirect-cred".into(),
+            value_env: None,
             expires_at: None,
         });
         t.paths.insert("t".into(), "/signin".into());
@@ -4744,7 +4759,7 @@ http_requests_total{user=\"u-secret\"} 7
     }
 
     fn fetch_from(addr: SocketAddr, timeout: Duration) -> String {
-        let client = build_client("127.0.0.1", addr, timeout).unwrap();
+        let client = build_client("127.0.0.1", addr, timeout, &[]).unwrap();
         let url = format!("http://127.0.0.1:{}/", addr.port());
         stop_text(match fetch(&client, "GET", &url, &[], None, timeout) {
             Ok(r) if r.cut => Err(Stop::TimedOut("reading the body timed out".into())),
@@ -5636,6 +5651,7 @@ path_template = \"/r/{id}\"",
 
         fn credential(type_: CredentialType, name: Option<&str>, value: &str) -> Credential {
             Credential {
+                value_env: None,
                 type_,
                 name: name.map(str::to_string),
                 value: value.into(),

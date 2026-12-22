@@ -265,6 +265,18 @@ fn extract_json(raw: &str) -> Result<&str, LlmError> {
     }
 }
 
+/// The command may have tools and reads text from the target: it gets no secret of ours in its environment.
+fn remove_secrets(c: &mut Command) {
+    c.env_remove("SENTIHELX_LLM_KEY");
+    for (name, _) in std::env::vars_os() {
+        // Windows reads variable names in any case.
+        let upper = name.to_string_lossy().to_ascii_uppercase();
+        if upper.starts_with(crate::config::VALUE_ENV_PREFIX) {
+            c.env_remove(name);
+        }
+    }
+}
+
 fn shell(cmd: &str) -> Command {
     #[cfg(windows)]
     {
@@ -272,7 +284,7 @@ fn shell(cmd: &str) -> Command {
         let mut c = Command::new("cmd");
         // /S /C + outer quotes: preserves executables with spaces that take quoted arguments.
         c.args(["/S", "/C"]).raw_arg(format!("\"{cmd}\""));
-        c.env_remove("SENTIHELX_LLM_KEY");
+        remove_secrets(&mut c);
         // `cmd` searches the current directory before PATH: a cloned repository's `claude.cmd` would run.
         c.env("NoDefaultCurrentDirectoryInExePath", "1");
         c
@@ -282,7 +294,7 @@ fn shell(cmd: &str) -> Command {
         let mut c = Command::new("sh");
         use std::os::unix::process::CommandExt;
         c.args(["-c", cmd]);
-        c.env_remove("SENTIHELX_LLM_KEY");
+        remove_secrets(&mut c);
         // Own group: `kill` reaches the child and its descendants with `-<pid>`.
         c.process_group(0);
         c

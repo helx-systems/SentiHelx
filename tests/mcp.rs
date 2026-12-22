@@ -1268,3 +1268,51 @@ fn a_scan_of_a_down_target_is_a_tool_error_with_ran_zero() {
         .all(|f| f["outcome"] != "ok" && f["outcome"] != "vulnerable"));
     m.finish();
 }
+
+#[test]
+fn value_env_credential_is_resolved_at_startup_and_never_returned() {
+    let server = serve(|req| http("200 OK", &format!("X-Echo: {SECRET_A}\r\n"), req));
+    let dir = tempfile::tempdir().unwrap();
+    let targets = dir.path().join("targets.toml");
+    std::fs::write(
+        &targets,
+        format!(
+            "[[target]]\nurl = \"http://127.0.0.1:{}\"\nowner = true\nallow_private = true\nallowed_methods = [\"GET\", \"OPTIONS\"]\n\
+             [target.credential]\ntype = \"bearer\"\nvalue_env = \"SENTIHELX_CRED_MCP\"\n",
+            server.port
+        ),
+    )
+    .unwrap();
+
+    let out = Mcp::command(dir.path())
+        .arg("--targets")
+        .arg(&targets)
+        .env_remove("SENTIHELX_CRED_MCP")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("environment variable SENTIHELX_CRED_MCP is not set"),
+        "{err}"
+    );
+
+    let mut c = Mcp::command(dir.path());
+    c.arg("--targets")
+        .arg(&targets)
+        .env("SENTIHELX_CRED_MCP", SECRET_A);
+    let mut mcp = Mcp::spawn(c);
+    mcp.handshake();
+    let url = format!("http://127.0.0.1:{}", server.port);
+    let plan = mcp.call(2, "plan", json!({"target": url}));
+    let plan: Value = serde_json::from_str(&text(&plan, 0)).unwrap();
+    assert_eq!(plan["credential"]["value_env"], "SENTIHELX_CRED_MCP");
+    let scan = mcp.call(3, "scan", json!({"target": url, "detail": "full"}));
+    assert!(!is_error(&scan), "{scan}");
+    let (stdout, err) = mcp.finish();
+    assert!(!stdout.join("\n").contains(SECRET_A), "{stdout:?}");
+    assert!(!err.contains(SECRET_A), "{err}");
+    let sent = server.seen.lock().unwrap().join("\n");
+    assert!(sent.contains(SECRET_A), "{sent}");
+}

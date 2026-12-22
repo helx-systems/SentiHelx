@@ -296,7 +296,7 @@ pub fn resolve_targets(
 }
 
 /// Windows opens a device for these names in any directory and with any extension; reading `COM1` blocks.
-fn is_device_name(name: &str) -> bool {
+pub fn is_device_name(name: &str) -> bool {
     let stem = name.split(['.', ':']).next().unwrap_or_default();
     let stem = stem.trim_end().to_ascii_uppercase();
     let port = stem

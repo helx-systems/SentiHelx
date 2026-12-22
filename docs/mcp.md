@@ -126,10 +126,12 @@ Findings of a check that sent the credential carry `"authenticated": true`, and 
 
 The default profile is `quick`, which differs from the command line (`full`). To run the IDOR check, pass `profile: "full"`, `only: ["idor"]` or `checks: ["idor-second-identity"]`, and make sure `list_targets` shows `has_auth: true`. To re-run one check after a fix, pass its id in `checks`.
 
-A scan sends about 30 requests and each one is cut at about 5 seconds (`exposed-files` as a whole after about 30). Against the demo target, with `GET` and `OPTIONS` allowed and no identities, that was 20 requests for `quick` and 24 for `full`, and 29 for `full` against its `--fixed` mode, where every redirect probe is sent.
+A scan sends about 30 requests and each one is cut at about 5 seconds (`exposed-files` as a whole after about 30); the CLI has `--timeout`, the server has no equivalent, so scan a slow staging with `sentihelx scan`. Against the demo target, with `GET` and `OPTIONS` allowed and no identities, that was 20 requests for `quick` and 24 for `full`, and 29 for `full` against its `--fixed` mode, where every redirect probe is sent.
 
 ## Rules the server enforces
 
+- A `value_env` variable ([credentials from the environment](cli.md#credentials-from-the-environment)) is read at startup from the environment your client gives the server, and a missing one stops the server. `plan` adds `value_env` to `credential`, and `identities_value_env` for the two identities, with the variable names only.
+- A `ca_file` ([private certificate authority](cli.md#private-certificate-authority)) is read at startup too, and `plan` shows its path.
 - It reads `targets.toml` once at startup. Editing the file while the server runs changes nothing until you restart it.
 - No tool adds, edits or removes a target. No tool takes a file path, an LLM setting, a baseline or a `yes` flag.
 - A URL that is not in the list is refused before any request or DNS lookup. The refusal tells the agent to call `list_targets`.
