@@ -2,9 +2,12 @@
 //! several report formats in one run. The real binary against fixture servers on 127.0.0.1.
 
 use std::ffi::{OsStr, OsString};
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tempfile::TempDir;
 
@@ -270,4 +273,207 @@ fn init_appends_without_needing_the_variables_of_other_targets() {
         &[],
     );
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+}
+
+// ---- ca_file: a staging with an internal CA. The fixtures are a test CA, a server certificate for 127.0.0.1 that
+// it signed (with its key) and an unrelated CA.
+
+const CA: &str = include_str!("fixtures/tls/ca.pem");
+const OTHER_CA: &str = include_str!("fixtures/tls/other-ca.pem");
+
+/// HTTPS server with the fixture certificate. `hits` counts requests that got through the handshake.
+fn tls_server() -> Server {
+    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    let cert = CertificateDer::from_pem_slice(include_bytes!("fixtures/tls/server.pem")).unwrap();
+    let key = PrivateKeyDer::from_pem_slice(include_bytes!("fixtures/tls/server.key")).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = Arc::new(
+        rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let counted = hits.clone();
+    std::thread::spawn(move || {
+        for socket in listener.incoming().flatten() {
+            let (config, counted) = (config.clone(), counted.clone());
+            std::thread::spawn(move || {
+                let connection = rustls::ServerConnection::new(config).unwrap();
+                let mut tls = rustls::StreamOwned::new(connection, socket);
+                let mut chunk = [0u8; 4096];
+                // Fails here when the client rejects the certificate.
+                if tls.read(&mut chunk).map_or(true, |n| n == 0) {
+                    return;
+                }
+                counted.fetch_add(1, Ordering::SeqCst);
+                let _ = tls.write_all(http("200 OK", "", "hello").as_bytes());
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+            });
+        }
+    });
+    Server { port, hits, seen }
+}
+
+fn https_url(s: &Server) -> String {
+    format!("https://127.0.0.1:{}", s.port)
+}
+
+fn report(out: &Output) -> serde_json::Value {
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(out));
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+/// `status` of the first finding of the scan of a project whose `ca_file` holds `pem`.
+fn status_with_ca(pem: Option<&str>) -> String {
+    let server = tls_server();
+    let url = https_url(&server);
+    let extra = if pem.is_some() {
+        "ca_file = \"ca.pem\"\n"
+    } else {
+        ""
+    };
+    let dir = project(&url, extra);
+    if let Some(pem) = pem {
+        std::fs::write(dir.path().join("ca.pem"), pem).unwrap();
+    }
+    let doc = report(&scan_json(dir.path(), &url, &[]));
+    doc["findings"][0]["status"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn ca_file_adds_trust_and_verification_stays_on() {
+    assert_eq!(status_with_ca(None), "degraded");
+    assert_eq!(status_with_ca(Some(CA)), "ran");
+    assert_eq!(status_with_ca(Some(OTHER_CA)), "degraded");
+    // A bundle: every certificate in it counts, not only the first.
+    assert_eq!(status_with_ca(Some(&format!("{OTHER_CA}{CA}"))), "ran");
+}
+
+#[test]
+fn ca_file_is_relative_to_the_directory_of_targets_toml() {
+    let server = tls_server();
+    let url = https_url(&server);
+    let dir = tempfile::tempdir().unwrap();
+    let conf = dir.path().join("conf");
+    std::fs::create_dir_all(conf.join("certs")).unwrap();
+    std::fs::write(conf.join("certs/ca.pem"), CA).unwrap();
+    write_targets(&conf, &url, "ca_file = \"certs/ca.pem\"\n");
+    let out = run(
+        dir.path(),
+        &[
+            "scan",
+            &url,
+            "--yes",
+            "--only",
+            "headers",
+            "--format",
+            "json",
+            "--report",
+            "-",
+            "--targets",
+            "conf/targets.toml",
+        ],
+        &[],
+    );
+    assert_eq!(report(&out)["findings"][0]["status"], "ran");
+    let err = stderr(&out);
+    assert!(
+        err.contains("CA file: certs/ca.pem (trusted for this target"),
+        "{err}"
+    );
+}
+
+#[test]
+fn ca_file_is_trusted_only_for_its_own_target() {
+    let (with, without) = (tls_server(), tls_server());
+    let dir = project(&https_url(&with), "ca_file = \"ca.pem\"\n");
+    std::fs::write(dir.path().join("ca.pem"), CA).unwrap();
+    let mut targets = std::fs::read_to_string(dir.path().join("targets.toml")).unwrap();
+    targets.push_str(&format!(
+        "[[target]]\nurl = \"{}\"\nowner = true\nallow_private = true\nallowed_methods = [\"GET\"]\n",
+        https_url(&without)
+    ));
+    std::fs::write(dir.path().join("targets.toml"), targets).unwrap();
+    let out = run(
+        dir.path(),
+        &["scan", "--all", "--yes", "--only", "headers"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(with.hits.load(Ordering::SeqCst) > 0);
+    assert_eq!(without.hits.load(Ordering::SeqCst), 0, "{}", stderr(&out));
+}
+
+#[test]
+fn a_bad_ca_file_stops_before_any_request() {
+    let bad_block =
+        "-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydGlmaWNhdGU=\n-----END CERTIFICATE-----\n";
+    for (content, message) in [
+        (None, "ca_file: cannot read ca.pem"),
+        (Some(""), "ca_file: ca.pem has no certificate"),
+        (Some("hello\n"), "ca_file: ca.pem has no certificate"),
+        (
+            Some(include_str!("fixtures/tls/server.key")),
+            "ca_file: ca.pem has no certificate",
+        ),
+        (
+            Some(bad_block),
+            "ca_file: ca.pem is not a valid certificate",
+        ),
+    ] {
+        let server = ok_server();
+        let url = url_of(&server);
+        let dir = project(&url, "ca_file = \"ca.pem\"\n");
+        if let Some(content) = content {
+            std::fs::write(dir.path().join("ca.pem"), content).unwrap();
+        }
+        let out = scan_json(dir.path(), &url, &[]);
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(1), "{content:?}: {err}");
+        assert!(err.contains(message), "{content:?}: {err}");
+        assert_eq!(server.hits.load(Ordering::SeqCst), 0);
+    }
+    // Absolute paths are refused: the file is named from targets.toml, not from the machine it runs on.
+    refused(
+        "ca_file = \"/etc/ssl/ca.pem\"\n",
+        &[],
+        "ca_file: must be a path relative to the directory of targets.toml",
+        "cannot read",
+    );
+}
+
+#[test]
+fn ca_file_changes_the_fingerprint_by_certificate_not_by_line_endings() {
+    let server = ok_server();
+    let url = url_of(&server);
+    let fingerprint = |pem: Option<String>| {
+        let dir = project(
+            &url,
+            if pem.is_some() {
+                "ca_file = \"ca.pem\"\n"
+            } else {
+                ""
+            },
+        );
+        if let Some(pem) = pem {
+            std::fs::write(dir.path().join("ca.pem"), pem).unwrap();
+        }
+        let out = scan_json(dir.path(), &url, &[]);
+        report(&out)["target"]["fingerprint"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let lf = CA.replace("\r\n", "\n");
+    let one = fingerprint(Some(lf.clone()));
+    assert_ne!(one, fingerprint(None));
+    assert_eq!(one, fingerprint(Some(lf.replace('\n', "\r\n"))));
+    assert_ne!(one, fingerprint(Some(OTHER_CA.to_owned())));
 }

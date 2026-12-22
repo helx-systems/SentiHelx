@@ -432,8 +432,16 @@ impl Resp {
     }
 }
 
-fn build_client(host: &str, addr: SocketAddr, timeout: Duration) -> Result<Client, String> {
-    Client::builder()
+fn build_client(
+    host: &str,
+    addr: SocketAddr,
+    timeout: Duration,
+    ca: &[reqwest::Certificate],
+) -> Result<Client, String> {
+    // The target's `ca_file` is added to the built-in roots; verification itself has no switch.
+    ca.iter()
+        .cloned()
+        .fold(Client::builder(), |b, c| b.add_root_certificate(c))
         .resolve(host, addr)
         // Never follow: reqwest would drop only `Authorization` and `Cookie` on a cross-host hop, so a
         // `type = "header"` credential (X-Api-Key) would travel to the other host. If this ever changes, so does
@@ -572,8 +580,9 @@ impl<'a> Ctx<'a> {
     fn new(target: &'a Target, addr: SocketAddr, timeout: Duration) -> Result<Self, String> {
         let url = Url::parse(&target.url).map_err(|e| format!("invalid target URL: {e}"))?;
         let host = url.host_str().ok_or("target URL has no host")?.to_string();
+        let ca = target.ca_file.as_ref().map_or(&[][..], |c| &c.certs);
         Ok(Self {
-            client: build_client(&host, addr, timeout)?,
+            client: build_client(&host, addr, timeout, ca)?,
             origin: url.origin().ascii_serialization(),
             target,
             secrets: secrets(target),
@@ -1632,6 +1641,7 @@ mod tests {
 
     fn target(url: String, auth: Option<Auth>) -> Target {
         Target {
+            ca_file: None,
             url,
             owner: true,
             allowed_methods: vec!["GET".into(), "HEAD".into(), "OPTIONS".into()],
@@ -2590,7 +2600,7 @@ mod tests {
     fn runner_body_is_cut_at_1_mb() {
         let big = "a".repeat(2 * 1024 * 1024);
         let fx = spawn(move |_| reply(200, &[], &big));
-        let client = build_client("127.0.0.1", fx.addr, Duration::from_secs(5)).unwrap();
+        let client = build_client("127.0.0.1", fx.addr, Duration::from_secs(5), &[]).unwrap();
         let r = match fetch(&client, "GET", &format!("http://{}/", fx.addr), &[], None) {
             Ok(r) => r,
             Err(e) => panic!("{}", stop_text(Err(e))),
@@ -4019,7 +4029,7 @@ http_requests_total{user=\"u-secret\"} 7
     }
 
     fn fetch_from(addr: SocketAddr, timeout: Duration) -> String {
-        let client = build_client("127.0.0.1", addr, timeout).unwrap();
+        let client = build_client("127.0.0.1", addr, timeout, &[]).unwrap();
         let url = format!("http://127.0.0.1:{}/", addr.port());
         stop_text(fetch(&client, "GET", &url, &[], None))
     }

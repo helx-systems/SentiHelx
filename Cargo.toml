@@ -32,6 +32,8 @@ tokio = { version = "1", features = ["rt", "sync"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"
+# Test-only TLS server for `ca_file` (tests/staging.rs); the same build reqwest already brings in.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 rexpect = "0.7"

@@ -8,6 +8,8 @@ allowed_methods = ["GET", "OPTIONS", "TRACE"]  # TRACE only enables methods-trac
 allow_private = true  # Explicitly required for loopback / private-IP targets
 # base_path = "/app"  # If the app is mounted under a prefix (https://host/app/): every request goes below it. `sentihelx init https://host/app` writes it
 
+# ca_file = "certs/internal-ca.pem"  # PEM, relative to this file: a private CA trusted for this target only
+
 # Paths specific to this target (optional): they replace the path of a catalog check.
 # A template must keep {id}; exposed-files does not support an override.
 # [target.paths]

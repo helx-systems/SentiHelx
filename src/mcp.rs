@@ -248,6 +248,9 @@ impl Sentihelx {
                     plan["identities_value_env"] = json!(names);
                 }
             }
+            if let Some(ca) = &target.ca_file {
+                plan["ca_file"] = json!(ca.path);
+            }
             Ok::<_, scan::ScanError>(plan)
         })
         .await;
@@ -344,7 +347,8 @@ pub fn run(targets_path: Option<&Path>) -> Result<(), String> {
     );
     let src = std::fs::read_to_string(path)
         .map_err(|e| format!("could not read {name}: {}", e.kind()))?;
-    let targets = config::load_allowlist(&src, &|k| std::env::var_os(k))
+    let dir = path.parent().unwrap_or(Path::new(""));
+    let targets = config::load_allowlist(&src, dir, &|k| std::env::var_os(k))
         .map_err(|e| format!("{name}: {e}"))?;
     if targets.targets.is_empty() {
         return Err(format!(

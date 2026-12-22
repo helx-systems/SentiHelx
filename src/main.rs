@@ -397,9 +397,10 @@ struct Planned<'a> {
     report_path: PathBuf,
 }
 
-/// The allowlist as a scan uses it, with the environment it may read.
-fn load_allowlist(src: &str) -> Result<config::Targets, config::ConfigError> {
-    config::load_allowlist(src, &|k| std::env::var_os(k))
+/// The allowlist as a scan uses it: the environment it may read and the directory `ca_file` is relative to.
+fn load_allowlist(src: &str, path: &Path) -> Result<config::Targets, config::ConfigError> {
+    let dir = path.parent().unwrap_or(Path::new(""));
+    config::load_allowlist(src, dir, &|k| std::env::var_os(k))
 }
 
 fn scan(args: &ScanArgs) -> Result<(), CliError> {
@@ -435,7 +436,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     // Read here so that a refused or broken catalog stops the run before `offer_to_add` writes anything.
     let catalog = read_catalog(&args.catalog, &file)?;
     let mut targets = match std::fs::read_to_string(&targets_path) {
-        Ok(src) => load_allowlist(&src)
+        Ok(src) => load_allowlist(&src, &targets_path)
             .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?,
         // A missing file is an empty allowlist: the same "not listed" path below applies.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => config::Targets { targets: vec![] },
@@ -478,7 +479,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
                 format!("could not read {}: {e}", targets_path.display()),
             )
         })?;
-        targets = load_allowlist(&src)
+        targets = load_allowlist(&src, &targets_path)
             .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?;
     }
     // All or nothing: a URL that is not listed stops the whole run before the first request.
@@ -1095,6 +1096,12 @@ fn print_plan(
         "Allowlist fingerprint: {}",
         config::target_fingerprint(target)
     );
+    if let Some(ca) = &target.ca_file {
+        eprintln!(
+            "CA file: {} (trusted for this target, besides the built-in roots)",
+            strip_ansi(&ca.path)
+        );
+    }
     if let Some(c) = &target.credential {
         let sent = catalog
             .tests

@@ -357,6 +357,23 @@ value_env = "SENTIHELX_CRED_STAGING"
 - The value gets the same validation and masking as `value`, and the fingerprint does not change between the two.
 - The name must be `SENTIHELX_CRED_` followed by `A-Z`, `0-9` or `_`. `targets.toml` decides both the variable and the server that receives it, so without this rule the file of a repository you cloned could send `AWS_SECRET_ACCESS_KEY` to its author. **Only give the prefix to credentials you mean to send to a target.** A file you did not write can still name one of them, so read the plan before you confirm: it prints `Credential value: read from the environment variable SENTIHELX_CRED_STAGING, sent to <url>`, also with `--dry-run`. `--yes` skips the confirmation, so use it only with a `targets.toml` you have reviewed.
 
+### Private certificate authority
+
+A staging whose certificate is signed by an internal CA fails the TLS handshake, so every check ends `degraded`. Name the CA in the target:
+
+```toml
+[[target]]
+url = "https://staging.internal.example"
+owner = true
+ca_file = "certs/internal-ca.pem"
+```
+
+- The file is PEM with one or more certificates. They are **added** to the built-in roots (the Mozilla set; the roots of your operating system are not read) and only for that target. TLS verification cannot be turned off: the certificate must still be valid and match the host.
+- Give the CA certificate, not the server's own: a self-signed end-entity certificate is not accepted as an authority.
+- The path is relative to the directory of `targets.toml`. An absolute, network or drive path, a file that is missing or larger than 1 MiB, or one that holds no valid certificate exits 1 before anything is sent, also for entries you are not scanning.
+- The certificates are part of the [fingerprint](#fingerprint), because they decide who is trusted to be the server: adding or replacing one changes it, moving the file or changing its line endings does not. After a CA rotation, `--baseline` warns once; refresh the baseline.
+- Commit the certificate with `targets.toml`, and review changes to it. It is public; never put a private key in the file.
+
 ### base_path
 
 An app mounted at `https://host/app/` cannot be scanned from its origin, because each check would request `/.env`, not `/app/.env`. Set `base_path = "/app"` on that `[[target]]` and every check requests below it: `/app/`, `/app/admin`, `/app/.env`, `/app/api/*`, the random baselines of `auth-bypass-admin` and `exposed-files` and the 11 probes of `exposed-files`. `url` stays the origin, and SentiHelx never derives the prefix from it when it loads the file (`init` copies the path you give it into `base_path`).
@@ -383,7 +400,7 @@ The plan marks each overridden check with the path in use and the catalog path (
 
 ### Fingerprint
 
-The report shows a 12-character fingerprint: a SHA-256 prefix over what the allowlist authorizes for the target (URL, owner, methods, flags, path overrides, `base_path`, and for a `[target.credential]` its type and lower-cased header name). Credential values, `value_env`, `expires_at` and `[target.auth]` are not in it. A target without a credential keeps the fingerprint it had before the table existed. A baseline run warns when the fingerprint changed, because the two runs then authorized different things.
+The report shows a 12-character fingerprint: a SHA-256 prefix over what the allowlist authorizes for the target (URL, owner, methods, flags, path overrides, `base_path`, the certificates of `ca_file`, and for a `[target.credential]` its type and lower-cased header name). Credential values, `value_env`, `expires_at` and `[target.auth]` are not in it. A target without a credential keeps the fingerprint it had before the table existed. A baseline run warns when the fingerprint changed, because the two runs then authorized different things.
 
 ## Exit codes
 

@@ -3,8 +3,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::Path;
+use std::path::{Component, Path};
 
 use reqwest::Url;
 use serde::Deserialize;
@@ -85,6 +86,29 @@ pub struct Target {
     /// behind a login is scanned past it. Distinct from `auth`, which holds the two identities of the IDOR check.
     #[serde(default)]
     pub credential: Option<Credential>,
+    /// PEM file with the certificate authorities this target adds to the built-in roots.
+    #[serde(default)]
+    pub ca_file: Option<CaFile>,
+}
+
+/// `ca_file`: the path as written and, after `load_allowlist`, what was read from it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(from = "String")]
+pub struct CaFile {
+    pub path: String,
+    pub certs: Vec<reqwest::Certificate>,
+    /// SHA-256 over the certificates only, so line endings and comments do not move the fingerprint.
+    digest: String,
+}
+
+impl From<String> for CaFile {
+    fn from(path: String) -> Self {
+        Self {
+            path,
+            certs: Vec::new(),
+            digest: String::new(),
+        }
+    }
 }
 
 /// Stands for "`value` was not written". It is not printable, so it can never pass as a credential.
@@ -1029,14 +1053,79 @@ fn read_value_env(
     })
 }
 
-/// `load_targets` plus everything a scan reads from outside the file: the `value_env` variables. `scan` and `mcp`
-/// use this one; `init` uses `load_targets`, so adding a target needs no secret of the others.
+/// A CA bundle is a few certificates; anything larger is not one.
+const MAX_CA_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Reads `ca_file` from `dir` (where `targets.toml` is) and checks that the HTTP client accepts every
+/// certificate. Errors name the path as written and never quote the file.
+fn read_ca_file(url: &str, dir: &Path, path: &str) -> Result<CaFile, ConfigError> {
+    let invalid = |detail: String| ConfigError::Source {
+        url: url.to_owned(),
+        field: "ca_file",
+        detail,
+    };
+    // Also covers `\\host\share` and `C:` on Windows: opening those already talks to another machine or drive.
+    if Path::new(path)
+        .components()
+        .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+    {
+        return Err(invalid(
+            "must be a path relative to the directory of targets.toml".into(),
+        ));
+    }
+    let mut pem = Vec::new();
+    std::fs::File::open(dir.join(path))
+        .and_then(|f| f.take(MAX_CA_FILE_BYTES).read_to_end(&mut pem))
+        .map_err(|e| invalid(format!("cannot read {path}: {}", e.kind())))?;
+    let bad = || invalid(format!("{path} is not a valid certificate"));
+    let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| bad())?;
+    if certs.is_empty() {
+        return Err(invalid(format!("{path} has no certificate")));
+    }
+    // `from_pem_bundle` only decodes base64: building a client is what parses the certificates.
+    certs
+        .iter()
+        .cloned()
+        .fold(
+            reqwest::blocking::Client::builder(),
+            reqwest::blocking::ClientBuilder::add_root_certificate,
+        )
+        .build()
+        .map_err(|_| bad())?;
+    Ok(CaFile {
+        path: path.to_owned(),
+        certs,
+        digest: certificates_digest(&String::from_utf8_lossy(&pem)),
+    })
+}
+
+/// Digest of the set of `CERTIFICATE` blocks: order, repeats, spacing and text around them do not count.
+fn certificates_digest(pem: &str) -> String {
+    let mut blocks: Vec<String> = pem
+        .split("-----BEGIN CERTIFICATE-----")
+        .skip(1)
+        .filter_map(|rest| rest.split_once("-----END CERTIFICATE-----"))
+        .map(|(body, _)| body.split_whitespace().collect())
+        .collect();
+    blocks.sort();
+    blocks.dedup();
+    let digest = Sha256::digest(blocks.join("\n").as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `load_targets` plus everything a scan reads from outside the file: the `value_env` variables and the
+/// `ca_file`s, relative to `dir`. `scan` and `mcp` use this one; `init` uses `load_targets`, so adding a target
+/// needs nothing of the others.
 pub fn load_allowlist(
     src: &str,
+    dir: &Path,
     env: &dyn Fn(&str) -> Option<OsString>,
 ) -> Result<Targets, ConfigError> {
     let mut targets = load_targets(src)?;
     for t in &mut targets.targets {
+        if let Some(ca) = &t.ca_file {
+            t.ca_file = Some(read_ca_file(&t.url, dir, &ca.path)?);
+        }
         if let Some(auth) = &mut t.auth {
             for (field, id) in [
                 ("identity_a", &mut auth.identity_a),
@@ -1556,6 +1645,10 @@ pub fn target_fingerprint(target: &Target) -> String {
         let name = c.name.as_deref().map(str::to_ascii_lowercase);
         a.push(serde_json::json!({ "credential": { "type": c.type_.as_str(), "name": name } }));
     }
+    // Who is trusted to be the server is part of what was authorized.
+    if let (Some(ca), Some(a)) = (&target.ca_file, canonical.as_array_mut()) {
+        a.push(serde_json::json!({ "ca": ca.digest }));
+    }
     let digest = Sha256::digest(canonical.to_string().as_bytes());
     digest.iter().take(6).map(|b| format!("{b:02x}")).collect()
 }
@@ -1589,6 +1682,7 @@ allowed_methods = ["GET", "HEAD", "OPTIONS"]
 
     fn target_with_methods(methods: &[&str]) -> Target {
         Target {
+            ca_file: None,
             url: "https://x.test".into(),
             owner: true,
             allowed_methods: methods.iter().map(|m| m.to_string()).collect(),
