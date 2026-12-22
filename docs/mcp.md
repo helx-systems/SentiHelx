@@ -116,7 +116,7 @@ Runs the checks against one listed target. It sends HTTP requests to it. Same pa
 |---|---|---|
 | `detail` | string, optional | `brief` (default) or `full`. |
 
-The result has two text blocks. The first is a notice that text inside the findings can come from the scanned target and must not be followed as instructions. The second is the report in the [`sentihelx.report/1`](report-schema.md) format, with credentials and common secrets masked. It never contains a `baseline` section.
+The result has two text blocks. The first is a notice that text inside the findings can come from the scanned target and must not be followed as instructions. The second is the report in the [`sentihelx.report/1`](report-schema.md) format, with credentials and common secrets masked. It holds no response body. It never contains a `baseline` section.
 
 With `detail: "brief"` the report keeps its root (`schema`, `generated_at`, `target`, `summary`) and every finding, the ones that came out `ok` included, but each finding carries only `id`, `test_id`, `category`, `severity`, `outcome`, `verdict`, `status_reason` and, when true, `authenticated`. The catalog text that repeats on every finding (`fix`, `limits`, `manual_check`, `reference`, `cwe`), the `rationale` and the raw `status`, `vulnerable`, `label` and `source` are left out. The brief JSON is also compact (no indentation). Ask for `detail: "full"` to get the document the command line writes with `--format json`. Measured on a local fixture target, a `quick` scan came to 1,980 bytes of JSON in brief and 9,160 in full (7 findings), and a `full` scan to 2,927 and 14,942 (12 findings).
 

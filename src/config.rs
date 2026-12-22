@@ -487,11 +487,24 @@ fn mask_quoted_values(msg: &str) -> String {
     if msg.starts_with("unknown field") {
         return msg.to_string();
     }
-    let (head, tail) = msg.split_at(msg.find(", expected").unwrap_or(msg.len()));
+    // The value may hold a backtick, which serde does not escape: the schema list starts at the last match.
+    if let Some(rest) = msg.strip_prefix("unknown variant `") {
+        let expected = rest.rfind("`, expected ").map_or("", |i| &rest[i..]);
+        return format!("unknown variant `***{expected}");
+    }
     let mut out = String::with_capacity(msg.len());
     let mut open: Option<char> = None;
-    for c in head.chars() {
+    let mut chars = msg.char_indices();
+    while let Some((i, c)) = chars.next() {
+        // Only outside quotes: the value itself may contain ", expected".
+        if open.is_none() && msg[i..].starts_with(", expected") {
+            return out + &msg[i..];
+        }
         match open {
+            // serde escapes a `"` inside a string value; skip the escaped character.
+            Some('"') if c == '\\' => {
+                chars.next();
+            }
             Some(q) if c == q => {
                 out.push_str("***");
                 out.push(c);
@@ -509,7 +522,7 @@ fn mask_quoted_values(msg: &str) -> String {
     if open.is_some() {
         out.push_str("***");
     }
-    out + tail
+    out
 }
 
 #[cfg(test)]
@@ -535,6 +548,40 @@ mod toml_err_tests {
             };
             let msg = e.to_string();
             assert!(!msg.contains("SECRET123"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn a_value_with_escaped_quotes_or_the_word_expected_is_masked_whole() {
+        // A string where a table goes: serde quotes it with `"` and escapes the inner quotes.
+        for value in [r#""sid=\"FAKEVALUE\"; a=1""#, r#""x, expected FAKEVALUE""#] {
+            let src = format!(
+                "[[target]]\nurl = \"https://example.com\"\nowner = true\nallowed_methods = [\"GET\"]\ncredential = {value}\n"
+            );
+            let Err(e) = load_targets(&src) else {
+                panic!("must not load: {value}")
+            };
+            assert!(!e.to_string().contains("FAKEVALUE"), "{e}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_variant_with_a_backtick_is_masked_whole() {
+        // serde does not escape a backtick inside the value it quotes with backticks.
+        for value in [
+            "x`FAKEVALUE",
+            "x`, expected FAKEVALUE",
+            "x`, expected `FAKEVALUE",
+        ] {
+            let src = format!(
+                "[[target]]\nurl = \"https://example.com\"\nowner = true\nallowed_methods = [\"GET\"]\n[target.credential]\ntype = \"{value}\"\nvalue = \"v\"\n"
+            );
+            let Err(e) = load_targets(&src) else {
+                panic!("must not load: {value}")
+            };
+            let e = e.to_string();
+            assert!(!e.contains("FAKEVALUE"), "{e}");
+            assert!(e.contains("expected one of `bearer`"), "{e}");
         }
     }
 
@@ -582,7 +629,7 @@ pub fn load_catalog(src: &str) -> Result<Catalog, ConfigError> {
             });
         }
         // An id the redactor alters would come out different in the report and not match `--baseline`.
-        if crate::redact::redact_body(&t.id) != t.id {
+        if crate::redact::mask_id(&t.id) != t.id {
             return Err(ConfigError::InvalidTestId {
                 index,
                 detail: "contains text the redactor would mask",
@@ -598,7 +645,7 @@ pub fn load_catalog(src: &str) -> Result<Catalog, ConfigError> {
         if t.path
             .iter()
             .chain(&t.path_template)
-            .any(|p| crate::redact::redact_body(p) != *p)
+            .any(|p| crate::redact::mask_secrets(p) != *p)
         {
             return Err(ConfigError::MaskedCatalogPath {
                 test_id: t.id.clone(),
@@ -998,7 +1045,7 @@ fn validate_base_path(url: &str, base: &str) -> Result<(), ConfigError> {
         return Err(invalid("must not contain '.' or '..' segments"));
     }
     // Like check ids: a token in the prefix would come out unmasked in every request line and report.
-    if crate::redact::redact_body(base) != base {
+    if crate::redact::mask_secrets(base) != base {
         return Err(invalid("contains text the redactor would mask"));
     }
     Ok(())
@@ -1218,7 +1265,7 @@ fn resource_id_error(rid: &str) -> Option<String> {
 }
 
 /// Error message if `origin + path` is not a valid URL or changes the target's origin; `None` if the
-/// path is same-origin. This is the runner check (`exec_with`) and the one for `[target.paths]`.
+/// path is same-origin. This is the runner check (`exec`) and the one for `[target.paths]`.
 pub(crate) fn path_origin_error(origin: &str, path: &str) -> Option<String> {
     let parsed = match Url::parse(&format!("{origin}{path}")) {
         Ok(u) => u,
@@ -1309,7 +1356,7 @@ pub fn validate_path_overrides(target: &Target, catalog: &Catalog) -> Result<(),
         }
         // After the canonical-form check, which reports control characters better: the redactor strips them.
         // The request line prints the path: one the redactor alters would show masked, not as sent.
-        if crate::redact::redact_body(path) != *path {
+        if crate::redact::mask_secrets(path) != *path {
             return Err(invalid("contains text the redactor would mask".into()));
         }
     }

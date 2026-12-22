@@ -1475,10 +1475,7 @@ fn secrets_emitted_by_the_target_body_never_reach_report_or_llm_payload() {
     let seen = llm.seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
     let payload = seen[0].split("\r\n\r\n").nth(1).unwrap();
-    assert!(
-        payload.contains("[REDACTED]"),
-        "the body did not reach the LLM"
-    );
+    assert!(payload.contains("(body omitted, "), "{payload}");
     let report = std::fs::read_to_string(env.report()).unwrap();
     for secret in [JWT, AKIA, BEARER, PEM_BODY] {
         for (name, text) in [

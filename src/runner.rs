@@ -21,7 +21,8 @@ use crate::types::{Finding, Status};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BODY: u64 = 1024 * 1024;
-const SNIPPET_CHARS: usize = 2000;
+/// A longer response value is not shown: a cut could leave half a secret, and masking it costs CPU.
+const MAX_SHOWN_VALUE: usize = 8 * 1024;
 const EVIL_ORIGIN: &str = "https://evil.example";
 /// Checks that `dispatch` knows how to run; `config::load_catalog` rejects any other on enabled checks.
 pub const CHECKS: [&str; 12] = [
@@ -230,7 +231,7 @@ pub fn with_path_override<'a>(target: &Target, t: &'a TestDef) -> Cow<'a, TestDe
 }
 
 /// Forms in which a credential can reappear in the target: the whole value, each `n=v` pair of a
-/// `a=1; b=2` value, each `v` of 8 or more characters and the `%`-encoded forms of all that.
+/// `a=1; b=2` value, each `v` of 8 or more characters, their percent-decoded form and the `%`-encoded forms of all that.
 /// Longest first, so a secret contained in another leaves no remainder. A short `v` is only masked as a pair.
 // ponytail: base64 is not covered; JSON and \/ escapes are derived to avoid leaks if the target reflects them.
 fn secrets(target: &Target) -> Vec<String> {
@@ -261,6 +262,14 @@ fn secrets(target: &Target) -> Vec<String> {
                 }
             }
         }
+        // A target may decode a cookie before echoing it. Short results would mask ordinary text.
+        let decoded: Vec<String> = forms
+            .iter()
+            .map(|form| (form, redact::pct_decode(form)))
+            .filter(|(form, plain)| *form != plain && plain.chars().count() >= 8)
+            .map(|(_, plain)| plain)
+            .collect();
+        forms.extend(decoded);
         for form in forms.clone() {
             let encoded = percent_encode(&form);
             // Some servers re-encode with lowercase hex digits (`%2f`); only the escapes change, never the secret's letters.
@@ -580,26 +589,14 @@ impl<'a> Ctx<'a> {
         })
     }
 
-    /// Sends a request, records it redacted and stops on 429, 502, 503 or 504.
+    /// Sends a request, records it redacted and stops on 429, 502, 503 or 504. The response body never enters the
+    /// `Finding`: it can hold personal data or secrets; checks read it in memory from the returned `Resp`.
     fn exec(
         &self,
         log: &mut Log,
         method: &str,
         path: &str,
         headers: Vec<(String, String)>,
-    ) -> Result<Resp, Stop> {
-        self.exec_with(log, method, path, headers, true)
-    }
-
-    /// Same as `exec`; with `show_body = false` the body does not enter the `Finding` (target files that
-    /// may carry real secrets).
-    fn exec_with(
-        &self,
-        log: &mut Log,
-        method: &str,
-        path: &str,
-        headers: Vec<(String, String)>,
-        show_body: bool,
     ) -> Result<Resp, Stop> {
         // Per-request too: a multi-probe check must not keep sending after the first Ctrl+C.
         if crate::is_interrupted() {
@@ -633,28 +630,21 @@ impl<'a> Ctx<'a> {
         let resp = fetch(&self.client, method, &url, &headers, credential.as_ref())?;
         // Marked only once the target answered: a refused connection carried nothing.
         log.authenticated |= credential.is_some();
-        // The body of a page seen through a login can hold personal data and tokens nobody declared; the
-        // checks that send the credential read only headers.
-        let show_body = show_body && credential.is_none();
-        let snippet: String = if show_body {
-            let body =
-                redact::strip_ansi(&redact::redact_body(&pre_scrub(&resp.body, &self.secrets)));
-            body.chars().take(SNIPPET_CHARS).collect()
-        } else {
-            format!("(body omitted, {} bytes)", resp.body.len())
-        };
         log.response.push_str(&format!(
-            "HTTP {}\n{}\n\n{}\n\n",
+            "HTTP {}\n{}\n\n(body omitted, {} bytes)\n\n",
             resp.status,
             header_lines(&resp.headers, &self.secrets),
-            snippet
+            resp.body.len()
         ));
         if (300..400).contains(&resp.status) {
             let loc = resp.header("location").unwrap_or("(no Location)");
             log.notes.push(format!(
                 "redirect {} not followed, Location: {}",
                 resp.status,
-                redact::mask_secrets(&pre_scrub(&redact::strip_ansi(loc), &self.secrets))
+                redact::mask_secrets(&pre_scrub(
+                    &redact::strip_ansi(&shown_value(loc)),
+                    &self.secrets
+                ))
             ));
         }
         if resp.status == 429 {
@@ -814,9 +804,17 @@ impl<'a> Ctx<'a> {
         let baseline = self.exec(log, &t.method, &format!("/sentihelx-{random}"), vec![])?;
         let distinct = !baseline.is_2xx() || protected.body != baseline.body;
         Ok(if protected.is_2xx() && distinct {
+            let password = has_password_field(&protected.body);
+            // The LLM sees request and response only, not the verdict.
+            log.response.push_str(&format!(
+                "password field in the body: {}\n\n",
+                if password { "present" } else { "absent" }
+            ));
             format!(
-                "VULNERABLE: the protected path answers {} with content different from the baseline ({}); a 200 different from the baseline may be a login screen: verify by hand",
-                protected.status, baseline.status
+                "VULNERABLE: the protected path answers {} with content different from the baseline ({}); a 200 different from the baseline may be a login screen: verify by hand{}",
+                protected.status,
+                baseline.status,
+                if password { "; the body has a password field" } else { "" }
             )
         } else {
             format!(
@@ -840,14 +838,7 @@ impl<'a> Ctx<'a> {
             .as_deref()
             .ok_or_else(|| Stop::NotRun("the check does not define path_template".into()))?;
         let path = tpl.replace("{id}", &auth.identity_a.resource_id);
-        // A's resource is the personal data the check proves leaks: only its status and size reach the report.
-        let r = self.exec_with(
-            log,
-            &t.method,
-            &path,
-            vec![credential(&auth.identity_b)],
-            false,
-        )?;
+        let r = self.exec(log, &t.method, &path, vec![credential(&auth.identity_b)])?;
         Ok(if r.is_2xx() && !r.body.trim().is_empty() {
             format!(
                 "VULNERABLE: identity B read identity A's resource ({})",
@@ -993,6 +984,9 @@ impl<'a> Ctx<'a> {
             vec![("X-Sentihelx-Trace".into(), marker.clone())],
         )?;
         if r.is_2xx() && r.body.contains(&marker) {
+            // The LLM sees request and response only, not the verdict: the echo is recorded as a fact.
+            log.response
+                .push_str("request header value in the body: present\n\n");
             Ok(format!(
                 "VULNERABLE: TRACE answered {} and the body repeats the request header sent",
                 r.status
@@ -1030,13 +1024,7 @@ impl<'a> Ctx<'a> {
             .flat_map(|p| payloads.iter().map(move |x| (p, x)))
             .enumerate()
         {
-            let r = self.exec_with(
-                log,
-                &t.method,
-                &format!("{path}?{param}={payload}"),
-                vec![],
-                false,
-            )?;
+            let r = self.exec(log, &t.method, &format!("{path}?{param}={payload}"), vec![])?;
             if i == 0 && matches!(r.status, 404 | 405 | 410) {
                 return Err(Stop::NotRun(format!(
                     "{path} answered {}: there is no such route",
@@ -1071,7 +1059,7 @@ impl<'a> Ctx<'a> {
         ))
     }
 
-    /// `path` is the base (e.g. `/`). The body of the files does not enter the `Finding`: only marker and length.
+    /// `path` is the base (e.g. `/`). Only the presence of each marker is recorded.
     fn exposed_files(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
         let base = path_of(t)?.trim_end_matches('/');
         let random = nonce();
@@ -1096,7 +1084,7 @@ impl<'a> Ctx<'a> {
             ("/metrics", "# HELP"),
             ("/server-status", "Apache Server Status"),
         ] {
-            let r = match self.exec_with(log, &t.method, &format!("{base}{rel}"), vec![], false) {
+            let r = match self.exec(log, &t.method, &format!("{base}{rel}"), vec![]) {
                 Ok(r) => r,
                 // No retry on a failed probe: an already confirmed exposure is not lost.
                 Err(Stop::NotRun(m) | Stop::TimedOut(m) | Stop::Degraded(m))
@@ -1185,7 +1173,7 @@ const CSRF_COOKIES: [&str; 2] = ["XSRF-TOKEN", "csrftoken"];
 
 /// Name and lower-cased attributes of a `Set-Cookie` line. Without a valid `=` the first segment is the cookie's
 /// value: the name comes out as the mask and the value never reaches the evidence.
-fn cookie_parts(line: &str) -> (&str, Vec<String>) {
+fn cookie_parts(line: &str) -> (String, Vec<String>) {
     let mut parts = line.split(';');
     let name = parts
         .next()
@@ -1193,6 +1181,10 @@ fn cookie_parts(line: &str) -> (&str, Vec<String>) {
         .map(|(n, _)| n.trim())
         .filter(|n| redact::is_cookie_name(n))
         .unwrap_or(redact::MASK);
+    let name = match shown_value(name) {
+        Cow::Owned(note) => note,
+        Cow::Borrowed(name) => redact::mask_secrets(name),
+    };
     (name, parts.map(|a| a.trim().to_ascii_lowercase()).collect())
 }
 
@@ -1201,6 +1193,16 @@ fn has_attr(attrs: &[String], flag: &str) -> bool {
     attrs
         .iter()
         .any(|a| a.split('=').next().is_some_and(|k| k.trim() == flag))
+}
+
+/// `type="password"` with any casing and quoting.
+fn has_password_field(body: &str) -> bool {
+    body.to_ascii_lowercase()
+        .replace(
+            |c: char| c == '"' || c == '\'' || c.is_ascii_whitespace(),
+            "",
+        )
+        .contains("type=password")
 }
 
 /// `cookie_flags` verdict over the `Set-Cookie` lines. `Secure` is only required on https;
@@ -1345,7 +1347,7 @@ fn version_disclosure(r: &Resp, secrets: &[String]) -> Option<String> {
         .flat_map(|name| r.headers_named(name).map(move |v| (*name, v)))
         .filter(|(_, v)| has_version(v))
         .map(|(name, v)| {
-            let masked = redact::mask_secrets(&pre_scrub(v, secrets));
+            let masked = redact::mask_secrets(&pre_scrub(&shown_value(v), secrets));
             let banner: String = masked.chars().take(60).collect();
             format!("{name}: {banner}")
         })
@@ -1473,15 +1475,27 @@ fn credential(id: &Identity) -> (String, String) {
 }
 
 fn header_lines(headers: &[(String, String)], secrets: &[String]) -> String {
-    let scrubbed: Vec<(String, String)> = headers
+    headers
         .iter()
-        .map(|(k, v)| (k.clone(), pre_scrub(v, secrets)))
-        .collect();
-    redact::redact_headers(&scrubbed)
-        .iter()
-        .map(|(k, v)| format!("{k}: {v}"))
+        .map(|(k, v)| match shown_value(v) {
+            // The size note skips the masking by name, which would hide it.
+            Cow::Owned(note) => format!("{k}: {note}"),
+            Cow::Borrowed(v) => {
+                let masked = redact::redact_headers(&[(k.clone(), pre_scrub(v, secrets))]);
+                format!("{k}: {}", masked[0].1)
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// `v`, or only its size when it is over `MAX_SHOWN_VALUE`.
+fn shown_value(v: &str) -> Cow<'_, str> {
+    if v.len() > MAX_SHOWN_VALUE {
+        Cow::Owned(format!("({} bytes, not shown)", v.len()))
+    } else {
+        Cow::Borrowed(v)
+    }
 }
 
 #[cfg(test)]
@@ -1978,6 +1992,150 @@ mod tests {
             None,
         );
         assert!(f.evidence.starts_with("OK"), "{}", f.evidence);
+    }
+
+    #[test]
+    fn runner_no_check_keeps_the_response_body() {
+        let fx = spawn(|_| reply(200, &[], "name,email\nana,ana@x.test"));
+        let f = run_one(
+            "auth_bypass_baseline",
+            "GET",
+            "path = \"/admin\"",
+            &fx,
+            None,
+        );
+        assert!(!format!("{f:?}").contains("ana@x.test"), "{f:?}");
+        assert!(
+            f.response.contains("(body omitted, 25 bytes)"),
+            "{}",
+            f.response
+        );
+    }
+
+    #[test]
+    fn runner_trace_echo_reports_the_fact_and_not_the_echoed_headers() {
+        // A gateway adds a header of its own before TRACE echoes the request.
+        let fx = spawn(|r| {
+            let marker = r.h("x-sentihelx-trace").unwrap_or_default();
+            reply(200, &[], &format!("X-Gateway-User: ana@x.test\n{marker}"))
+        });
+        let t = target(format!("http://{}", fx.addr), None);
+        let mut t = t;
+        t.allowed_methods.push("TRACE".into());
+        let f = run(
+            &catalog("methods_trace_enabled", "TRACE", "path = \"/\""),
+            &t,
+            fx.addr,
+            NOW,
+            &mut |_| {},
+        )
+        .remove(0);
+        assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
+        assert!(!format!("{f:?}").contains("ana@x.test"), "{f:?}");
+        assert!(
+            f.response
+                .contains("request header value in the body: present"),
+            "{}",
+            f.response
+        );
+    }
+
+    #[test]
+    fn runner_auth_bypass_says_whether_the_body_has_a_password_field() {
+        for (body, expected) in [
+            ("<input type=\"password\">", "present"),
+            ("<INPUT TYPE='Password' name=p>", "present"),
+            ("<input type=password>", "present"),
+            ("<h1>Admin panel</h1>", "absent"),
+        ] {
+            let fx = spawn(move |r| match r.path.as_str() {
+                "/admin" => reply(200, &[], body),
+                _ => reply(404, &[], "nothing"),
+            });
+            let f = run_one(
+                "auth_bypass_baseline",
+                "GET",
+                "path = \"/admin\"",
+                &fx,
+                None,
+            );
+            assert_eq!(
+                f.evidence.ends_with("; the body has a password field"),
+                expected == "present",
+                "{body}: {}",
+                f.evidence
+            );
+            assert!(
+                f.response
+                    .contains(&format!("password field in the body: {expected}")),
+                "{body}: {}",
+                f.response
+            );
+        }
+    }
+
+    #[test]
+    fn secrets_include_the_percent_decoded_form_of_each_value() {
+        let fx = spawn(|_| reply(302, &[("Location", "/u/s:FAKEVALUE/x+y")], ""));
+        let mut t = target(format!("http://{}", fx.addr), None);
+        t.credential = Some(config::Credential {
+            type_: config::CredentialType::Cookie,
+            name: None,
+            value: "sid=s%3AFAKEVALUE%2Fx%2By".into(),
+            expires_at: None,
+        });
+        let f = run(
+            &catalog("cookie_flags", "GET", "path = \"/\""),
+            &t,
+            fx.addr,
+            NOW,
+            &mut |_| {},
+        )
+        .remove(0);
+        assert!(!format!("{f:?}").contains("FAKEVALUE"), "{f:?}");
+    }
+
+    #[test]
+    fn runner_oversized_header_values_are_not_shown_not_even_in_part() {
+        const BIG: usize = 9000;
+        let fx = spawn(|_| {
+            let token = format!("ghp_{}", "A".repeat(BIG));
+            let cookie = format!("{}=1", "n".repeat(BIG));
+            reply(
+                302,
+                &[
+                    ("Location", &format!("/next?x={token}")),
+                    ("X-Debug", &token),
+                    ("Server", &format!("nginx/1.2 {token}")),
+                    ("Set-Cookie", &cookie),
+                ],
+                "",
+            )
+        });
+        for check in ["cookie_flags", "security_headers"] {
+            let f = run_one(check, "GET", "path = \"/\"", &fx, None);
+            let dump = format!("{f:?}");
+            assert!(!dump.contains("AAAAAAAA"), "{check}: {}", f.evidence);
+            assert!(!dump.contains("nnnnnnnn"), "{check}: {}", f.evidence);
+            assert!(
+                f.response.contains("x-debug: (9004 bytes, not shown)"),
+                "{}",
+                f.response
+            );
+            assert!(
+                f.evidence.contains("(9012 bytes, not shown)"),
+                "{}",
+                f.evidence
+            );
+        }
+    }
+
+    #[test]
+    fn cookie_verdicts_mask_a_token_shaped_cookie_name() {
+        let line = format!("ghp_{}=1", "a".repeat(36));
+        for v in [cookie_verdict(&[&line], true), samesite_verdict(&[&line])] {
+            assert!(v.contains("'[REDACTED]'") && !v.contains("ghp_"), "{v}");
+        }
     }
 
     const IDOR_LINE: &str = "path_template = \"/api/resource/{id}\"";
@@ -4854,7 +5012,7 @@ path_template = \"/r/{id}\"",
     }
 
     #[test]
-    fn runner_exec_with_cleans_ansi_from_location_before_redacting() {
+    fn runner_exec_cleans_ansi_from_location_before_redacting() {
         let fx = spawn(|_| {
             reply(
                 302,
@@ -5014,7 +5172,7 @@ path_template = \"/r/{id}\"",
                 "OK: the protected path answers 401 and the baseline 401"
             );
             assert!(
-                bypass.response.contains("login required"),
+                bypass.response.contains("(body omitted, 14 bytes)"),
                 "{}",
                 bypass.response
             );
