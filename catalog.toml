@@ -39,7 +39,7 @@ path = "/api/*"
 check = "cors_matrix"
 criterion = "It is a problem if the server reflects a foreign origin or null in a single Access-Control-Allow-Origin header and also answers Access-Control-Allow-Credentials with the exact value true (lowercase, a single header). Reflecting the target's own origin, or a foreign origin without credentials, is not a problem."
 fix = "Configure an explicit allowlist of trusted domains for Access-Control-Allow-Origin instead of reflecting the Origin header, and avoid combining wildcards or null with Access-Control-Allow-Credentials: true."
-limits = "Sends one preflight to one API path. Another path or a GET may answer CORS differently, and an origin that is reflected only when it matches a pattern is not tried."
+limits = "Asks one API path only, with preflights for a foreign, a null and two lookalike origins, plus one GET when no preflight carries CORS headers. Another path may answer differently, and other allowlist patterns are not tried."
 manual_check = "From a terminal, send the same request with a foreign Origin (curl -i -X OPTIONS -H 'Origin: https://example.org' <url>) and check whether Access-Control-Allow-Origin repeats it next to Access-Control-Allow-Credentials: true."
 reference = "https://owasp.org/www-community/attacks/CORS_OriginHeaderScrutiny"
 

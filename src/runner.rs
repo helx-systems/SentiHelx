@@ -772,21 +772,44 @@ impl<'a> Ctx<'a> {
     fn cors(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
         let path = path_of(t)?;
         let mut found = None;
-        for origin in [self.origin.as_str(), EVIL_ORIGIN, "null"] {
+        let mut preflight_cors = false;
+        // Lookalikes of the own origin: what an `endsWith(host)` or `startsWith(origin)` allowlist lets in.
+        let host = self.origin.split_once("://").map_or("", |(_, host)| host);
+        let suffix = format!("https://evil{host}");
+        let prefix = format!("{}.evil.example", self.origin);
+        for origin in [
+            self.origin.as_str(),
+            EVIL_ORIGIN,
+            "null",
+            &suffix,
+            &prefix,
+        ] {
             let headers = vec![
                 ("Origin".into(), origin.into()),
                 ("Access-Control-Request-Method".into(), "GET".into()),
             ];
             let r = self.exec(log, &t.method, path, headers)?;
-            // The browser trims OWS but compares byte by byte (case-sensitive) and
-            // rejects multiple ACAO: a single header counts as a reflection.
-            let mut acao = r.headers_named("access-control-allow-origin");
-            let reflected =
-                matches!((acao.next(), acao.next()), (Some(v), None) if v.trim() == origin);
-            let mut acac = r.headers_named("access-control-allow-credentials");
-            let creds = matches!((acac.next(), acac.next()), (Some(v), None) if v.trim() == "true");
-            if origin != self.origin && reflected && creds && found.is_none() {
+            preflight_cors |= r.header("access-control-allow-origin").is_some();
+            if origin != self.origin && reflects_with_credentials(&r, origin) && found.is_none() {
                 found = Some(origin.to_string());
+            }
+        }
+        // Some servers answer CORS only on the request itself (nginx `add_header`, Express routes).
+        if found.is_none() && !preflight_cors {
+            if !config::method_allowed(self.target, "GET") {
+                return Err(Stop::NotRun(
+                    "no preflight answered with CORS headers and GET is not in allowed_methods: allow it so the response itself can be read".into(),
+                ));
+            }
+            let headers = vec![("Origin".into(), EVIL_ORIGIN.into())];
+            let r = self.exec(log, "GET", path, headers)?;
+            if reflects_with_credentials(&r, EVIL_ORIGIN) {
+                found = Some(EVIL_ORIGIN.to_string());
+            } else if !r.is_2xx() {
+                return Err(Stop::NotRun(format!(
+                    "no preflight answered with CORS headers and GET {path} answered {}: point [target.paths] cors-reflected-credentials at an existing API route",
+                    r.status
+                )));
             }
         }
         Ok(match found {
@@ -1184,6 +1207,15 @@ impl<'a> Ctx<'a> {
             format!("VULNERABLE: {}", found.join("; "))
         })
     }
+}
+
+/// The browser trims OWS but compares byte by byte (case-sensitive) and rejects multiple values: only a single
+/// header of each counts.
+fn reflects_with_credentials(r: &Resp, origin: &str) -> bool {
+    let mut acao = r.headers_named("access-control-allow-origin");
+    let mut acac = r.headers_named("access-control-allow-credentials");
+    matches!((acao.next(), acao.next()), (Some(v), None) if v.trim() == origin)
+        && matches!((acac.next(), acac.next()), (Some(v), None) if v.trim() == "true")
 }
 
 /// Effective anti-framing. If any CSP carries `frame-ancestors`, the CSP decides (HTML then ignores
@@ -1978,7 +2010,7 @@ mod tests {
             None,
         );
         assert!(f.evidence.starts_with("VULNERABLE"), "{}", f.evidence);
-        assert_eq!(f.request.matches("OPTIONS ").count(), 3);
+        assert_eq!(f.request.matches("OPTIONS ").count(), 5);
         assert!(f
             .request
             .to_ascii_lowercase()
@@ -2300,11 +2332,11 @@ mod tests {
         let cat = load_catalog(crate::config::DEFAULT_CATALOG).unwrap();
         let findings = run(&cat, &t, fx.addr, NOW, &mut |_| {});
         let seen = seen.lock().unwrap();
-        // 1 + 1 csp, 3 cors, 2 auth-bypass, 1 idor, 1 cookies, 1 samesite, 1 headers, 1 baseline + 11 probes of
+        // 1 + 1 csp, 5 preflights + 1 GET of cors, 2 auth-bypass, 1 idor, 1 cookies, 1 samesite, 1 headers, 1 baseline + 11 probes of
         // exposed-files, 1 allow-dangerous, 1 open-redirect (its first answer is a 404, which stops it); TRACE is not
         // in the allowed methods and sends nothing.
-        assert_eq!(seen.len(), 25, "{seen:?}");
-        assert_eq!(fx.hits(), 25);
+        assert_eq!(seen.len(), 28, "{seen:?}");
+        assert_eq!(fx.hits(), 28);
         assert!(seen.iter().all(|p| p.starts_with("/app/")), "{seen:?}");
         // Only the path: the open-redirect probe carries `https://` in its query on purpose.
         assert!(
@@ -2329,6 +2361,9 @@ mod tests {
                     "identity A could not read its own resource (404, 7 bytes): check its value and resource_id, and the path in [target.paths]",
                 ),
                 "open-redirect-param" => Some("/login answered 404: there is no such route"),
+                "cors-reflected-credentials" => Some(
+                    "no preflight answered with CORS headers and GET /api/* answered 404: point [target.paths] cors-reflected-credentials at an existing API route",
+                ),
                 _ => None,
             };
             if let Some(reason) = unrun {
@@ -5235,12 +5270,12 @@ path_template = \"/r/{id}\"",
         }
 
         #[test]
-        fn only_the_listed_checks_send_it_and_eight_of_twenty_nine_requests_carry_it() {
+        fn only_the_listed_checks_send_it_and_ten_of_thirty_one_requests_carry_it() {
             let (fx, seen) = gated("authorization", format!("Bearer {CANARY}"));
             let findings = scan(&fx, &target_with(&fx, Some(bearer())));
             // The wall answers 401 to the anonymous redirect probes: no 3xx, so all six are sent and none is OK.
-            assert_eq!(seen.lock().unwrap().len(), 29);
-            assert_eq!(count(&seen, "authorization"), 8);
+            assert_eq!(seen.lock().unwrap().len(), 31);
+            assert_eq!(count(&seen, "authorization"), 10);
             // One header per request, never two.
             for (_, headers) in seen.lock().unwrap().iter() {
                 let n = headers.iter().filter(|(k, _)| k == "authorization").count();
@@ -5291,11 +5326,15 @@ path_template = \"/r/{id}\"",
             let findings = scan(&fx, &target_with(&fx, None));
             assert_eq!(count(&seen, "authorization"), 0);
             assert!(findings.iter().all(|f| !f.authenticated));
-            // The wall sets no cookie, so cookies-samesite has nothing to read; the other five answer.
+            // The wall sets no cookie, so cookies-samesite has nothing to read, and its 401 to a GET says
+            // nothing about CORS; the other four answer.
             assert!(findings
                 .iter()
                 .filter(|f| CREDENTIAL_TESTS.contains(&f.test_id.as_str()))
-                .filter(|f| f.test_id != "cookies-samesite")
+                .filter(|f| !matches!(
+                    f.test_id.as_str(),
+                    "cookies-samesite" | "cors-reflected-credentials"
+                ))
                 .all(|f| f.status == Status::Ran));
             assert_eq!(
                 by_id(&findings, "cookies-samesite").status,
@@ -5554,6 +5593,9 @@ path_template = \"/r/{id}\"",
                         by_id(&findings, id).status,
                         Status::NotRun("no cookies set".into())
                     );
+                } else if id == "cors-reflected-credentials" {
+                    let status = &by_id(&findings, id).status;
+                    assert!(matches!(status, Status::NotRun(_)), "{status:?}");
                 } else {
                     assert_eq!(by_id(&findings, id).status, Status::Ran, "{id}");
                 }
@@ -5786,5 +5828,63 @@ path_template = \"/r/{id}\"",
         // The server ignores the id and hands every identity its own data.
         let own = idor_with(|who, _| (200, format!("data of {who}")));
         assert!(own.evidence.starts_with("OK"), "{}", own.evidence);
+    }
+
+    /// CORS answered by `allows(method, origin, own origin)`; `get` is the status of a GET.
+    fn cors_with(get: u16, allows: impl Fn(&str, &str, &str) -> bool + Send + Sync + 'static) -> Finding {
+        let fx = spawn(move |r| {
+            let origin = r.h("origin").unwrap_or("").to_string();
+            let own = format!("http://{}", r.h("host").unwrap_or(""));
+            let status = if r.method == "GET" { get } else { 204 };
+            if allows(&r.method, &origin, &own) {
+                reply(
+                    status,
+                    &[
+                        ("Access-Control-Allow-Origin", &origin),
+                        ("Access-Control-Allow-Credentials", "true"),
+                    ],
+                    "",
+                )
+            } else {
+                reply(status, &[], "")
+            }
+        });
+        run_one("cors_matrix", "OPTIONS", "path = \"/api/*\"", &fx, None)
+    }
+
+    #[test]
+    fn runner_cors_tries_lookalikes_of_the_own_origin() {
+        let suffix = cors_with(200, |_, o, own| o.ends_with(&own["http://".len()..]));
+        assert!(
+            suffix.evidence.starts_with("VULNERABLE"),
+            "{}",
+            suffix.evidence
+        );
+        let prefix = cors_with(200, |_, o, own| o.starts_with(own));
+        assert!(
+            prefix.evidence.starts_with("VULNERABLE"),
+            "{}",
+            prefix.evidence
+        );
+        let exact = cors_with(200, |_, o, own| o == own);
+        assert!(exact.evidence.starts_with("OK"), "{}", exact.evidence);
+    }
+
+    #[test]
+    fn runner_cors_reads_a_get_when_no_preflight_has_an_allow_origin() {
+        let get_only = cors_with(200, |m, _, _| m == "GET");
+        assert!(
+            get_only.evidence.starts_with("VULNERABLE"),
+            "{}",
+            get_only.evidence
+        );
+        let none = cors_with(200, |_, _, _| false);
+        assert!(none.evidence.starts_with("OK"), "{}", none.evidence);
+        assert_eq!(none.request.matches("GET http").count(), 1);
+        let missing = cors_with(404, |_, _, _| false);
+        let Status::NotRun(why) = &missing.status else {
+            panic!("{:?}: {}", missing.status, missing.evidence)
+        };
+        assert!(why.contains("[target.paths]"), "{why}");
     }
 }
