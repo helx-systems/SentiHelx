@@ -1203,6 +1203,15 @@ pub fn init_target(path: &Path, url: &str) -> Result<InitResult, ConfigError> {
     };
     let addition = format!("{sep}{block}");
     load_targets(&format!("{existing}{addition}"))?;
+    // A cloned repository can ship `targets.toml` as a link: the append would write wherever it points.
+    if path.is_symlink() {
+        return Err(ConfigError::Io {
+            path: path.display().to_string(),
+            detail:
+                "is a symbolic link, so nothing was written. Fix: pass the real path with --targets"
+                    .into(),
+        });
+    }
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1231,7 +1240,7 @@ fn resource_id_error(rid: &str) -> Option<String> {
 }
 
 /// Error message if `origin + path` is not a valid URL or changes the target's origin; `None` if the
-/// path is same-origin. This is the runner check (`exec_with`) and the one for `[target.paths]`.
+/// path is same-origin. This is the runner check (`exec`) and the one for `[target.paths]`.
 pub(crate) fn path_origin_error(origin: &str, path: &str) -> Option<String> {
     let parsed = match Url::parse(&format!("{origin}{path}")) {
         Ok(u) => u,
@@ -2744,6 +2753,18 @@ resource_id = \"{b}\"
         }
         let r = init_target(&path, url);
         (dir, r)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_target_refuses_a_symlink_and_leaves_its_destination_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("destination");
+        let link = dir.path().join("targets.toml");
+        std::os::unix::fs::symlink(&destination, &link).unwrap();
+        let err = init_target(&link, "http://127.0.0.1:3000").unwrap_err();
+        assert!(err.to_string().contains("--targets"), "{err}");
+        assert!(!destination.exists(), "a dangling link was followed");
     }
 
     fn read_targets(dir: &tempfile::TempDir) -> String {

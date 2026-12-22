@@ -4,7 +4,9 @@ name: Smoke test of a release
 #   - release published: tests the release that was just published.
 #   - workflow_dispatch: tests any tag, including a DRAFT, before publishing it:
 #       gh workflow run smoke.yml -f tag=v0.1.0
-#   - pull_request that touches this file: tests the latest published release.
+#   - To test a change to this file, dispatch it from its branch:
+#       gh workflow run smoke.yml --ref <branch> -f tag=v0.1.0
+#     Not on pull_request: a Dependabot branch would run an unreviewed action with contents: write.
 #
 # A draft release is invisible to a token with contents: read (probed on 2026-12-17: `gh release
 # download` answered "release not found" and the releases list omitted the draft; with
@@ -22,8 +24,6 @@ on:
         description: "Release tag to test, for example v0.1.0 (a draft works)"
         required: true
         type: string
-  pull_request:
-    paths: [.github/workflows/smoke.yml]
 
 permissions:
   contents: read
@@ -47,8 +47,7 @@ jobs:
         run: |
           case "$EVENT" in
             release) TAG="$RELEASE_TAG" ;;
-            workflow_dispatch) TAG="$INPUT_TAG" ;;
-            *) TAG=$(gh release view --json tagName --jq .tagName) ;;
+            *) TAG="$INPUT_TAG" ;;
           esac
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad tag"; exit 1; }
           echo "Testing $TAG"

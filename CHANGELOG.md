@@ -4,10 +4,9 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
-### Changed
+### Upgrading from 0.5.0
 
-- **Reports and the LLM prompt no longer hold any response body.** Every response shows `(body omitted, N bytes)`: an open `/admin` put personal data in the report, and a TRACE echo published headers added by a gateway. Verdicts still read the full body. A TRACE finding records that the request header came back, and an `auth-bypass-admin` finding records whether the body has a password field (the verdict says so when it does).
-- A response header value or `Location` over 8 KiB is replaced by its size.
+- A CI job that is green today can turn red: `--fail-on` no longer exits 0 on several runs that did not measure what it was asked to gate (see Fixed).
 
 ### Security
 
@@ -18,6 +17,26 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 - Bidirectional controls and invisible characters are removed from text that comes from the target or the model.
 - A `targets.toml` parse error no longer repeats part of a value with escaped quotes or containing `, expected`.
 - The stderr of `--llm-cmd` is masked before it is truncated into the report.
+- Release archives carry a GitHub build attestation, which `gh attestation verify` checks. The release workflow builds with a read-only token and uploads from a separate job that runs no repository code; it refuses a tag that is not on `main` and never overwrites a published release.
+- **Windows: an LLM command is no longer taken from the current directory.** `cmd.exe` looks there before `PATH`, so a `claude.cmd` in a cloned repository ran instead of the installed one when you passed `--llm claude`. The child now runs with `NoDefaultCurrentDirectoryInExePath=1`; to run a script from the current directory with `--llm-cmd`, write `.\name`.
+- **A `sentihelx.toml` found in the current directory can no longer choose the catalog.** `[paths].catalog` decided which paths received your credential and could empty the `--fail-on` gate. `scan`, `checks` and `eval` now exit 1: pass `--catalog` or set `SENTIHELX_CATALOG`. `scan` and `eval` also still read it from a file passed with `--config`.
+- **A `sentihelx.toml` found in the current directory can only point `[paths].targets` at a plain relative path.** A network or pipe path was opened before any confirmation. Absolute paths and paths with `..` now exit 1: pass `--targets`, or `--config sentihelx.toml`.
+- **`init` no longer writes through a symbolic link.** A `targets.toml` shipped as a link made `init`, or the offer to add a target in `scan`, append to whatever it pointed at. Both now exit 1: pass the real path with `--targets`.
+- **The plan warns when a credential would travel unencrypted.** With `http://` to a host that is not local, `scan --dry-run` and the plan shown before the confirmation now say so. It is a warning: the scan still runs.
+
+### Changed
+
+- **Reports and the LLM prompt no longer hold any response body.** Every response shows `(body omitted, N bytes)`: an open `/admin` put personal data in the report, and a TRACE echo published headers added by a gateway. Verdicts still read the full body. A TRACE finding records that the request header came back, and an `auth-bypass-admin` finding records whether the body has a password field (the verdict says so when it does).
+- A response header value or `Location` over 8 KiB is replaced by its size.
+
+### Fixed
+
+- A network error during a scan (connection refused or cut, TLS failure, broken body) leaves the check `degraded` instead of `not_run`. With `--fail-on`, at or above the threshold that is exit 5; before, a probe lost mid-scan could exit 0.
+- A 502, 503 or 504 answer leaves the check `degraded`. Before, the check judged the gateway's error page: `--fail-on` could exit 0 and `--baseline` could report findings as `fixed`.
+- `--fail-on` with `--baseline` and `--report` on the same file now exits 1 before any request. Before, the run overwrote the baseline, so a finding that failed once passed as `persisting` on the next run.
+- A `--fail-on` threshold that no selected, enabled check can reach (for example `--only headers --fail-on high`) now exits 1 before any request, naming the highest severity of the selection. Before, it always exited 0.
+- A closed stderr no longer crashes a scan (exit 101, no report). Progress and warnings are dropped, the report is written and the exit code is the gate's.
+- The description of the MCP `scan` tool no longer says that `list_checks` returns the omitted catalog text; only `detail: "full"` does.
 
 ## [0.5.0] - 2026-12-21
 

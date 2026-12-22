@@ -3,6 +3,17 @@
 //! (plan, progress, prompts, hints) goes to stderr.
 #![deny(clippy::print_stdout)]
 
+/// Shadows std's `eprintln!`, which panics on a closed stderr: the report and the gate exit code must survive.
+/// Defined before the `mod` lines so it covers every module.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!("{}\n", format_args!($($arg)*)),
+        );
+    }};
+}
+
 mod baseline;
 mod config;
 mod eval;
@@ -271,14 +282,8 @@ fn check_env_vars() -> Result<(), CliError> {
 
 /// Catalog shared by `scan` and `eval`: flag > SENTIHELX_CATALOG > [paths] > the catalog embedded in the binary.
 fn read_catalog(flag: &Option<PathBuf>, file: &settings::FileConfig) -> Result<Catalog, CliError> {
-    // Empty default: without an explicit path no file is read from the cwd.
-    let path = settings::resolve_path(
-        flag.as_deref(),
-        "SENTIHELX_CATALOG",
-        &env_var,
-        file.paths.as_ref().and_then(|p| p.catalog.as_deref()),
-        "",
-    );
+    // Empty path: no file is read from the cwd.
+    let path = settings::resolve_catalog(flag.as_deref(), &env_var, file).map_err(config_err)?;
     if path.as_os_str().is_empty() {
         return config::load_catalog(config::DEFAULT_CATALOG)
             .map_err(|e| CliError::new(EXIT_CONFIG, format!("embedded catalog: {e}")));
@@ -408,27 +413,13 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     check_env_vars()?;
     let file = settings::load(args.llm.config.as_deref()).map_err(config_err)?;
     let backend = args.llm.backend(&file)?;
-    let from_file = file.paths.as_ref();
-    let path_of = |flag: &Option<PathBuf>, key, file: Option<&PathBuf>, default| {
-        settings::resolve_path(
-            flag.as_deref(),
-            key,
-            &env_var,
-            file.map(PathBuf::as_path),
-            default,
-        )
-    };
-    let targets_path = path_of(
-        &args.targets,
-        "SENTIHELX_TARGETS",
-        from_file.and_then(|p| p.targets.as_ref()),
-        "targets.toml",
-    );
+    let targets_path =
+        settings::resolve_targets(args.targets.as_deref(), &env_var, &file).map_err(config_err)?;
     // A cloned repository's implicit file may choose the allowlist to read, never one to create or append to.
     let targets_from_implicit = file.implicit
         && args.targets.is_none()
         && env_var("SENTIHELX_TARGETS").is_none_or(|v| v.is_empty())
-        && from_file.is_some_and(|p| p.targets.is_some());
+        && file.paths.as_ref().is_some_and(|p| p.targets.is_some());
     let report_path = settings::resolve_report(
         args.report.as_deref(),
         &env_var,
@@ -436,6 +427,8 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         args.format.default_report(),
     )
     .map_err(config_err)?;
+    // Read here so that a refused or broken catalog stops the run before `offer_to_add` writes anything.
+    let catalog = read_catalog(&args.catalog, &file)?;
     let mut targets = match std::fs::read_to_string(&targets_path) {
         Ok(src) => config::load_targets(&src)
             .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?,
@@ -529,8 +522,11 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         })
         .transpose()
         .map_err(|e: baseline::BaselineError| config_err(e))?;
-
-    let catalog = read_catalog(&args.catalog, &file)?;
+    if args.fail_on.is_some() {
+        if let Some(path) = args.baseline.as_deref() {
+            reject_report_over_baseline(&report_paths[0], path)?;
+        }
+    }
 
     let filter =
         scan::resolve_filter(&catalog, args.profile, args.only.clone()).map_err(config_err)?;
@@ -567,6 +563,10 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
             })
         })
         .collect::<Result<Vec<_>, CliError>>()?;
+    if let Some(threshold) = args.fail_on {
+        // Every target got the same filtered catalog.
+        reject_unreachable_threshold(&planned[0].prepared.catalog, threshold.into())?;
+    }
 
     for (i, p) in planned.iter().enumerate() {
         if n > 1 {
@@ -598,6 +598,48 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         return run_target(args, backend.as_ref(), &planned[0], baseline.as_ref());
     }
     run_batch(args, backend.as_ref(), &planned)
+}
+
+/// A gate that rewrites its own baseline turns this run's findings into `persisting` ones for the next.
+fn reject_report_over_baseline(report: &Path, baseline: &Path) -> Result<(), CliError> {
+    // `-` is stdout, not a file; a report that does not exist yet cannot be the baseline.
+    let same = report != Path::new("-")
+        && matches!(
+            (report.canonicalize(), baseline.canonicalize()),
+            (Ok(r), Ok(b)) if r == b
+        );
+    if same {
+        return Err(CliError::new(
+            EXIT_CONFIG,
+            format!(
+                "--fail-on with --baseline: the report would overwrite the baseline {}, so the next run would let these findings pass. Fix: pass another file to --report, or drop --fail-on to refresh the baseline",
+                baseline.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// A `--fail-on` above every selected, enabled check would always exit 0.
+fn reject_unreachable_threshold(catalog: &Catalog, threshold: Severity) -> Result<(), CliError> {
+    let highest = catalog
+        .tests
+        .iter()
+        .filter(|t| t.enabled)
+        .map(|t| t.severity)
+        .max();
+    match highest {
+        Some(highest) if highest < threshold => Err(CliError::new(
+            EXIT_CONFIG,
+            format!(
+                "--fail-on {0} can never fail: the highest severity among the selected checks is {1}. Fix: use --fail-on {1} or lower, or select more checks",
+                severity_text(threshold),
+                severity_text(highest)
+            ),
+        )),
+        // No enabled check at all: the gate exits 5 because nothing ran.
+        _ => Ok(()),
+    }
 }
 
 /// Checks that only make sense with several targets, before anything is sent: no `--report -` or `--baseline`.
@@ -935,6 +977,21 @@ fn run_target(
                 ),
             ));
         }
+        // A CI gate must not pass when nothing was scanned (target down, or no check could run).
+        if !findings.iter().any(|f| matches!(f.status, Status::Ran)) {
+            let degraded = findings
+                .iter()
+                .any(|f| matches!(f.status, Status::TimedOut(_) | Status::Degraded(_)));
+            let also = if degraded {
+                ", and the TimedOut or Degraded ones"
+            } else {
+                ""
+            };
+            return Err(CliError::new(
+                EXIT_INCOMPLETE,
+                format!("scan incomplete: no check ran (see the NotRun reasons above){also}"),
+            ));
+        }
         let has_incomplete = findings.iter().any(|f| {
             f.severity >= min_sev && matches!(f.status, Status::TimedOut(_) | Status::Degraded(_))
         });
@@ -945,13 +1002,6 @@ fn run_target(
                     "scan incomplete for checks with severity >= {}",
                     severity_text(Severity::from(threshold))
                 ),
-            ));
-        }
-        // A CI gate must not pass when nothing was scanned (target down, every check NotRun).
-        if !findings.iter().any(|f| matches!(f.status, Status::Ran)) {
-            return Err(CliError::new(
-                EXIT_INCOMPLETE,
-                "scan incomplete: no check ran (see the NotRun reasons above)".to_string(),
             ));
         }
     }
@@ -1054,6 +1104,22 @@ fn print_plan(
             "Credential: {}{name}, sent by {sent} of {} checks",
             c.type_.as_str(),
             catalog.tests.len()
+        );
+    }
+    // `[target.credential]` or the identities of the IDOR check: either one is readable on the way.
+    let sends_secret = catalog.tests.iter().any(|t| {
+        runner::sends_credential(target, t)
+            || (target.auth.is_some()
+                && t.enabled
+                && runner::NEEDS_AUTH.contains(&t.check.as_str())
+                && config::method_allowed(target, &t.method))
+    });
+    if sends_secret
+        && config::validate_target_url(&target.url)
+            .is_ok_and(|u| u.scheme() == "http" && !config::host_is_local(&u))
+    {
+        eprintln!(
+            "Warning: the credential travels unencrypted: the target uses http:// and is not a local host"
         );
     }
     eprintln!(

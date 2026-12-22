@@ -1,6 +1,7 @@
 name: Release
 
 # Push a tag like v0.1.0 to build binaries and attach them to a draft GitHub Release.
+# Only the publish job can write, and it runs no code from the repository or its dependencies.
 # The release stays a draft until a maintainer reviews and publishes it.
 # Before publishing the draft, run `gh workflow run smoke.yml -f tag=<tag>` and wait for it to pass.
 on:
@@ -16,43 +17,37 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: 1.89.0
+          persist-credentials: false
 
-      # No Rust cache in this workflow: the jobs below hold contents: write and ship the binaries.
-      - name: Run tests
-        run: cargo test --locked
-
-  create:
-    name: Create draft release
-    needs: test
-    runs-on: ubuntu-22.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Check that the tag matches Cargo.toml
-        shell: bash
+      - name: Check that the tag matches Cargo.toml and is on main
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
           if [ "v$version" != "$GITHUB_REF_NAME" ]; then
             echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $version" >&2
             exit 1
           fi
-      - name: Create draft
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status)
+          case "$status" in
+            identical | behind) ;;
+            *) echo "Tag $GITHUB_REF_NAME is not on main ($status)" >&2; exit 1 ;;
+          esac
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.89.0
+
+      # No Rust cache in this workflow: a poisoned cache would reach the published binaries.
+      - name: Run tests
+        run: cargo test --locked
 
   build:
     name: Build (${{ matrix.target }})
-    needs: create
+    needs: test
     runs-on: ${{ matrix.os }}
-    permissions:
-      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -65,6 +60,8 @@ jobs:
           - { os: windows-latest, target: x86_64-pc-windows-msvc }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -84,7 +81,6 @@ jobs:
           cp "target/${{ matrix.target }}/release/sentihelx" README.md LICENSE-MIT LICENSE-APACHE tools/report-viewer.html "$name/"
           tar -czf "$name.tar.gz" "$name"
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
-          echo "ASSETS=$name.tar.gz $name.tar.gz.sha256" >> "$GITHUB_ENV"
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
@@ -97,10 +93,55 @@ jobs:
           $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower()
           # LF, not Out-File's CRLF: `sha256sum -c` in Git Bash or WSL would look for "<name>.zip\r".
           [IO.File]::WriteAllText("$PWD/$name.zip.sha256", "$hash  $name.zip`n")
-          "ASSETS=$name.zip $name.zip.sha256" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
-      - name: Upload to the draft release
-        shell: bash
+      - name: Keep the archive for the publish job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            sentihelx-*.tar.gz
+            sentihelx-*.zip
+            sentihelx-*.sha256
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Attest and upload to a draft release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify the checksums
+        working-directory: dist
+        run: |
+          ls -l
+          test "$(ls *.sha256 | wc -l)" -eq 4
+          sha256sum -c *.sha256
+
+      - name: Attest the archives
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
+
+      # A re-run may find the draft of the previous attempt; a published release is never touched.
+      - name: Upload to a draft release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" $ASSETS --clobber
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft); then
+            [ "$draft" = true ] || { echo "$GITHUB_REF_NAME is already published" >&2; exit 1; }
+          else
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
+          fi
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber

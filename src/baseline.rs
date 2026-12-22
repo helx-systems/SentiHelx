@@ -28,7 +28,7 @@ pub enum Outcome {
     Vulnerable,
     /// Ran and is not vulnerable.
     Clean,
-    /// Did not run, timed out or degraded (429): no verdict.
+    /// Did not run, timed out or degraded: no verdict.
     NoVerdict,
 }
 

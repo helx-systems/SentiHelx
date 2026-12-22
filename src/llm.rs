@@ -273,6 +273,8 @@ fn shell(cmd: &str) -> Command {
         // /S /C + outer quotes: preserves executables with spaces that take quoted arguments.
         c.args(["/S", "/C"]).raw_arg(format!("\"{cmd}\""));
         c.env_remove("SENTIHELX_LLM_KEY");
+        // `cmd` searches the current directory before PATH: a cloned repository's `claude.cmd` would run.
+        c.env("NoDefaultCurrentDirectoryInExePath", "1");
         c
     }
     #[cfg(not(windows))]
