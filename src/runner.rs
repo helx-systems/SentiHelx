@@ -1000,6 +1000,11 @@ impl<'a> Ctx<'a> {
         if protected.status == baseline.status {
             self.site_wide(log, path_of(t)?, protected.status, vec![])?;
         }
+        if protected.status == 204 {
+            return Err(Stop::NotRun(
+                "the protected path answers 204 with no body, so there is no content to judge: point [target.paths] at the page or API route that shows data".into(),
+            ));
+        }
         let distinct = !baseline.is_2xx() || protected.body != baseline.body;
         // A catch-all that changes on every request differs from any baseline: a second random path tells.
         if protected.is_2xx() && baseline.is_2xx() && distinct {
@@ -6529,5 +6534,29 @@ path_template = \"/r/{id}\"",
             let f = csp_with(SCRIPT, Some(csp));
             assert!(f.evidence.starts_with("OK"), "{csp}: {}", f.evidence);
         }
+    }
+
+    #[test]
+    fn runner_auth_bypass_204_without_a_body_is_not_run() {
+        let fx = spawn(|r| {
+            if r.path == "/admin" {
+                reply(204, &[], "")
+            } else {
+                reply(404, &[], "nf")
+            }
+        });
+        let f = run_one(
+            "auth_bypass_baseline",
+            "GET",
+            "path = \"/admin\"",
+            &fx,
+            None,
+        );
+        assert!(
+            matches!(f.status, Status::NotRun(_)),
+            "{:?} {}",
+            f.status,
+            f.evidence
+        );
     }
 }

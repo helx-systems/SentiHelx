@@ -51,6 +51,7 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 - `exposed-files` goes on with the other paths when one gets no answer (a server that never answers `/.env`, or closes the connection on `/.git/`), for up to six request timeouts. It is `VULNERABLE` if another is exposed; if not, `timed_out` or `degraded` naming the unanswered paths, never `OK`. A 429 or a gateway error still stops it.
 - `auth-bypass-admin` compares with a random path next to the protected one (`/app/sentihelx-...` for `/app/admin`), so a single-page app mounted below a prefix is no longer reported as an open panel.
 - `headers-csp-script-unsafe` is `VULNERABLE` when script elements may come from anywhere (`*`, `http:`, `https:`, `data:`) and `'strict-dynamic'` does not override it.
+- `auth-bypass-admin` is `not_run`, not `VULNERABLE`, when the protected path answers 204 with no body.
 
 ## [0.5.0] - 2026-12-21
 
