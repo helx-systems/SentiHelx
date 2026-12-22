@@ -19,6 +19,10 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 - `scan --format json,sarif` writes several report formats from one scan, one file each under the default names; `--report` is for a single format.
 - [docs/ci.md](docs/ci.md): complete GitHub Actions and GitLab CI workflows with the credential in a secret, a committed baseline and SARIF upload.
 
+### Changed
+
+- Dependencies: `sha2` 0.11.3, `toml` 1.2.3, `rand` 0.10.3. `targets.toml`, `sentihelx.toml`, the catalog and `expected.toml` are now read as TOML 1.1, so inline tables may span lines or end in a comma, strings accept `\e` and `\xHH`, and seconds are optional in times. Parse error messages changed; quoted values are still masked.
+
 ### Fixed
 
 - `auth-bypass-admin` is `not_run`, not `VULNERABLE`, when two random paths answer differently (a single-page app with a nonce or a CSRF token in every page). It costs one more GET, only when the protected path and the baseline are both 2xx.

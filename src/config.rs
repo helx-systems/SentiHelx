@@ -604,6 +604,40 @@ mod toml_err_tests {
         }
     }
 
+    /// The parser owns these messages, so each shape of bad input is checked again on every `toml` upgrade.
+    #[test]
+    fn no_shape_of_bad_toml_repeats_the_secret() {
+        let value = |v: &str| targets_with_auth("\"bearer\"", v);
+        for src in [
+            value("sk-SECRET123"),
+            value("\"sk-SECRET123"),
+            value("'sk-SECRET123"),
+            value("\"\"\"\nSECRET123"),
+            value("'''\nSECRET123"),
+            value("\\\"SECRET123\\\""),
+            value("\"sk\\qSECRET123\""),
+            value("\"a\" SECRET123"),
+            value("912345123"),
+            value("99999999999999999999912345123"),
+            value("2026-13-45T00:00:00SECRET123"),
+            value("\"SECRET123\"\nvalue = \"SECRET123\""),
+            value("\"v\"\nextra = \"SECRET123\""),
+            targets_with_auth("\"x\\\"SECRET123\"", "\"v\""),
+            targets_with_auth("\"\"\"\nSECRET123\"\"\"", "\"v\""),
+            value("\"v\"").replace("owner = true", "owner = \"SECRET123\""),
+        ] {
+            let Err(e) = load_targets(&src) else {
+                panic!("must not load: {src}")
+            };
+            let msg = e.to_string();
+            assert!(msg.starts_with("invalid TOML: "), "{msg}");
+            assert!(
+                !msg.contains("SECRET123") && !msg.contains("912345123"),
+                "{msg}"
+            );
+        }
+    }
+
     #[test]
     fn a_value_with_escaped_quotes_or_the_word_expected_is_masked_whole() {
         // A string where a table goes: serde quotes it with `"` and escapes the inner quotes.

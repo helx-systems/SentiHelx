@@ -9,8 +9,8 @@ use std::io::Read;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
-use rand::distributions::Alphanumeric;
-use rand::Rng;
+use rand::distr::Alphanumeric;
+use rand::RngExt;
 use reqwest::blocking::Client;
 use reqwest::header::HeaderValue;
 use reqwest::{redirect, Method, Url};
@@ -1969,7 +1969,7 @@ fn redirect_not_run(path: &str, status: u16) -> Stop {
 const PROBE_SHOWN: &str = "<probe>";
 
 fn nonce() -> String {
-    rand::thread_rng()
+    rand::rng()
         .sample_iter(&Alphanumeric)
         .take(16)
         .map(char::from)
