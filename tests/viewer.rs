@@ -265,7 +265,8 @@ fn viewer_has_a_single_type_set_and_stays_small() {
         "there is no ?type parameter anymore"
     );
     let len = html.len();
-    assert!(len <= 140 * 1024, "the viewer weighs {len} B (cap 140 KiB)");
+    // 140 KiB until 0.6.0, when the issue keys and their comparison were added.
+    assert!(len <= 144 * 1024, "the viewer weighs {len} B (cap 144 KiB)");
 }
 
 #[test]
@@ -762,4 +763,86 @@ fn viewer_stale_loads_never_overwrite_the_latest_one() {
     assert_eq!(stdout.matches("OK ").count(), 4, "{stdout}");
     let html = viewer();
     assert!(html.contains("++loadSeq") && html.contains("!== loadSeq"));
+}
+
+// ---------- issue keys ----------
+
+/// Renders reports into a minimal fake DOM and returns the text nodes, so what reaches the page is observable:
+/// keys must arrive as text (never markup), invisible characters visible, and malformed `issues` ignored.
+const HARNESS_ISSUES: &str = r#"
+import fs from 'node:fs';
+import vm from 'node:vm';
+const src = fs.readFileSync(process.argv[2], 'utf8').replace(/\r\n/g, '\n');
+const m = src.match(/<script>([\s\S]*?)<\/script>/);
+const tags = new Set();
+const markup = [];
+class Node {
+  constructor(tag, text) { this.tag = tag; this.text = text; this.children = []; }
+  append(...c) { this.children.push(...c); }
+  replaceChildren(...c) { this.children = c; }
+  setAttribute() {}
+  focus() {}
+  set textContent(v) { this.children = [new Node('#text', String(v))]; }
+  set innerHTML(v) { markup.push(v); }
+  texts(out = []) { if (this.tag === '#text') out.push(this.text); for (const c of this.children) c.texts(out); return out; }
+}
+let mounts = {};
+const document = {
+  createElement: (t) => { tags.add(t); return new Node(t); },
+  createTextNode: (t) => new Node('#text', String(t)),
+  getElementById: (id) => (mounts[id] ||= new Node('div')),
+  querySelectorAll: () => [], addEventListener() {},
+  body: { setAttribute() {}, removeAttribute() {} },
+};
+const ctx = { console: { log() {}, error() {} }, location: { search: '' }, document, Node, window: { scrollTo() {} } };
+vm.createContext(ctx);
+const api = vm.runInContext(m[1] + '\n;({ validate, renderReport })', ctx);
+const render = (d) => {
+  const invalid = api.validate(d);
+  if (invalid) return ['INVALID ' + invalid];
+  mounts = {};
+  api.renderReport(d);
+  return mounts.report.texts();
+};
+const finding = (o) => Object.assign({ id: 'a#1', test_id: 'a', category: 'c', severity: 'high', status: 'ran', status_reason: null, vulnerable: true, verdict: 'VULNERABLE: x', label: null, source: null, rationale: null, fix: null, reference: null }, o);
+const report = (f, baseline) => Object.assign({ schema: 'sentihelx.report/1', generated_at: 'x', target: { url: 'u', fingerprint: 'f' }, findings: [finding(f)] }, baseline ? { baseline } : {});
+const counts = { fixed: 0, new: 1, persisting: 0, not_comparable: 0, clean: 0, no_verdict: 0 };
+const baseline = (o, t) => Object.assign({ generated_at: null, fingerprint: 'f', fingerprint_matches: true, counts, tests: [Object.assign({ test_id: 'a', class: 'new' }, t)] }, o);
+const hostile = '<img src=x onerror=alert(1)>\u202e';
+const shown = '<img src=x onerror=alert(1)>\\u202e';
+const fails = [];
+const check = (name, ok, seen) => { if (!ok) fails.push(name + ': ' + JSON.stringify(seen)); };
+
+let t = render(report({ issues: [hostile, '/.env'] }, baseline({ issues_compared: false }, { new: [hostile], fixed: ['/.git/HEAD'], not_comparable: ['/metrics'] })));
+check('detail keys', t.includes('Issues') && t.includes(shown + ', /.env'), t);
+check('comparison keys', t.includes('new: ' + shown + '; fixed: /.git/HEAD; not comparable: /metrics'), t);
+check('notice', t.some((s) => s.includes('no issue keys')), t);
+check('raw control character', !t.some((s) => s.includes('\u202e')), t);
+
+t = render(report({}, baseline({}, {})));
+check('report without keys', !t.includes('Issues') && !t.some((s) => s.includes('no issue keys') || s.startsWith('new:')), t);
+t = render(report({ issues: [] }, baseline({ issues_compared: true }, {})));
+check('compared by key', !t.includes('Issues') && !t.some((s) => s.includes('no issue keys')), t);
+
+t = render(report({ issues: ['x'] }, baseline({}, { class: 'persisting' })));
+check('persisting is excused', t.includes('If you use --fail-on with this baseline: ') && t.includes('high 0') && t.some((s) => s.includes('left probes without an answer')), t);
+t = render(report({}));
+check('no baseline', t.includes('If you use --fail-on: ') && t.includes('high 1') && !t.some((s) => s.includes('Persisting checks are not counted') || s.includes('left probes')), t);
+
+for (const bad of ['abc', 5, null, true, { length: 1 }, [1, null, {}, { toString: null }, ['x']]]) {
+  try {
+    t = render(report({ issues: bad }, baseline({ issues_compared: 'no' }, { new: bad, fixed: bad, not_comparable: bad })));
+    check('malformed ' + JSON.stringify(bad), !t.includes('Issues') && !t.some((s) => s.startsWith('new:') || s.startsWith('INVALID') || s.includes('no issue keys')), t);
+  } catch (e) { fails.push('malformed ' + JSON.stringify(bad) + ' throws ' + e.message); }
+}
+check('markup', markup.length === 0 && !['img', 'script', 'iframe'].some((x) => tags.has(x)), [markup, [...tags]]);
+console.log(fails.length ? 'FAIL issues: ' + fails.join(' | ') : 'issues: OK');
+"#;
+
+#[test]
+fn viewer_shows_issue_keys_as_text_and_reports_without_them_as_before() {
+    let Some(stdout) = run_node(HARNESS_ISSUES, &[]) else {
+        return;
+    };
+    assert!(stdout.contains("issues: OK"), "{stdout}");
 }

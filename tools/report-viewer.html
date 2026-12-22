@@ -15,7 +15,7 @@ CRITIQUE  1) Dark + amber is "second generation": teal tells it apart, amber onl
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-z7IBnYa2GwvDz99A4tGcgO0JdDFoIR8yvlb1Il5ujqM='; style-src 'sha256-NZD5mBIr5F6IMARx6F/s9EiX4eXHglv7+WdoOR2RwyA='; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-P1IJUqiJS5/24I24mEnLuLmpWLKidj3+GDUtn2We1VU='; style-src 'sha256-Qu8qsTC+zXhkG+Gga2pEC5gqHYHN+d/EbGcek34Ll/I='; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
 <!-- CSP: script and stylesheet are pinned by hash. After editing the script or the stylesheet, cargo test --test viewer prints the expected hash; put it in script-src or style-src. No unsafe-inline: there are no style attributes or script-written styles, and no report data reaches HTML. .gitattributes forces LF so the hash does not change with CRLF. -->
 <meta name="color-scheme" content="dark light">
 <title>sentihelx, report viewer</title>
@@ -140,8 +140,10 @@ body[data-dragging] .dropzone{border-style:solid;border-color:var(--signal)}
 .strip summary:hover{background:var(--hover)}
 .strip summary:active{background:var(--press)}
 .strip ul{margin-top:var(--i2)}
-.strip li.t{display:flex;justify-content:space-between;gap:var(--i4);padding-block:var(--i1)}
-.strip li.t span:last-child{color:var(--muted);font-size:.8125rem;white-space:nowrap}
+.strip li.t{display:flex;flex-wrap:wrap;justify-content:space-between;column-gap:var(--i4);padding-block:var(--i1)}
+.strip li.t>span:first-child{min-width:0;overflow-wrap:anywhere}
+.strip li.t .cls{color:var(--muted);font-size:.8125rem;white-space:nowrap}
+.strip li.t .keys{flex-basis:100%;color:var(--muted);font-size:.8125rem;overflow-wrap:anywhere}
 .strip p.tail{margin-top:var(--i2);color:var(--muted);font-size:.8125rem}
 
 /* Groups */
@@ -371,8 +373,10 @@ function analyze(d) {
   // --fail-on thresholds: vulnerable findings that ran, with severity >= threshold (the CLI exits with code 4).
   const threshold = {};
   for (const k of ['critical', 'high', 'medium', 'low']) {
-    threshold[k] = d.findings.filter((f) => f.status === 'ran' && f.vulnerable && SEV[f.severity].n >= SEV[k].n).length;
+    threshold[k] = d.findings.filter((f) => f.status === 'ran' && f.vulnerable && SEV[f.severity].n >= SEV[k].n && base.get(f.test_id) !== 'persisting').length;
   }
+  // An excused finding whose probes got no answer still exits 5, and the report does not say which did.
+  const excused = d.findings.some((f) => f.status === 'ran' && f.vulnerable && base.get(f.test_id) === 'persisting');
   const incomplete = d.findings.filter((f) => f.status === 'timed_out' || f.status === 'degraded').length;
   const incThreshold = {};
   for (const k of ['critical', 'high', 'medium', 'low']) {
@@ -380,7 +384,7 @@ function analyze(d) {
   }
   const notRun = d.findings.filter((f) => f.status === 'not_run').length;
   const hadLlm = d.findings.some((f) => f.source === 'llm');
-  return { g, bySeverity, bySeverityReview, threshold, incThreshold, incomplete, notRun, hadLlm, hasBaseline: Boolean(d.baseline) };
+  return { g, bySeverity, bySeverityReview, threshold, excused, incThreshold, incomplete, notRun, hadLlm, hasBaseline: Boolean(d.baseline) };
 }
 
 function headlineOf(m) {
@@ -474,6 +478,19 @@ function runSelfTest() {
     assert(endText(analyze(doc([withOpts({ vulnerable: false })]))) === 'End of report. Nothing requires action.', 'truly clean');
     assert(endText(analyze(doc([withOpts({ status: 'not_run', vulnerable: false })]))) === 'End of report. Nothing requires action.', 'not_run does not change the exit code');
   });
+  testCase('--fail-on counts: persisting is excused only by a baseline', () => {
+    const fs = [withOpts({ test_id: 'p' }), withOpts({ test_id: 'n' })];
+    const plain = analyze({ findings: fs });
+    assert(plain.threshold.high === 2 && !plain.excused, JSON.stringify(plain.threshold));
+    const m = analyze({ findings: fs, baseline: { tests: [{ test_id: 'p', class: 'persisting' }, { test_id: 'n', class: 'new' }] } });
+    assert(m.threshold.high === 1 && m.excused, JSON.stringify([m.threshold, m.excused]));
+  });
+  testCase('keyList and keyDelta: only non-empty strings', () => {
+    assert(keyList('x').length === 0 && keyList(undefined).length === 0 && keyList({ length: 1 }).length === 0, 'not a list');
+    assert(keyList(['a', 1, null, {}, '', 'b']).join() === 'a,b', 'mixed');
+    assert(keyDelta({ new: ['/.env'], fixed: ['/.git/HEAD', 5], not_comparable: 'x' }) === 'new: /.env; fixed: /.git/HEAD', keyDelta({ new: ['/.env'] }));
+    assert(keyDelta({}) === '', 'none');
+  });
   testCase('severityList: plural, singular and comma', () => {
     assert(severityList({ critical: 2, high: 1, medium: 0, low: 0 }) === '2 critical and 1 high', 'two');
     assert(severityList({ critical: 1, high: 2, medium: 3, low: 0 }) === '1 critical, 2 high and 3 medium', 'three');
@@ -559,6 +576,18 @@ function runSelfTest() {
   return failures === 0;
 }
 
+/* Issue keys are additive to report/1 and shown only as text: anything that is not a list of non-empty strings is ignored. */
+function keyList(x) { return Array.isArray(x) ? x.filter((k) => typeof k === 'string' && k !== '') : []; }
+
+/* The keys a compared check has to report, such as "new: /.env; fixed: /.git/HEAD". */
+function keyDelta(t) {
+  return [['new', t.new], ['fixed', t.fixed], ['not comparable', t.not_comparable]]
+    .map(([name, x]) => [name, keyList(x)])
+    .filter(([, keys]) => keys.length)
+    .map(([name, keys]) => name + ': ' + keys.join(', '))
+    .join('; ');
+}
+
 /* Only a strict true: the field is additive to report/1 and absent on anonymous checks. */
 function authNote(f) { return f.authenticated === true ? 'Sent with the target credential' : null; }
 
@@ -603,6 +632,7 @@ function row(x) {
   else if (e.isDegraded) llmLabel = 'No LLM label.';
   else if (e.llmLabel) llmLabel = LABEL_WORD[e.llmLabel];
   else if (f.status === 'ran' && f.vulnerable) llmLabel = 'No LLM label.';
+  pair(null, 'Issues', keyList(f.issues).join(', '), true);
   pair('fixrow', 'How to fix', f.fix);
   pair(null, 'What it cannot tell', f.limits);
   pair(null, 'Check it by hand', f.manual_check);
@@ -661,13 +691,20 @@ function strip(b, d, m) {
   const ul = el('ul', 'tally');
   for (const k of ['new', 'fixed', 'persisting', 'not_comparable']) ul.append(el('li', null, el('span', 'num', b.counts[k]), el('span', 'word', BASELINE_WORD[k])));
   s.append(ul);
-  s.append(el('p', 'legend', 'New: not in the baseline · Persisting: already there · Fixed: no longer there · Not comparable: the verdict is missing in one of the two runs.'));
+  s.append(el('p', 'legend', 'New: not in the baseline, or a problem in it is not · Persisting: already there · Fixed: no longer there · Not comparable: the verdict is missing in one of the two runs.'));
+  // Only a strict false: reports before 0.6 do not say.
+  if (b.issues_compared === false) {
+    s.append(el('p', 'notice', 'The baseline has no issue keys for some checks: a new problem inside one of them would not fail the gate. Review them and regenerate the baseline.'));
+  }
   if (!b.fingerprint_matches) {
     s.append(el('p', 'notice', 'The allowlist changed since the baseline (baseline fingerprint ', el('span', 'mono', b.fingerprint), ', current ', el('span', 'mono', d.target.fingerprint), '). The classes may not be comparable.'));
   }
   const det = el('details', null, el('summary', null, 'Breakdown by check'));
   const list = el('ul');
-  for (const t of b.tests) list.append(el('li', 't', el('span', 'mono', t.test_id), el('span', null, BASELINE_WORD[t.class])));
+  for (const t of b.tests) {
+    const keys = keyDelta(t);
+    list.append(el('li', 't', el('span', 'mono', t.test_id), el('span', 'cls', BASELINE_WORD[t.class]), keys ? el('span', 'keys mono', keys) : null));
+  }
   det.append(list, el('p', 'tail', 'Clean in both runs: ' + b.counts.clean + ' · No verdict in both: ' + b.counts.no_verdict));
   s.append(det);
   return s;
@@ -694,16 +731,17 @@ function closing(m) {
   const c = el('footer', 'closing');
   c.append(el('p', 'endnote', endText(m)));
   const pair = (k) => el('span', 'pair', k + ' ' + m.threshold[k]);
-  c.append(el('p', 'thresholds', 'If you use --fail-on: ', pair('critical'), ' · ', pair('high'), ' · ', pair('medium'), ' · ', pair('low')));
-  c.append(el('p', 'tail', 'If the chosen threshold has any, the CLI exits with code 4.'));
+  c.append(el('p', 'thresholds', m.hasBaseline ? 'If you use --fail-on with this baseline: ' : 'If you use --fail-on: ', pair('critical'), ' · ', pair('high'), ' · ', pair('medium'), ' · ', pair('low')));
+  c.append(el('p', 'tail', (m.hasBaseline ? 'Persisting checks are not counted. ' : '') + 'If the chosen threshold has any, the CLI exits with code 4.'));
+  if (m.excused) c.append(el('p', 'tail', 'A persisting check that left probes without an answer can still make the CLI exit with code 5; this report does not record that.'));
   if (m.incomplete > 0) {
     const pi = (k) => el('span', 'pair', k + ' ' + m.incThreshold[k]);
     c.append(el('p', 'thresholds', 'No verdict (timed out or degraded): ', pi('critical'), ' · ', pi('high'), ' · ', pi('medium'), ' · ', pi('low')));
-    c.append(el('p', 'tail', 'If there are no vulnerable findings and the threshold reaches any of them, the CLI exits with code 5.'));
+    c.append(el('p', 'tail', (m.hasBaseline ? 'If the count above is zero and the threshold reaches any of them' : 'If there are no vulnerable findings and the threshold reaches any of them') + ', the CLI exits with code 5.'));
   }
   if (m.notRun > 0) c.append(el('p', 'tail', 'Checks not run: ' + m.notRun + '. They are not covered and do not change the exit code.'));
   c.append(el('details', 'how', el('summary', null, 'How it is computed'),
-    el('p', 'tail', 'Counts the checks that ran and came out vulnerable with severity equal to or above the threshold, likely false positives included. With --trust-llm-fp, those the LLM marked likely_fp are discounted. If none reaches the threshold but there are timed_out or degraded checks at it, the code is 5. timed_out or degraded checks in this report, of any severity: ' + m.incomplete + '.')));
+    el('p', 'tail', 'Counts the checks that ran and came out vulnerable with severity equal to or above the threshold, likely false positives included' + (m.hasBaseline ? ', persisting checks left out' : '') + '. With --trust-llm-fp, those the LLM marked likely_fp are discounted. If none reaches the threshold but there are timed_out or degraded checks at it, the code is 5. timed_out or degraded checks in this report, of any severity: ' + m.incomplete + '.')));
   return c;
 }
 
