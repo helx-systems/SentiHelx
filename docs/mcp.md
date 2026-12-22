@@ -126,7 +126,7 @@ Findings of a check that sent the credential carry `"authenticated": true`, and 
 
 The default profile is `quick`, which differs from the command line (`full`). To run the IDOR check, pass `profile: "full"`, `only: ["idor"]` or `checks: ["idor-second-identity"]`, and make sure `list_targets` shows `has_auth: true`. To re-run one check after a fix, pass its id in `checks`.
 
-A scan sends about 25 requests and each one times out after 5 seconds. Against the demo target, with `GET` and `OPTIONS` allowed and no identities, that was 20 requests for `quick` and 24 for `full`.
+A scan sends about 25 requests and each one times out after 5 seconds (the CLI has `--timeout`; the server has no equivalent, so scan a slow staging with `sentihelx scan`). Against the demo target, with `GET` and `OPTIONS` allowed and no identities, that was 20 requests for `quick` and 24 for `full`.
 
 ## Rules the server enforces
 

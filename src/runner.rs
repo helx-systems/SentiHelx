@@ -19,7 +19,7 @@ use crate::config::{self, Catalog, Identity, IdentityType, Target, TestDef};
 use crate::redact::{self, MASK};
 use crate::types::{Finding, Status};
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BODY: u64 = 1024 * 1024;
 const SNIPPET_CHARS: usize = 2000;
 const EVIL_ORIGIN: &str = "https://evil.example";
@@ -159,6 +159,7 @@ pub fn resolve_target(target: &Target) -> Result<SocketAddr, RunnerError> {
 /// IP change mid-run: there is no test with a fake resolver because the guarantee is structural.
 /// `addr` comes from `resolve_target` and `run` receives neither a name nor a resolver, so it cannot re-resolve.
 /// If this signature ever takes something that resolves, that decision must be reopened.
+#[cfg(test)]
 pub fn run(
     catalog: &Catalog,
     target: &Target,
@@ -176,7 +177,7 @@ pub fn run(
     )
 }
 
-fn run_with_timeout(
+pub fn run_with_timeout(
     catalog: &Catalog,
     target: &Target,
     addr: SocketAddr,

@@ -208,6 +208,9 @@ struct ScanArgs {
     /// Run only these categories, comma-separated (see `sentihelx checks`)
     #[arg(long, value_delimiter = ',', conflicts_with = "profile")]
     only: Option<Vec<String>>,
+    /// Seconds each request waits for the target before its check is timed_out (1 to 60)
+    #[arg(long, value_name = "SECONDS", default_value_t = runner::REQUEST_TIMEOUT.as_secs(), value_parser = clap::value_parser!(u64).range(1..=60))]
+    timeout: u64,
     /// Print the plan and exit without sending any request
     #[arg(long)]
     dry_run: bool,
@@ -548,7 +551,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         .iter()
         .zip(report_paths)
         .map(|(&target, report_path)| {
-            let prepared = scan::prepare(&catalog, target, &filter).map_err(|e| {
+            let mut prepared = scan::prepare(&catalog, target, &filter).map_err(|e| {
                 let msg = match e {
                     scan::ScanError::PathOverrides(e) => {
                         format!("{}: {e}", targets_path.display())
@@ -562,6 +565,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
                 };
                 CliError::new(EXIT_CONFIG, msg)
             })?;
+            prepared.timeout = Duration::from_secs(args.timeout);
             Ok(Planned {
                 target,
                 prepared,

@@ -16,6 +16,7 @@ SentiHelx sends requests only to URLs listed in `targets.toml` with `owner = tru
 ```
 sentihelx scan <url>... [--profile quick|full | --only <categories>] [--dry-run] [--yes]
                         [--format md|json|sarif] [--report <path>] [--baseline <file>]
+                        [--timeout <seconds>]
                         [--llm <preset>] [--fail-on <severity>]
 sentihelx scan --all    [same flags except --baseline]
 ```
@@ -43,6 +44,7 @@ Plan, progress and the summary go to stderr. The only things written to stdout a
 | `--yes` | Skip the confirmation before the requests. It never adds a target to `targets.toml`. |
 | `--format md\|json\|sarif` | Report format. Default `md`. |
 | `--report <path>` | Where to write the report. Default `sentihelx-report.md`, `sentihelx-report.json` or `sentihelx-report.sarif`, by format. `-` writes the report to stdout and creates no file. An existing file is replaced. |
+| `--timeout <seconds>` | How long each request waits for the target, a whole number from 1 to 60. Default 5. A check whose request runs out is `timed_out`, which with `--fail-on` exits 5 at or above the threshold. Raise it for a staging that starts cold or sits behind a VPN. |
 | `--baseline <file>` | Compare this run with an earlier `--format json` report of the same target. See [Baseline](#baseline). |
 | `--llm <preset>` | Label findings with an LLM: `claude` or `ollama:<model>`. See [LLM triage](#llm-triage). |
 | `--fail-on <severity>` | Exit 4 or 5 when findings reach `low`, `medium`, `high` or `critical`. See [Failing a CI job](#failing-a-ci-job). |

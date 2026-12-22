@@ -8,6 +8,7 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tempfile::TempDir;
 
@@ -476,4 +477,57 @@ fn ca_file_changes_the_fingerprint_by_certificate_not_by_line_endings() {
     assert_ne!(one, fingerprint(None));
     assert_eq!(one, fingerprint(Some(lf.replace('\n', "\r\n"))));
     assert_ne!(one, fingerprint(Some(OTHER_CA.to_owned())));
+}
+
+// ---- --timeout
+
+/// `status` of the first finding against a target that takes `delay` to answer.
+fn status_after(delay: Duration, extra: &[&str]) -> String {
+    let server = serve(move |_| {
+        std::thread::sleep(delay);
+        http("200 OK", "", "slow")
+    });
+    let url = url_of(&server);
+    let dir = project(&url, "");
+    let mut args = vec![
+        "scan", &url, "--yes", "--only", "headers", "--format", "json", "--report", "-",
+    ];
+    args.extend(extra);
+    let doc = report(&run(dir.path(), &args, &[]));
+    doc["findings"][0]["status"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn timeout_sets_how_long_each_request_waits() {
+    let slow = Duration::from_millis(1800);
+    assert_eq!(status_after(slow, &["--timeout", "1"]), "timed_out");
+    assert_eq!(status_after(slow, &["--timeout", "10"]), "ran");
+}
+
+#[test]
+fn timeout_defaults_to_five_seconds() {
+    assert_eq!(status_after(Duration::from_millis(3500), &[]), "ran");
+    assert_eq!(status_after(Duration::from_millis(6500), &[]), "timed_out");
+}
+
+#[test]
+fn timeout_outside_1_to_60_is_refused_before_any_request() {
+    let server = ok_server();
+    let url = url_of(&server);
+    let dir = project(&url, "");
+    for bad in ["0", "61", "1.5", "ten"] {
+        let out = run(dir.path(), &["scan", &url, "--yes", "--timeout", bad], &[]);
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(2), "{bad}: {err}");
+        assert!(err.contains("--timeout"), "{bad}: {err}");
+    }
+    for edge in ["1", "60"] {
+        let out = run(
+            dir.path(),
+            &["scan", &url, "--dry-run", "--timeout", edge],
+            &[],
+        );
+        assert_eq!(out.status.code(), Some(0), "{edge}: {}", stderr(&out));
+    }
+    assert_eq!(server.hits.load(Ordering::SeqCst), 0);
 }
