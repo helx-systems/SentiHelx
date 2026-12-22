@@ -16,6 +16,7 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 ### Added
 
 - Every vulnerable finding carries `issues`, a stable key per problem, in the JSON report and in the brief MCP result ([Issue keys](docs/report-schema.md#issue-keys)). `--baseline` adds `issues_compared` and, per check, the `new`, `fixed` and `not_comparable` keys. The keys also show in the Markdown report, in SARIF (`properties.issues`, with the same results and fingerprints) and in the report viewer.
+- The MCP `scan` tool takes `compare_to_last`: the report then has a `baseline` object comparing each check with the last verdict this server process reached for the target ([compare_to_last](docs/mcp.md#compare_to_last)).
 - `value_env` in `[target.credential]` and in the `[target.auth]` identities reads the credential from an environment variable, so `targets.toml` can be committed without secrets. It only accepts names that start with `SENTIHELX_CRED_`, and the plan says which variable is sent to which URL. An LLM command never gets these variables. It works in `scan` and `mcp`.
 - `ca_file` per target: a PEM bundle of certificate authorities added to the built-in roots, for that target only, so a staging signed by an internal CA can be scanned. Verification stays on. The certificates are part of the fingerprint.
 - `scan --timeout <seconds>` (1 to 60, default 5) sets how long each request waits, for a staging that answers slowly.

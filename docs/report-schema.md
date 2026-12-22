@@ -61,7 +61,7 @@ A unit test in `src/report.rs` fixes the keys listed below. It fails if one is r
 | `target` | object | The scanned target. |
 | `summary` | object | How many findings have each `outcome`: integers `vulnerable`, `ok`, `not_run`, `timed_out`, `degraded`, plus `ran` (`vulnerable` + `ok`). With `ran` at `0` the scan checked nothing, for example because the target was down. Added in 0.4.3. |
 | `findings` | array | One entry per check in the run, in catalog order. |
-| `baseline` | object | Present only when you passed `--baseline`. Never present in MCP results. |
+| `baseline` | object | Present only when you passed `--baseline`, or `compare_to_last` to the MCP `scan` tool when it had something to compare. |
 
 ### target
 

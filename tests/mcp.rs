@@ -271,7 +271,14 @@ fn tools_list_has_exactly_the_four_tools_and_scan_takes_only_the_declared_parame
         ("plan", &["checks", "only", "profile", "target"][..]),
         (
             "scan",
-            &["checks", "detail", "only", "profile", "target"][..],
+            &[
+                "checks",
+                "compare_to_last",
+                "detail",
+                "only",
+                "profile",
+                "target",
+            ][..],
         ),
     ] {
         let s = schema_of(tool);
@@ -719,6 +726,106 @@ fn a_scan_is_brief_by_default_and_full_keeps_the_catalog_text() {
     assert!(text(&r, 0).contains("brief or full"), "{}", text(&r, 0));
     m.finish();
     assert_eq!(t.hits.load(Ordering::SeqCst), before);
+}
+
+/// Two vulnerable headers checks; `extra` also allows inline script in attributes, a new key of one of them.
+fn changing_server(extra: Arc<std::sync::atomic::AtomicBool>) -> Server {
+    serve(move |_| {
+        let csp = if extra.load(Ordering::SeqCst) {
+            "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'"
+        } else {
+            "default-src 'self'; script-src 'self' 'unsafe-inline'"
+        };
+        http(
+            "200 OK",
+            &format!("Content-Security-Policy: {csp}\r\n"),
+            "hello",
+        )
+    })
+}
+
+#[test]
+fn compare_to_last_compares_each_check_with_its_last_verdict() {
+    let extra = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t = changing_server(extra.clone());
+    let (dir, path) = env_for(t.port, false);
+    let mut m = Mcp::start(dir.path(), &path);
+    m.handshake();
+    let scan = |m: &mut Mcp, id: u64, more: Value| {
+        let mut args = json!({"target": url(&t), "only": ["headers"]});
+        let args_map = args.as_object_mut().unwrap();
+        if more.get("checks").is_some() {
+            args_map.remove("only");
+        }
+        args_map.extend(more.as_object().unwrap().clone());
+        let r = m.call(id, "scan", args);
+        assert!(!is_error(&r), "{r}");
+        let report: Value = serde_json::from_str(&text(&r, 1)).unwrap();
+        (r["content"].as_array().unwrap().len(), report, r)
+    };
+    let (blocks, first, r) = scan(
+        &mut m,
+        2,
+        json!({"compare_to_last": true, "detail": "full"}),
+    );
+    assert!(first.get("baseline").is_none(), "{first}");
+    assert_eq!(blocks, 3);
+    assert!(
+        text(&r, 2).contains("nothing to compare"),
+        "{}",
+        text(&r, 2)
+    );
+
+    // One check alone, without asking to compare: it must not narrow what is remembered.
+    let (blocks, one, _) = scan(&mut m, 3, json!({"checks": ["headers-security-basic"]}));
+    assert!(one.get("baseline").is_none() && blocks == 2, "{one}");
+
+    let (blocks, same, _) = scan(
+        &mut m,
+        4,
+        json!({"compare_to_last": true, "detail": "full"}),
+    );
+    assert_eq!(blocks, 2);
+    assert_eq!(same["baseline"]["counts"]["new"], 0, "{same}");
+    assert_eq!(same["baseline"]["counts"]["fixed"], 0, "{same}");
+    assert_eq!(same["baseline"]["counts"]["persisting"], 2, "{same}");
+    assert_eq!(same["baseline"]["issues_compared"], true);
+
+    extra.store(true, Ordering::SeqCst);
+    let (_, worse, _) = scan(&mut m, 5, json!({"compare_to_last": true}));
+    let script = worse["baseline"]["tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["test_id"] == "headers-csp-script-unsafe")
+        .unwrap();
+    assert_eq!(
+        script,
+        &json!({"test_id": "headers-csp-script-unsafe", "class": "new", "new": ["eval"]})
+    );
+
+    // A scan that does not ask to compare still updates what is remembered.
+    extra.store(false, Ordering::SeqCst);
+    scan(&mut m, 7, json!({}));
+    extra.store(true, Ordering::SeqCst);
+    let (_, again, _) = scan(&mut m, 8, json!({"compare_to_last": true}));
+    assert_eq!(again["baseline"]["counts"]["new"], 1, "{again}");
+
+    // A filtered comparison names only what it ran.
+    let (_, filtered, _) = scan(
+        &mut m,
+        6,
+        json!({"checks": ["headers-security-basic"], "compare_to_last": true}),
+    );
+    let ids: Vec<&str> = filtered["baseline"]["tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["test_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["headers-security-basic"], "{filtered}");
+    assert_eq!(filtered["baseline"]["counts"]["not_comparable"], 0);
+    m.finish();
 }
 
 #[test]
