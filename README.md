@@ -125,6 +125,55 @@ To read a JSON report in a browser, open `tools/report-viewer.html` and drop the
 
 Exit codes, every flag and the file formats are in [docs/cli.md](docs/cli.md). The JSON schema is in [docs/report-schema.md](docs/report-schema.md).
 
+## GitHub Actions
+
+The repository is also an action. It downloads one release for the runner (Linux x86_64, macOS, Windows x86_64), checks its SHA-256 (and, from 0.5.1 on, its build attestation), scans one URL and writes the result to the job summary.
+
+First commit a targets file that lists that URL with `owner = true`, and review changes to it like code. The action never creates it: authorizing a target is a person's decision. Leave credentials out of a committed file.
+
+```toml
+# .github/sentihelx-targets.toml
+[[target]]
+url = "https://staging.example.com"
+owner = true
+allowed_methods = ["GET", "OPTIONS"]
+```
+
+```yaml
+jobs:
+  security:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write # only for the SARIF upload
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: scan
+        uses: helx-systems/SentiHelx@<commit-sha> # pin a commit that has action.yml
+        with:
+          url: https://staging.example.com
+          version: "0.5.0"
+          targets: .github/sentihelx-targets.toml
+          fail-on: high
+          format: sarif
+      - if: always() && steps.scan.outputs.report != ''
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: ${{ steps.scan.outputs.report }}
+```
+
+| Input | Default | Meaning |
+|---|---|---|
+| `url` | required | Target URL, listed in the targets file |
+| `version` | required | SentiHelx release to run |
+| `targets` | `targets.toml` | Path to the allowlist |
+| `sha256` | | Expected digest of the runner's archive, instead of the release's `.sha256` file |
+| `fail-on` | `high` | Gate severity; `""` never fails on findings |
+| `baseline` | | Earlier JSON report ([Baseline](docs/cli.md#baseline)) |
+| `format` | `md` | `md`, `json` or `sarif` |
+
+Outputs: `report` (path of the report) and `exit-code`. The step fails with the scan's exit code: 4 for findings at or above `fail-on`, 5 for an incomplete scan.
+
 ## Use it with an AI agent
 
 `sentihelx mcp` serves the checks to an agent over MCP. Give it the absolute path to your `targets.toml`:

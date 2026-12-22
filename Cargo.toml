@@ -9,7 +9,17 @@ repository = "https://github.com/helx-systems/SentiHelx"
 readme = "README.md"
 keywords = ["security", "scanner", "mcp", "headers", "cors"]
 categories = ["command-line-utilities", "web-programming"]
-exclude = ["targets.toml", "expected.toml", "/target"]
+exclude = ["targets.toml", "expected.toml", "/target", "/.github", "/action.yml", "/scripts/action.sh"]
+
+# The release assets are named sentihelx-v<version>-<target> and hold a folder of the same name.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/sentihelx-v{ version }-{ target }.tar.gz"
+bin-dir = "sentihelx-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/sentihelx-v{ version }-{ target }.zip"
+pkg-fmt = "zip"
 
 [features]
 default = ["mcp"]
