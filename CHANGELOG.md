@@ -24,6 +24,11 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 - **`init` no longer writes through a symbolic link.** A `targets.toml` shipped as a link made `init`, or the offer to add a target in `scan`, append to whatever it pointed at. Both now exit 1: pass the real path with `--targets`.
 - **The plan warns when a credential would travel unencrypted.** With `http://` to a host that is not local, `scan --dry-run` and the plan shown before the confirmation now say so. It is a warning: the scan still runs.
 
+### Added
+
+- **GitHub Action** (`action.yml`) for Linux, macOS and Windows runners: it downloads a given release, verifies its SHA-256 (and its attestation from 0.5.1 on), requires a committed targets file, writes the job summary and keeps the exit code of `--fail-on`.
+- Package metadata for crates.io and cargo-binstall, so binstall fetches the release archives instead of compiling.
+
 ### Changed
 
 - **Reports and the LLM prompt no longer hold any response body.** Every response shows `(body omitted, N bytes)`: an open `/admin` put personal data in the report, and a TRACE echo published headers added by a gateway. Verdicts still read the full body. A TRACE finding records that the request header came back, and an `auth-bypass-admin` finding records whether the body has a password field (the verdict says so when it does).
