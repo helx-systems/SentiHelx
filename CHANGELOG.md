@@ -52,6 +52,7 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 - `auth-bypass-admin` compares with a random path next to the protected one (`/app/sentihelx-...` for `/app/admin`), so a single-page app mounted below a prefix is no longer reported as an open panel.
 - `headers-csp-script-unsafe` is `VULNERABLE` when script elements may come from anywhere (`*`, `http:`, `https:`, `data:`) and `'strict-dynamic'` does not override it.
 - `auth-bypass-admin` is `not_run`, not `VULNERABLE`, when the protected path answers 204 with no body.
+- `cookies-flags` and `cookies-samesite` skip a `Set-Cookie` that removes a cookie (empty value, `Max-Age=0` or an `Expires` in a past year).
 
 ## [0.5.0] - 2026-12-21
 

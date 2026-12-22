@@ -809,8 +809,8 @@ impl<'a> Ctx<'a> {
             "cors_matrix" => self.cors(t, log),
             "auth_bypass_baseline" => self.auth_bypass(t, log),
             "idor_cross_identity" => self.idor(t, now, log),
-            "cookie_flags" => self.cookie_flags(t, log),
-            "cookie_samesite" => self.cookie_samesite(t, log),
+            "cookie_flags" => self.cookie_flags(t, now, log),
+            "cookie_samesite" => self.cookie_samesite(t, now, log),
             "security_headers" => self.security_headers(t, log),
             "exposed_files" => self.exposed_files(t, log),
             "methods_allow_dangerous" => self.methods_allow_dangerous(t, log),
@@ -1120,9 +1120,9 @@ impl<'a> Ctx<'a> {
     }
 
     /// Only names and flags of each `Set-Cookie`: the value never leaves this function.
-    fn cookie_flags(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
+    fn cookie_flags(&self, t: &TestDef, now: &str, log: &mut Log) -> Result<String, Stop> {
         let r = self.exec(log, &t.method, path_of(t)?, vec![])?;
-        let lines: Vec<&str> = r.headers_named("set-cookie").collect();
+        let lines = live_cookies(&r, now);
         // Cookies that an error page does set are facts; their absence says nothing about the app.
         if lines.is_empty() {
             if self.leaves_origin(&r) {
@@ -1145,9 +1145,9 @@ impl<'a> Ctx<'a> {
     }
 
     /// Only names and flags of each `Set-Cookie`, like `cookie_flags`. Its own request, as every check does.
-    fn cookie_samesite(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
+    fn cookie_samesite(&self, t: &TestDef, now: &str, log: &mut Log) -> Result<String, Stop> {
         let r = self.exec(log, &t.method, path_of(t)?, vec![])?;
-        let lines: Vec<&str> = r.headers_named("set-cookie").collect();
+        let lines = live_cookies(&r, now);
         if lines.is_empty() {
             return Err(Stop::NotRun("no cookies set".into()));
         }
@@ -1526,6 +1526,40 @@ fn cookie_parts(line: &str) -> (String, Vec<String>) {
         Cow::Borrowed(name) => redact::mask_secrets(name),
     };
     (name, parts.map(|a| a.trim().to_ascii_lowercase()).collect())
+}
+
+/// The `Set-Cookie` lines that set a cookie: one with an empty value or already expired removes it, and its
+/// flags protect nothing.
+fn live_cookies<'a>(r: &'a Resp, now: &str) -> Vec<&'a str> {
+    // shortcut: an `Expires` earlier this same year counts as live (it errs towards judging it).
+    let year: u32 = now.get(..4).and_then(|y| y.parse().ok()).unwrap_or(0);
+    r.headers_named("set-cookie")
+        .filter(|line| !removes_cookie(line, year))
+        .collect()
+}
+
+fn removes_cookie(line: &str, year: u32) -> bool {
+    let mut parts = line.split(';');
+    let value = parts.next().and_then(|c| c.split_once('=')).map(|(_, v)| v);
+    if value.is_some_and(|v| matches!(v.trim(), "" | "\"\"")) {
+        return true;
+    }
+    let attr = |name: &str| {
+        line.split(';').skip(1).find_map(|a| {
+            let (k, v) = a.split_once('=')?;
+            k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+        })
+    };
+    // `Max-Age` wins over `Expires` (RFC 6265 5.3).
+    if let Some(max_age) = attr("max-age").and_then(|v| v.parse::<i64>().ok()) {
+        return max_age <= 0;
+    }
+    attr("expires").is_some_and(|date| {
+        date.split([' ', '-'])
+            .filter(|token| token.len() == 4)
+            .find_map(|token| token.parse::<u32>().ok())
+            .is_some_and(|y| y < year)
+    })
 }
 
 /// RFC 6265 5.2: the attribute is recognized by its name; the value of `HttpOnly=x` is ignored.
@@ -6558,5 +6592,29 @@ path_template = \"/r/{id}\"",
             f.status,
             f.evidence
         );
+    }
+
+    #[test]
+    fn runner_cookies_that_are_being_deleted_are_not_judged() {
+        for line in [
+            "flash=; Path=/",
+            "flash=deleted; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+            "flash=x; Max-Age=0; SameSite=None",
+        ] {
+            let fx = spawn(move |_| reply(200, &[("Set-Cookie", line)], "ok"));
+            let flags = run_one("cookie_flags", "GET", "path = \"/\"", &fx, None);
+            assert_eq!(flags.evidence, "OK: no cookies", "{line}");
+            let samesite = run_one("cookie_samesite", "GET", "path = \"/\"", &fx, None);
+            assert!(matches!(samesite.status, Status::NotRun(_)), "{line}");
+        }
+        for line in [
+            "sid=x; Path=/; Expires=Wed, 01 Jan 2098 00:00:00 GMT",
+            "sid=x; Max-Age=60; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+            "sid=x; Path=/",
+        ] {
+            let fx = spawn(move |_| reply(200, &[("Set-Cookie", line)], "ok"));
+            let flags = run_one("cookie_flags", "GET", "path = \"/\"", &fx, None);
+            assert!(flags.evidence.starts_with("VULNERABLE"), "{line}");
+        }
     }
 }
