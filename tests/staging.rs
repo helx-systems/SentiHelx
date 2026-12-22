@@ -626,7 +626,8 @@ fn several_formats_refuse_a_single_report_path_and_repeats_before_any_request() 
     .unwrap();
     let base = ["scan", url.as_str(), "--yes", "--format", "json,sarif"];
     let path_message = "--format with several formats writes one file per format";
-    let cases: [(&[&str], &[(&str, &OsStr)], i32, &str); 5] = [
+    type Case<'a> = (&'a [&'a str], &'a [(&'a str, &'a OsStr)], i32, &'a str);
+    let cases: [Case; 5] = [
         (&["--report", "out.json"], &[], 1, path_message),
         (&["--report", "-"], &[], 1, path_message),
         (
