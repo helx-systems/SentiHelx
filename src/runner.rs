@@ -677,6 +677,22 @@ impl<'a> Ctx<'a> {
             })
     }
 
+    /// Whether `r`, the answer to `path`, redirects to the same path plus `/`.
+    fn adds_slash(&self, path: &str, r: &Resp) -> bool {
+        let (Ok(sent), Some(location), true) = (
+            self.target.request_path(path),
+            r.header("location"),
+            r.is_redirect(),
+        ) else {
+            return false;
+        };
+        Url::parse(&format!("{}{sent}", self.origin)).is_ok_and(|from| {
+            from.join(location).is_ok_and(|to| {
+                to.origin() == from.origin() && to.path() == format!("{}/", from.path())
+            })
+        })
+    }
+
     /// A 401 or a 500 that a second, unrelated page answers too is the whole site's answer (an access wall, a
     /// broken deploy): the check cannot see the app. `path` is the one that answered `status`.
     fn site_wide(
@@ -881,6 +897,12 @@ impl<'a> Ctx<'a> {
         let protected = self.exec(log, &t.method, path_of(t)?, vec![])?;
         if self.leaves_origin(&protected) {
             return Err(off_origin_not_run(path_of(t)?, protected.status));
+        }
+        if self.adds_slash(path_of(t)?, &protected) {
+            return Err(Stop::NotRun(format!(
+                "{0} redirects to {0}/, where the page is: set [target.paths] auth-bypass-admin = \"{0}/\"",
+                path_of(t)?
+            )));
         }
         let baseline = self.exec(log, &t.method, &format!("/sentihelx-{random}"), vec![])?;
         if protected.status == baseline.status {
@@ -6110,5 +6132,28 @@ path_template = \"/r/{id}\"",
         };
         assert!(why.contains("public"), "{why}");
         assert_eq!(fx.hits(), 4);
+    }
+
+    #[test]
+    fn runner_auth_bypass_redirect_to_the_same_path_with_a_slash_is_not_run() {
+        let fx = spawn(|r| match r.path.as_str() {
+            "/admin" => reply(301, &[("Location", "/admin/")], ""),
+            "/admin/" => reply(200, &[], "users"),
+            _ => reply(404, &[], "nf"),
+        });
+        let f = run_one(
+            "auth_bypass_baseline",
+            "GET",
+            "path = \"/admin\"",
+            &fx,
+            None,
+        );
+        let Status::NotRun(why) = &f.status else {
+            panic!("{:?}: {}", f.status, f.evidence)
+        };
+        assert!(
+            why.contains("[target.paths] auth-bypass-admin = \"/admin/\""),
+            "{why}"
+        );
     }
 }
