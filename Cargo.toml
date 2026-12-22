@@ -9,7 +9,6 @@ repository = "https://github.com/helx-systems/SentiHelx"
 readme = "README.md"
 keywords = ["security", "scanner", "mcp", "headers", "cors"]
 categories = ["command-line-utilities", "web-programming"]
-homepage = "https://github.com/helx-systems/SentiHelx"
 exclude = ["targets.toml", "expected.toml", "/target", "/.github", "/action.yml", "/scripts/action.sh"]
 
 # The release assets are named sentihelx-v<version>-<target> and hold a folder of the same name.
