@@ -667,6 +667,38 @@ impl<'a> Ctx<'a> {
         Ok(resp)
     }
 
+    /// A 401 or a 500 that a second, unrelated page answers too is the whole site's answer (an access wall, a
+    /// broken deploy): the check cannot see the app. `path` is the one that answered `status`.
+    fn site_wide(
+        &self,
+        log: &mut Log,
+        path: &str,
+        status: u16,
+        headers: Vec<(String, String)>,
+    ) -> Result<(), Stop> {
+        if !matches!(status, 401 | 500) {
+            return Ok(());
+        }
+        if !config::method_allowed(self.target, "GET") {
+            return Err(Stop::NotRun(format!(
+                "{path} answered {status} and GET is not in allowed_methods, so whether the whole site does cannot be told: allow it"
+            )));
+        }
+        let random = nonce();
+        let other = if path == "/" {
+            log.probes.push(random.clone());
+            format!("/sentihelx-{random}")
+        } else {
+            "/".to_string()
+        };
+        if self.exec(log, "GET", &other, headers)?.status == status {
+            return Err(Stop::NotRun(format!(
+                "the whole site answers {status}, so the check cannot see the app: scan an environment without the access wall or the error"
+            )));
+        }
+        Ok(())
+    }
+
     /// The header `[target.credential]` travels in, for a check in `CREDENTIAL_CHECKS`. A header of the same
     /// name already set by the check wins (cors sets `Origin`), so nothing is sent twice.
     fn credential_header(
@@ -709,6 +741,7 @@ impl<'a> Ctx<'a> {
         if r.is_redirect() {
             return Err(redirect_not_run(path, r.status));
         }
+        self.site_wide(log, path, r.status, vec![])?;
         let policies: Vec<&str> = r
             .headers_named("content-security-policy")
             .flat_map(|v| v.split(','))
@@ -773,6 +806,7 @@ impl<'a> Ctx<'a> {
         let path = path_of(t)?;
         let mut found = None;
         let mut preflight_cors = false;
+        let mut preflight_status = 0;
         // Lookalikes of the own origin: what an `endsWith(host)` or `startsWith(origin)` allowlist lets in.
         let host = self.origin.split_once("://").map_or("", |(_, host)| host);
         let suffix = format!("https://evil{host}");
@@ -790,9 +824,15 @@ impl<'a> Ctx<'a> {
             ];
             let r = self.exec(log, &t.method, path, headers)?;
             preflight_cors |= r.header("access-control-allow-origin").is_some();
+            preflight_status = r.status;
             if origin != self.origin && reflects_with_credentials(&r, origin) && found.is_none() {
                 found = Some(origin.to_string());
             }
+        }
+        if found.is_none() {
+            // With an Origin, like every request of this check, so no other header takes its name.
+            let origin = vec![("Origin".into(), self.origin.clone())];
+            self.site_wide(log, path, preflight_status, origin)?;
         }
         // Some servers answer CORS only on the request itself (nginx `add_header`, Express routes).
         if found.is_none() && !preflight_cors {
@@ -825,6 +865,9 @@ impl<'a> Ctx<'a> {
         log.probes.push(random.clone());
         let protected = self.exec(log, &t.method, path_of(t)?, vec![])?;
         let baseline = self.exec(log, &t.method, &format!("/sentihelx-{random}"), vec![])?;
+        if protected.status == baseline.status {
+            self.site_wide(log, path_of(t)?, protected.status, vec![])?;
+        }
         let distinct = !baseline.is_2xx() || protected.body != baseline.body;
         // A catch-all that changes on every request differs from any baseline: a second random path tells.
         if protected.is_2xx() && baseline.is_2xx() && distinct {
@@ -930,6 +973,10 @@ impl<'a> Ctx<'a> {
     fn cookie_flags(&self, t: &TestDef, log: &mut Log) -> Result<String, Stop> {
         let r = self.exec(log, &t.method, path_of(t)?, vec![])?;
         let lines: Vec<&str> = r.headers_named("set-cookie").collect();
+        // Cookies that an error page does set are facts; their absence says nothing about the app.
+        if lines.is_empty() {
+            self.site_wide(log, path_of(t)?, r.status, vec![])?;
+        }
         let mut verdict = cookie_verdict(&lines, self.origin.starts_with("https://"));
         let cookie_credential = self
             .target
@@ -960,6 +1007,7 @@ impl<'a> Ctx<'a> {
         // The browser renders no page from a redirect, so nosniff, Referrer-Policy and framing apply to the
         // page it lands on; HSTS and a version banner apply to any response.
         let redirect = r.is_redirect();
+        self.site_wide(log, path, r.status, vec![])?;
         let mut missing = Vec::new();
         if !redirect {
             if !r.headers_named("x-content-type-options").any(|v| {
@@ -1197,6 +1245,10 @@ impl<'a> Ctx<'a> {
                     r.body.len()
                 ));
             }
+        }
+        if found.is_empty() {
+            let asked = format!("{base}/sentihelx-{random}");
+            self.site_wide(log, &asked, baseline.status, vec![])?;
         }
         Ok(if found.is_empty() {
             format!(
@@ -5270,11 +5322,11 @@ path_template = \"/r/{id}\"",
         }
 
         #[test]
-        fn only_the_listed_checks_send_it_and_ten_of_thirty_one_requests_carry_it() {
+        fn only_the_listed_checks_send_it_and_ten_of_thirty_three_requests_carry_it() {
             let (fx, seen) = gated("authorization", format!("Bearer {CANARY}"));
             let findings = scan(&fx, &target_with(&fx, Some(bearer())));
             // The wall answers 401 to the anonymous redirect probes: no 3xx, so all six are sent and none is OK.
-            assert_eq!(seen.lock().unwrap().len(), 31);
+            assert_eq!(seen.lock().unwrap().len(), 33);
             assert_eq!(count(&seen, "authorization"), 10);
             // One header per request, never two.
             for (_, headers) in seen.lock().unwrap().iter() {
@@ -5287,13 +5339,9 @@ path_template = \"/r/{id}\"",
                 .map(|f| f.test_id.as_str())
                 .collect();
             assert_eq!(authenticated, CREDENTIAL_TESTS);
-            // The anonymous checks send nothing: auth-bypass sees the wall and that stays its result.
+            // The anonymous checks send nothing: auth-bypass sees only the wall, so it says it did not run.
             let bypass = by_id(&findings, "auth-bypass-admin");
-            assert_eq!(bypass.status, Status::Ran);
-            assert_eq!(
-                bypass.evidence,
-                "OK: the protected path answers 401 and the baseline 401"
-            );
+            assert!(matches!(bypass.status, Status::NotRun(_)));
             assert!(
                 bypass.response.contains("(body omitted, 14 bytes)"),
                 "{}",
@@ -5326,16 +5374,11 @@ path_template = \"/r/{id}\"",
             let findings = scan(&fx, &target_with(&fx, None));
             assert_eq!(count(&seen, "authorization"), 0);
             assert!(findings.iter().all(|f| !f.authenticated));
-            // The wall sets no cookie, so cookies-samesite has nothing to read, and its 401 to a GET says
-            // nothing about CORS; the other four answer.
+            // The wall answers 401 to every page, so none of the six can see the app.
             assert!(findings
                 .iter()
                 .filter(|f| CREDENTIAL_TESTS.contains(&f.test_id.as_str()))
-                .filter(|f| !matches!(
-                    f.test_id.as_str(),
-                    "cookies-samesite" | "cors-reflected-credentials"
-                ))
-                .all(|f| f.status == Status::Ran));
+                .all(|f| matches!(f.status, Status::NotRun(_))));
             assert_eq!(
                 by_id(&findings, "cookies-samesite").status,
                 Status::NotRun("no cookies set".into())
@@ -5580,9 +5623,11 @@ path_template = \"/r/{id}\"",
                 );
                 assert!(f.authenticated, "{id}: the request did carry it");
             }
-            // Anonymous checks: a 401 is their normal answer.
-            assert_eq!(by_id(&findings, "auth-bypass-admin").status, Status::Ran);
-            assert_eq!(by_id(&findings, "exposed-files").status, Status::Ran);
+            // Anonymous checks: a 401 on the whole site is not a rejected credential, and they cannot see past it.
+            for id in ["auth-bypass-admin", "exposed-files"] {
+                let status = &by_id(&findings, id).status;
+                assert!(matches!(status, Status::NotRun(_)), "{id}: {status:?}");
+            }
 
             let fx = spawn(|_| reply(403, &[], "forbidden"));
             let findings = scan(&fx, &target_with(&fx, Some(bearer())));
@@ -5886,5 +5931,77 @@ path_template = \"/r/{id}\"",
             panic!("{:?}: {}", missing.status, missing.evidence)
         };
         assert!(why.contains("[target.paths]"), "{why}");
+    }
+
+    const SITE_CHECKS: [(&str, &str, &str); 6] = [
+        ("csp_script_unsafe_inline", "GET", "path = \"/\""),
+        ("csp_style_unsafe_inline", "GET", "path = \"/\""),
+        ("cookie_flags", "GET", "path = \"/\""),
+        ("security_headers", "GET", "path = \"/\""),
+        ("auth_bypass_baseline", "GET", "path = \"/admin\""),
+        ("exposed_files", "GET", "path = \"/\""),
+    ];
+
+    #[test]
+    fn runner_a_401_or_500_on_the_whole_site_is_not_run() {
+        for status in [401, 500] {
+            let fx = spawn(move |_| reply(status, &[], "wall"));
+            for (check, method, path) in SITE_CHECKS
+                .into_iter()
+                .chain([("cors_matrix", "OPTIONS", "path = \"/api/*\"")])
+            {
+                let f = run_one(check, method, path, &fx, None);
+                let Status::NotRun(why) = &f.status else {
+                    panic!("{check} {status}: {:?} {}", f.status, f.evidence)
+                };
+                assert!(why.contains("whole site"), "{check}: {why}");
+            }
+        }
+    }
+
+    #[test]
+    fn runner_a_401_or_500_on_one_route_is_still_judged() {
+        // Only the protected path refuses: that is the OK auth-bypass looks for, even if unknown paths 401 too.
+        let fx = spawn(|r| {
+            if r.path == "/" {
+                reply(200, &[], "home")
+            } else {
+                reply(401, &[], "no")
+            }
+        });
+        let f = run_one(
+            "auth_bypass_baseline",
+            "GET",
+            "path = \"/admin\"",
+            &fx,
+            None,
+        );
+        assert!(f.evidence.starts_with("OK"), "{:?}", f.status);
+        // A broken home page on a site whose other paths answer normally is still the home page's headers.
+        let fx = spawn(|r| {
+            if r.path == "/" {
+                reply(500, &[], "boom")
+            } else {
+                reply(404, &[], "nf")
+            }
+        });
+        let f = run_one("security_headers", "GET", "path = \"/\"", &fx, None);
+        assert!(f.evidence.starts_with("VULNERABLE"), "{:?}", f.status);
+        // An open panel on a site that refuses everything else is still a finding.
+        let fx = spawn(|r| {
+            if r.path == "/admin" {
+                reply(200, &[], "panel")
+            } else {
+                reply(401, &[], "no")
+            }
+        });
+        let f = run_one(
+            "auth_bypass_baseline",
+            "GET",
+            "path = \"/admin\"",
+            &fx,
+            None,
+        );
+        assert!(f.evidence.starts_with("VULNERABLE"), "{:?}", f.status);
     }
 }
