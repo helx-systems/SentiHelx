@@ -155,7 +155,7 @@ sentihelx scan <url> --llm claude
 sentihelx scan <url> --llm ollama:llama3.1:8b
 ```
 
-The model sees the redacted evidence of each finding, which comes from the target. The presets run the model in text-only mode with no tools. `--llm claude` sends that evidence to Claude through the Claude Code CLI; `ollama` keeps it on your machine.
+The model sees the redacted evidence of each finding, which comes from the target: the request, the response status and headers, and no response body. The presets run the model in text-only mode with no tools. `--llm claude` sends that evidence to Claude through the Claude Code CLI; `ollama` keeps it on your machine.
 
 ## Results: how often the LLM label is right
 
@@ -194,9 +194,9 @@ Intervals are Clopper-Pearson. With 20 cases they overlap almost entirely, so th
 ## Known limits
 
 - Twelve low-impact checks: a few GET and OPTIONS requests each, one TRACE if you allow it, and up to six GETs to probe a redirect. No exploitation or fuzzing, and PUT, DELETE and PATCH are never sent, whatever `allowed_methods` says. They look at what the server sends back; they do not test your application logic. A clean run covers only what each check probes.
-- Reports mask common secret shapes, but not every one. An opaque token with no recognizable prefix, loose hex or base64, or a cookie reflected in HTML passes through. Read a report before you share it.
+- Reports never hold a response body. They mask common secret shapes in headers and URLs, but not every one: an opaque token with no recognizable prefix or loose hex or base64 passes through. Read a report before you share it.
 - `cookies-flags` cannot judge `Secure` on an `http://` target and skips it (`cookies-samesite` does flag `SameSite=None` without `Secure` on http). It exempts `XSRF-TOKEN` and `csrftoken` from `HttpOnly`, and no other cookie.
-- `auth-bypass-admin` cannot tell a login page from an admin page. It flags any 2xx that differs from the random path, and says to verify by hand.
+- `auth-bypass-admin` cannot tell a login page from an admin page. It flags any 2xx that differs from the random path, says when the body has a password field, and asks to verify by hand.
 - CSP analysis is best effort. `Content-Security-Policy-Report-Only` and `style-src-attr` are not evaluated.
 - Redirects are never followed. The check evaluates the 3xx answer. The two CSP checks and the page headers of `headers-security-basic` (nosniff, Referrer-Policy, framing) are `not_run` on a 3xx, since a browser renders no page from it; HSTS and the version banner are still read. Point `[target.paths]` at the page the redirect lands on. `open-redirect-param` therefore does not see a redirect that follows a login by POST, and with no 3xx on `/login` (a single-page app, a WAF's 403, a 404) it is `not_run`, never `OK`. Set another path with `[target.paths]`.
 - `methods-trace-enabled` is `OK` only on a 405 or 501. A 403, a 404 or a 200 without the echo cannot tell whether TRACE is on, so it is `not_run`.

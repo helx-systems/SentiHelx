@@ -4,6 +4,21 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+### Changed
+
+- **Reports and the LLM prompt no longer hold any response body.** Every response shows `(body omitted, N bytes)`: an open `/admin` put personal data in the report, and a TRACE echo published headers added by a gateway. Verdicts still read the full body. A TRACE finding records that the request header came back, and an `auth-bypass-admin` finding records whether the body has a password field (the verdict says so when it does).
+- A response header value or `Location` over 8 KiB is replaced by its size.
+
+### Security
+
+- Declared credentials are also masked in their percent-decoded form.
+- A comma no longer cuts the masking of a sensitive URL query value or of a password in the userinfo, and `sig` (Azure SAS) is a sensitive URL name.
+- A JWE with an empty encrypted key, and the last two segments of any JWE, are masked.
+- Token-shaped cookie names are masked in the cookie verdicts.
+- Bidirectional controls and invisible characters are removed from text that comes from the target or the model.
+- A `targets.toml` parse error no longer repeats part of a value with escaped quotes or containing `, expected`.
+- The stderr of `--llm-cmd` is masked before it is truncated into the report.
+
 ## [0.5.0] - 2026-12-21
 
 ### Upgrading from 0.4.3

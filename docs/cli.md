@@ -149,7 +149,7 @@ The first Ctrl+C stops the run and writes no report. The second ends the process
 
 ### LLM triage
 
-Without an LLM, every finding gets the label `needs_review` and the run prints a notice. With one, SentiHelx sends the redacted evidence of each finding and the check's `criterion` to the model in one call. The model returns a label per finding: `confirmed`, `likely_fp` or `needs_review`. It never sets severity; severity comes from the catalog.
+Without an LLM, every finding gets the label `needs_review` and the run prints a notice. With one, SentiHelx sends the redacted evidence of each finding and the check's `criterion` to the model in one call. The evidence is the request and the response headers; response bodies are not sent. The model returns a label per finding: `confirmed`, `likely_fp` or `needs_review`. It never sets severity; severity comes from the catalog.
 
 The call times out after 50 seconds. If the model fails, times out or answers out of schema, the run continues with `needs_review` labels and a warning. A failed triage does not fail the run, but `--fail-on` still applies: a check that ran `VULNERABLE` at or above the threshold exits 4, with or without a working LLM.
 
@@ -301,7 +301,7 @@ expires_at = "2099-12-31T00:00:00Z"
 
 Unknown keys, a malformed `expires_at` or a misspelled table abort the load with exit 1.
 
-`idor-second-identity` asks for `GET /api/resource/{id}` using `identity_b`'s credential and `identity_a`'s `resource_id`. A 2xx answer with a body means identity B can read A's resource. The report keeps only the status and the size of that body (`body omitted, N bytes`): it is A's data, so it never reaches the report or the LLM prompt. If `identity_b` has expired, or there is no `[target.auth]`, the check is `not_run`.
+`idor-second-identity` asks for `GET /api/resource/{id}` using `identity_b`'s credential and `identity_a`'s `resource_id`. A 2xx answer with a body means identity B can read A's resource. As with every check, the report keeps only the status, the headers and the size of that body (`body omitted, N bytes`): A's data never reaches the report or the LLM prompt. If `identity_b` has expired, or there is no `[target.auth]`, the check is `not_run`.
 
 ### Credential
 
@@ -328,7 +328,7 @@ A bad value, a wrong `name` or an unknown key aborts the load with exit 1. No me
 
 **What the report says.** A finding from a check that sent it has `"authenticated": true` in the JSON report, `[auth]` after its status in Markdown and `properties.authenticated` in SARIF. An `OK` without that mark was seen without the credential. A `401` to a request that carried the credential gives `degraded` with the reason `credential rejected (401)`, never a pass, so a dead session shows up instead of an empty result. A `403` is not treated that way, because it can be the finding. With `type = "cookie"`, if the page sets no cookie, `cookies-flags` says the session cookie came from `targets.toml` and its flags were not checked: the check never saw the server set it. With `--fail-on`, a degraded check at or above the threshold exits 5.
 
-**What is never shown.** The value, its percent-encoded and JSON-escaped forms, and the part after the scheme in `Basic <token>` (when it has 8 characters or more) are masked in the request, the response, the verdict, the notes and every error. The request line shows the header as `[REDACTED]` whatever its name. The body of a response to a request that carried the credential is left out of the report and of the LLM prompt (`body omitted, N bytes`): a page seen through a login can hold personal data and tokens SentiHelx does not know. The six checks read only headers.
+**What is never shown.** The value, its percent-encoded, percent-decoded and JSON-escaped forms, and the part after the scheme in `Basic <token>` (when it has 8 characters or more) are masked in the request, the response, the verdict, the notes and every error. The request line shows the header as `[REDACTED]` whatever its name. No response body enters the report or the LLM prompt (`body omitted, N bytes`), with or without the credential: a page can hold personal data and tokens SentiHelx does not know. The six checks that send the credential read only headers.
 
 **An expired credential** (`expires_at` in the past) is an error before any request: exit 1, or a tool error in the MCP server, with the date and what to change. It is not a `not_run`, which `--fail-on` would let through. `idor-second-identity` is different: an expired `identity_b` gives `not_run`. The date is checked again right before each target's first request, so one that expires after the plan, while you confirm or while earlier targets run, is still an error with nothing sent. Only a credential that expires in the middle of a target's run reaches it, and the target's 401 makes the six checks `degraded`.
 
