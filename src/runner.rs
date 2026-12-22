@@ -1609,6 +1609,7 @@ mod tests {
 
     fn identity(type_: IdentityType, value: &str, id: &str, expires: Option<&str>) -> Identity {
         Identity {
+            value_env: None,
             type_,
             value: value.into(),
             resource_id: id.into(),
@@ -3016,6 +3017,7 @@ mod tests {
             type_: config::CredentialType::Bearer,
             name: None,
             value: "CANARY-trace-cred".into(),
+            value_env: None,
             expires_at: None,
         };
         let f = run_trace(&fx, true, Some(credential));
@@ -3333,6 +3335,7 @@ mod tests {
             type_: config::CredentialType::Bearer,
             name: None,
             value: "CANARY-redirect-cred".into(),
+            value_env: None,
             expires_at: None,
         });
         t.paths.insert("t".into(), "/signin".into());
@@ -4891,6 +4894,7 @@ path_template = \"/r/{id}\"",
 
         fn credential(type_: CredentialType, name: Option<&str>, value: &str) -> Credential {
             Credential {
+                value_env: None,
                 type_,
                 name: name.map(str::to_string),
                 value: value.into(),

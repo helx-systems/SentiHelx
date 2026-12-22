@@ -1,6 +1,7 @@
 //! Loading and validation of `catalog.toml` and `targets.toml`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
@@ -86,6 +87,17 @@ pub struct Target {
     pub credential: Option<Credential>,
 }
 
+/// Stands for "`value` was not written". It is not printable, so it can never pass as a credential.
+const NO_VALUE: &str = "\0";
+
+fn no_value() -> String {
+    NO_VALUE.to_owned()
+}
+
+/// `value_env` may only name these. Without the prefix, the `targets.toml` of a cloned repository could send any
+/// variable of the environment (a cloud key, the LLM key) to a server that the same file declares.
+const VALUE_ENV_PREFIX: &str = "SENTIHELX_CRED_";
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Auth {
@@ -105,7 +117,11 @@ pub enum IdentityType {
 pub struct Identity {
     #[serde(rename = "type")]
     pub type_: IdentityType,
+    #[serde(default = "no_value")]
     pub value: String,
+    /// Environment variable `value` is read from; excludes `value` in the file.
+    #[serde(default)]
+    pub value_env: Option<String>,
     pub resource_id: String,
     pub expires_at: Option<String>,
     pub label: Option<String>,
@@ -152,7 +168,11 @@ pub struct Credential {
     #[serde(rename = "type")]
     pub type_: CredentialType,
     pub name: Option<String>,
+    #[serde(default = "no_value")]
     pub value: String,
+    /// Environment variable `value` is read from; excludes `value` in the file.
+    #[serde(default)]
+    pub value_env: Option<String>,
     pub expires_at: Option<String>,
 }
 
@@ -195,6 +215,12 @@ pub enum ConfigError {
     /// Catalog `path` or `path_template` the redactor would alter; the value is not repeated.
     MaskedCatalogPath {
         test_id: String,
+    },
+    /// `value`, `value_env` or `ca_file` of a target. `detail` never holds a value read from them.
+    Source {
+        url: String,
+        field: &'static str,
+        detail: String,
     },
     MissingIdPlaceholder {
         test_id: String,
@@ -383,6 +409,9 @@ impl fmt::Display for ConfigError {
                 "target {}: {identity}.expires_at is not a valid RFC 3339 date: {detail}. Fix: use a date like 2099-12-31T00:00:00Z or remove expires_at",
                 redact_urls(url)
             ),
+            Self::Source { url, field, detail } => {
+                write!(f, "target {}: {field}: {detail}", redact_urls(url))
+            }
             Self::InvalidCredential { url, detail } => write!(
                 f,
                 "target {}: invalid [target.credential]: {detail}",
@@ -835,6 +864,7 @@ pub fn load_targets(src: &str) -> Result<Targets, ConfigError> {
                 ("identity_a", &auth.identity_a),
                 ("identity_b", &auth.identity_b),
             ] {
+                check_value_source(&t.url, identity, &id.value, id.value_env.as_deref())?;
                 if let Some(detail) = resource_id_error(&id.resource_id) {
                     return Err(ConfigError::InvalidResourceId {
                         url: t.url.clone(),
@@ -911,14 +941,10 @@ fn validate_credential(url: &str, c: &Credential) -> Result<(), ConfigError> {
         (_, Some(_)) => return Err(invalid("name is only for type = \"header\"")),
         (_, None) => {}
     }
-    if !(8..=4096).contains(&c.value.len()) {
-        return Err(invalid("value must be 8 to 4096 bytes"));
-    }
-    // Printable ASCII only: the header value must parse, and a CR or LF would split the request.
-    if !c.value.bytes().all(|b| (0x20..0x7f).contains(&b)) {
-        return Err(invalid(
-            "value must be printable ASCII (no CR, LF, tab, control or non-ASCII characters)",
-        ));
+    check_value_source(url, "credential", &c.value, c.value_env.as_deref())?;
+    // A `value_env` one is checked once read (`load_allowlist`).
+    if c.value_env.is_none() {
+        validate_credential_value(url, &c.value)?;
     }
     if let Some(v) = &c.expires_at {
         OffsetDateTime::parse(v, &Rfc3339).map_err(|e| ConfigError::InvalidExpiresAt {
@@ -928,6 +954,107 @@ fn validate_credential(url: &str, c: &Credential) -> Result<(), ConfigError> {
         })?;
     }
     Ok(())
+}
+
+fn validate_credential_value(url: &str, value: &str) -> Result<(), ConfigError> {
+    let invalid = |detail: &'static str| ConfigError::InvalidCredential {
+        url: url.to_owned(),
+        detail,
+    };
+    if !(8..=4096).contains(&value.len()) {
+        return Err(invalid("value must be 8 to 4096 bytes"));
+    }
+    // Printable ASCII only: the header value must parse, and a CR or LF would split the request.
+    if !value.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        return Err(invalid(
+            "value must be printable ASCII (no CR, LF, tab, control or non-ASCII characters)",
+        ));
+    }
+    Ok(())
+}
+
+/// Exactly one of `value` and `value_env`, the latter a name with the credential prefix. The name is not
+/// repeated when it is refused: it may be a secret pasted in the wrong field.
+fn check_value_source(
+    url: &str,
+    field: &'static str,
+    value: &str,
+    value_env: Option<&str>,
+) -> Result<(), ConfigError> {
+    let invalid = |detail: String| {
+        Err(ConfigError::Source {
+            url: url.to_owned(),
+            field,
+            detail,
+        })
+    };
+    if (value == NO_VALUE) == value_env.is_none() {
+        return invalid("set exactly one of value and value_env".into());
+    }
+    let Some(name) = value_env else {
+        return Ok(());
+    };
+    let well_formed = name.len() <= 128
+        && name.strip_prefix(VALUE_ENV_PREFIX).is_some_and(|rest| {
+            !rest.is_empty()
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        });
+    if !well_formed {
+        return invalid(format!(
+            "value_env must be {VALUE_ENV_PREFIX} followed by A-Z, 0-9 or _"
+        ));
+    }
+    Ok(())
+}
+
+/// The value of the variable `name`. Errors name the variable, never its content.
+fn read_value_env(
+    url: &str,
+    field: &'static str,
+    name: &str,
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> Result<String, ConfigError> {
+    let problem = match env(name).map(OsString::into_string) {
+        Some(Ok(v)) if !v.is_empty() => return Ok(v),
+        Some(Ok(_)) => "is empty",
+        Some(Err(_)) => "is not valid UTF-8",
+        None => "is not set",
+    };
+    Err(ConfigError::Source {
+        url: url.to_owned(),
+        field,
+        detail: format!("environment variable {name} {problem}"),
+    })
+}
+
+/// `load_targets` plus everything a scan reads from outside the file: the `value_env` variables. `scan` and `mcp`
+/// use this one; `init` uses `load_targets`, so adding a target needs no secret of the others.
+pub fn load_allowlist(
+    src: &str,
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> Result<Targets, ConfigError> {
+    let mut targets = load_targets(src)?;
+    for t in &mut targets.targets {
+        if let Some(auth) = &mut t.auth {
+            for (field, id) in [
+                ("identity_a", &mut auth.identity_a),
+                ("identity_b", &mut auth.identity_b),
+            ] {
+                if let Some(name) = &id.value_env {
+                    id.value = read_value_env(&t.url, field, name, env)?;
+                }
+            }
+        }
+        if let Some(c) = &mut t.credential {
+            if let Some(name) = &c.value_env {
+                c.value = read_value_env(&t.url, "credential", name, env)?;
+                validate_credential_value(&t.url, &c.value)?;
+            }
+        }
+    }
+    Ok(targets)
 }
 
 /// Refuses a target whose credential has expired (`expires_at <= now`): scanning with a dead session would
@@ -1476,6 +1603,7 @@ allowed_methods = ["GET", "HEAD", "OPTIONS"]
 
     fn identity(expires_at: Option<&str>) -> Identity {
         Identity {
+            value_env: None,
             type_: IdentityType::Cookie,
             value: "session=abc".into(),
             resource_id: "42".into(),

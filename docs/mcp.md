@@ -130,6 +130,7 @@ A scan sends about 25 requests and each one times out after 5 seconds. Against t
 
 ## Rules the server enforces
 
+- A `value_env` variable ([credentials from the environment](cli.md#credentials-from-the-environment)) is read at startup from the environment your client gives the server, and a missing one stops the server. `plan` adds `value_env` to `credential`, and `identities_value_env` for the two identities, with the variable names only.
 - It reads `targets.toml` once at startup. Editing the file while the server runs changes nothing until you restart it.
 - No tool adds, edits or removes a target. No tool takes a file path, an LLM setting, a baseline or a `yes` flag.
 - A URL that is not in the list is refused before any request or DNS lookup. The refusal tells the agent to call `list_targets`.

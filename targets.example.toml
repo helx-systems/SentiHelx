@@ -21,6 +21,7 @@ allow_private = true  # Explicitly required for loopback / private-IP targets
 # [target.credential]
 # type = "bearer"
 # value = "session-token-of-a-test-user"
+# value_env = "SENTIHELX_CRED_STAGING"  # Instead of value: read it from this variable (also in [target.auth])
 # expires_at = "2099-12-31T00:00:00Z"
 
 # Authentication for checks that need two identities (e.g. idor-second-identity)

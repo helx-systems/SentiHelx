@@ -397,6 +397,11 @@ struct Planned<'a> {
     report_path: PathBuf,
 }
 
+/// The allowlist as a scan uses it, with the environment it may read.
+fn load_allowlist(src: &str) -> Result<config::Targets, config::ConfigError> {
+    config::load_allowlist(src, &|k| std::env::var_os(k))
+}
+
 fn scan(args: &ScanArgs) -> Result<(), CliError> {
     // The whole configuration is resolved before touching anything: an error here is exit 1 with no requests.
     // clap guarantees the positional URLs, the `--target` alias or `--all`, and only one of them.
@@ -430,7 +435,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     // Read here so that a refused or broken catalog stops the run before `offer_to_add` writes anything.
     let catalog = read_catalog(&args.catalog, &file)?;
     let mut targets = match std::fs::read_to_string(&targets_path) {
-        Ok(src) => config::load_targets(&src)
+        Ok(src) => load_allowlist(&src)
             .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?,
         // A missing file is an empty allowlist: the same "not listed" path below applies.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => config::Targets { targets: vec![] },
@@ -473,7 +478,7 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
                 format!("could not read {}: {e}", targets_path.display()),
             )
         })?;
-        targets = config::load_targets(&src)
+        targets = load_allowlist(&src)
             .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?;
     }
     // All or nothing: a URL that is not listed stops the whole run before the first request.
@@ -1106,14 +1111,35 @@ fn print_plan(
             catalog.tests.len()
         );
     }
-    // `[target.credential]` or the identities of the IDOR check: either one is readable on the way.
-    let sends_secret = catalog.tests.iter().any(|t| {
-        runner::sends_credential(target, t)
-            || (target.auth.is_some()
-                && t.enabled
+    let sends_identities = target.auth.is_some()
+        && catalog.tests.iter().any(|t| {
+            t.enabled
                 && runner::NEEDS_AUTH.contains(&t.check.as_str())
-                && config::method_allowed(target, &t.method))
-    });
+                && config::method_allowed(target, &t.method)
+        });
+    let sends_credential = catalog
+        .tests
+        .iter()
+        .any(|t| runner::sends_credential(target, t));
+    // Which variable of this environment goes to which host: what to read before confirming.
+    let from_env = |label: &str, name: &Option<String>, sent: bool| {
+        let Some(name) = name else { return };
+        let to = if sent {
+            format!("sent to {}", baseline::display_url(&target.url))
+        } else {
+            "not sent by the selected checks".to_owned()
+        };
+        eprintln!("{label} value: read from the environment variable {name}, {to}");
+    };
+    if let Some(c) = &target.credential {
+        from_env("Credential", &c.value_env, sends_credential);
+    }
+    if let Some(a) = &target.auth {
+        from_env("identity_a", &a.identity_a.value_env, sends_identities);
+        from_env("identity_b", &a.identity_b.value_env, sends_identities);
+    }
+    // `[target.credential]` or the identities of the IDOR check: either one is readable on the way.
+    let sends_secret = sends_credential || sends_identities;
     if sends_secret
         && config::validate_target_url(&target.url)
             .is_ok_and(|u| u.scheme() == "http" && !config::host_is_local(&u))

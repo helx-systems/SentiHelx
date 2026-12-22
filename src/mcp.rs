@@ -238,6 +238,15 @@ impl Sentihelx {
                     "sent_by": prepared.catalog.tests.iter().filter(|t| runner::sends_credential(&target, t)).count(),
                     "of": prepared.catalog.tests.len(),
                 });
+                if let Some(name) = &c.value_env {
+                    plan["credential"]["value_env"] = json!(name);
+                }
+            }
+            if let Some(a) = &target.auth {
+                let names = [&a.identity_a.value_env, &a.identity_b.value_env];
+                if names.iter().any(|n| n.is_some()) {
+                    plan["identities_value_env"] = json!(names);
+                }
             }
             Ok::<_, scan::ScanError>(plan)
         })
@@ -335,7 +344,8 @@ pub fn run(targets_path: Option<&Path>) -> Result<(), String> {
     );
     let src = std::fs::read_to_string(path)
         .map_err(|e| format!("could not read {name}: {}", e.kind()))?;
-    let targets = config::load_targets(&src).map_err(|e| format!("{name}: {e}"))?;
+    let targets = config::load_allowlist(&src, &|k| std::env::var_os(k))
+        .map_err(|e| format!("{name}: {e}"))?;
     if targets.targets.is_empty() {
         return Err(format!(
             "{name} lists no targets, so the server could scan nothing. Fix: run `sentihelx init <url>` first"
