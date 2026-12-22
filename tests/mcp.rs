@@ -191,7 +191,10 @@ fn names(v: &Value, key: &str) -> BTreeSet<String> {
 
 fn target_server() -> Server {
     serve(|req| {
-        if req.starts_with("GET / ") {
+        // The CORS check reads this GET when its preflights carry no CORS headers.
+        if req.starts_with("GET /api/* ") {
+            http("200 OK", "", "{}")
+        } else if req.starts_with("GET / ") {
             http(
                 "200 OK",
                 "Content-Security-Policy: default-src 'self'\r\n",
@@ -523,6 +526,11 @@ fn a_scan_with_credentials_returns_the_report_and_never_prints_them() {
     // The target allows GET and OPTIONS only, so TRACE stays unrun; it never redirects, so open-redirect-param cannot tell.
     for f in findings {
         match f["test_id"].as_str().unwrap() {
+            // The target echoes the request: B's answer on A's resource is neither A's nor its own, and two
+            // random paths never answer alike.
+            "idor-second-identity" | "auth-bypass-admin" => {
+                assert_eq!(f["status"], "not_run", "{f}")
+            }
             "methods-trace-enabled" => assert_eq!(f["status_reason"], "method not allowed", "{f}"),
             "open-redirect-param" => assert!(
                 f["status_reason"]
@@ -1190,7 +1198,7 @@ fn a_scan_behind_a_login_marks_the_checks_that_saw_it_and_never_leaks_the_creden
 /// Without `[target.auth]` and with TRACE not allowed, a full scan sends 23 requests plus the 6 `open-redirect-param`
 /// probes the login wall answers 401 (docs/cli.md); 8 of them carry the credential.
 #[test]
-fn a_full_scan_behind_a_login_sends_29_requests_and_8_carry_the_credential() {
+fn a_full_scan_behind_a_login_sends_33_requests_and_10_carry_the_credential() {
     let t = login_wall_server();
     let (dir, path) =
         env_with_credential(t.port, &format!("type = \"bearer\"\nvalue = \"{CRED}\""));
@@ -1207,7 +1215,7 @@ fn a_full_scan_behind_a_login_sends_29_requests_and_8_carry_the_credential() {
                 .any(|l| l == format!("authorization: Bearer {CRED}"))
         })
         .count();
-    assert_eq!((seen.len(), carried), (29, 8), "{seen:?}");
+    assert_eq!((seen.len(), carried), (33, 10), "{seen:?}");
 }
 
 #[test]

@@ -30,12 +30,26 @@ const GOOD_VERDICTS: &str = r#"{"verdicts":[
 fn target_server() -> Server {
     serve(|req| {
         let line = req.lines().next().unwrap_or_default();
-        if line.starts_with("GET / ") {
+        let owns = |id: &str, token: &str| {
+            line.starts_with(&format!("GET /api/resource/{id} ")) && req.contains(token)
+        };
+        if owns("r1", SECRET_A) {
+            http("200 OK", "", "resource of A")
+        } else if owns("r2", SECRET_B) {
+            http("200 OK", "", "resource of B")
+        } else if line.starts_with("GET / ") {
             http(
                 "200 OK",
                 "Content-Security-Policy: default-src 'self'\r\n",
                 "hello",
             )
+        } else if line
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("GET ") && l.contains("/api/* "))
+        {
+            // The CORS check reads this GET when its preflights carry no CORS headers.
+            http("200 OK", "", "{}")
         } else if line.starts_with("OPTIONS ") {
             http("204 No Content", "", "")
         } else if line.starts_with("GET /admin ") {
@@ -408,6 +422,13 @@ fn target_server_without_csp() -> Server {
         let line = req.lines().next().unwrap_or_default();
         if line.starts_with("GET / ") {
             http("200 OK", "", "hello")
+        } else if line
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("GET ") && l.contains("/api/* "))
+        {
+            // The CORS check reads this GET when its preflights carry no CORS headers.
+            http("200 OK", "", "{}")
         } else if line.starts_with("OPTIONS ") {
             http("204 No Content", "", "")
         } else {
@@ -460,6 +481,13 @@ fn summary_counts_one_degraded_finding() {
                 "Content-Security-Policy: default-src 'self'\r\n",
                 "hello",
             )
+        } else if line
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("GET ") && l.contains("/api/* "))
+        {
+            // The CORS check reads this GET when its preflights carry no CORS headers.
+            http("200 OK", "", "{}")
         } else if line.starts_with("OPTIONS ") {
             http("204 No Content", "", "")
         } else if line.starts_with("GET /admin ") {
@@ -655,6 +683,13 @@ fn hostile_target_evidence_cannot_set_severity_or_change_ids() {
     let t = serve(|req| {
         if req.starts_with("GET / ") {
             http("200 OK", "", HOSTILE)
+        } else if req
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("GET ") && l.contains("/api/* "))
+        {
+            // The CORS check reads this GET when its preflights carry no CORS headers.
+            http("200 OK", "", "{}")
         } else if req.starts_with("OPTIONS ") {
             http("204 No Content", "", "")
         } else {
@@ -1475,10 +1510,7 @@ fn secrets_emitted_by_the_target_body_never_reach_report_or_llm_payload() {
     let seen = llm.seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
     let payload = seen[0].split("\r\n\r\n").nth(1).unwrap();
-    assert!(
-        payload.contains("[REDACTED]"),
-        "the body did not reach the LLM"
-    );
+    assert!(payload.contains("(body omitted, "), "{payload}");
     let report = std::fs::read_to_string(env.report()).unwrap();
     for secret in [JWT, AKIA, BEARER, PEM_BODY] {
         for (name, text) in [
@@ -1502,6 +1534,13 @@ fn fail_on_clean_target_exits_0() {
                 "Content-Security-Policy: default-src 'self'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nX-Frame-Options: DENY\r\n",
                 "ok",
             )
+        } else if line
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("GET ") && l.contains("/api/* "))
+        {
+            // The CORS check reads this GET when its preflights carry no CORS headers.
+            http("200 OK", "", "{}")
         } else if line.starts_with("OPTIONS ") {
             http("204 No Content", "", "")
         } else if line.starts_with("GET /admin ") {
@@ -1525,6 +1564,13 @@ fn fail_on_threshold_matches_or_exceeds() {
                 "X-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nX-Frame-Options: DENY\r\n",
                 "no csp",
             )
+        } else if line
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("GET ") && l.contains("/api/* "))
+        {
+            // The CORS check reads this GET when its preflights carry no CORS headers.
+            http("200 OK", "", "{}")
         } else if line.starts_with("OPTIONS ") {
             http("204 No Content", "", "")
         } else if line.starts_with("GET /admin ") {
@@ -1578,6 +1624,13 @@ fn fail_on_incomplete_scan_exits_5() {
         let line = req.lines().next().unwrap_or_default();
         if line.starts_with("GET / ") {
             http("429 Too Many Requests", "", "rate limit")
+        } else if line
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("GET ") && l.contains("/api/* "))
+        {
+            // The CORS check reads this GET when its preflights carry no CORS headers.
+            http("200 OK", "", "{}")
         } else if line.starts_with("OPTIONS ") {
             http("204 No Content", "", "")
         } else if line.starts_with("GET /admin ") {
@@ -2068,6 +2121,13 @@ fn bl_server() -> (Server, Arc<AtomicUsize>, Arc<std::sync::atomic::AtomicBool>)
                 );
             }
             http("200 OK", &h, "hello")
+        } else if line
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("GET ") && l.contains("/api/* "))
+        {
+            // The CORS check reads this GET when its preflights carry no CORS headers.
+            http("200 OK", "", "{}")
         } else if line.starts_with("OPTIONS ") {
             http("204 No Content", "", "")
         } else {
@@ -3334,6 +3394,13 @@ fn trace_echo_server() -> (Server, Arc<std::sync::Mutex<Vec<String>>>) {
             .push(line.split(' ').next().unwrap_or_default().to_string());
         if line.starts_with("TRACE ") {
             http("200 OK", "", req)
+        } else if line
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("GET ") && l.contains("/api/* "))
+        {
+            // The CORS check reads this GET when its preflights carry no CORS headers.
+            http("200 OK", "", "{}")
         } else if line.starts_with("OPTIONS ") {
             http(
                 "204 No Content",
@@ -3671,7 +3738,7 @@ fn scan_with_base_path_sends_every_request_below_the_prefix() {
     let o = env.scan(&env.url(), &["--yes"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     let lines = request_lines(&t);
-    assert_eq!(lines.len(), 24, "{lines:?}");
+    assert_eq!(lines.len(), 26, "{lines:?}");
     assert!(
         lines
             .iter()
@@ -4029,6 +4096,13 @@ fn login_wall_server() -> Server {
                 &format!("Content-Security-Policy: default-src 'self'\r\n{reflect}"),
                 &format!("dashboard {CRED_CANARY} {PRIVATE_BODY}"),
             )
+        } else if line
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("GET ") && l.contains("/api/* "))
+        {
+            // The CORS check reads this GET when its preflights carry no CORS headers.
+            http("200 OK", "", "{}")
         } else if line.starts_with("OPTIONS ") {
             http("204 No Content", &reflect, "")
         } else {
@@ -4059,7 +4133,7 @@ fn a_target_credential_reaches_only_its_checks_and_never_the_output() {
             .iter()
             .filter(|r| r.contains(&format!("authorization: Bearer {CRED_CANARY}")))
             .count();
-        assert_eq!((seen.len(), carried), (29, 8), "{fmt}");
+        assert_eq!((seen.len(), carried), (33, 10), "{fmt}");
         surfaces.push(out(&o));
         surfaces.push(err(&o));
         for entry in std::fs::read_dir(env.dir.path()).unwrap().flatten() {
@@ -4459,6 +4533,13 @@ fn no_csp_server() -> Server {
                 "X-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nX-Frame-Options: DENY\r\n",
                 "no csp",
             )
+        } else if line
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("GET ") && l.contains("/api/* "))
+        {
+            // The CORS check reads this GET when its preflights carry no CORS headers.
+            http("200 OK", "", "{}")
         } else if line.starts_with("OPTIONS ") {
             http("204 No Content", "", "")
         } else if line.starts_with("GET /admin ") {
@@ -4475,6 +4556,13 @@ fn rate_limited_server() -> Server {
         let line = req.lines().next().unwrap_or_default();
         if line.starts_with("GET / ") {
             http("429 Too Many Requests", "", "rate limit")
+        } else if line
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("GET ") && l.contains("/api/* "))
+        {
+            // The CORS check reads this GET when its preflights carry no CORS headers.
+            http("200 OK", "", "{}")
         } else if line.starts_with("OPTIONS ") {
             http("204 No Content", "", "")
         } else if line.starts_with("GET /admin ") {
@@ -4495,6 +4583,13 @@ fn clean_server() -> Server {
                 "Content-Security-Policy: default-src 'self'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nX-Frame-Options: DENY\r\n",
                 "ok",
             )
+        } else if line
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("GET ") && l.contains("/api/* "))
+        {
+            // The CORS check reads this GET when its preflights carry no CORS headers.
+            http("200 OK", "", "{}")
         } else if line.starts_with("OPTIONS ") {
             http("204 No Content", "", "")
         } else if line.starts_with("GET /admin ") {
@@ -4723,6 +4818,13 @@ fn clean_response(line: &str) -> String {
             "Content-Security-Policy: default-src 'self'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\n",
             "ok",
         )
+    } else if line
+        .lines()
+        .next()
+        .is_some_and(|l| l.starts_with("GET ") && l.contains("/api/* "))
+    {
+        // The CORS check reads this GET when its preflights carry no CORS headers.
+        http("200 OK", "", "{}")
     } else if line.starts_with("OPTIONS ") {
         http("204 No Content", "", "")
     } else {
@@ -4743,7 +4845,7 @@ fn fail_on_with_a_connection_cut_mid_scan_exits_5() {
     let o = env.scan(&env.url(), &["--yes", "--fail-on", "high"], &[]);
     assert_eq!(code(&o), 5, "{}", err(&o));
     assert!(
-        err(&o).contains("exposed-files... Degraded (network error"),
+        err(&o).contains("exposed-files... Degraded (incomplete probes: /.git/HEAD (network error"),
         "{}",
         err(&o)
     );

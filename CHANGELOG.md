@@ -4,6 +4,12 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+### Upgrading from 0.5.1
+
+- Verdicts change in both directions, so a CI job that uses `--fail-on` can turn red or green without a change in your app. Read the entries below for the checks you gate on.
+- With the default path `/api/*`, `cors-reflected-credentials` is `not_run` on an app that answers no CORS headers there and has no such route. It used to say `OK` without having seen an API route.
+- A full scan sends about 30 requests instead of 25.
+
 ### Added
 
 - `value_env` in `[target.credential]` and in the `[target.auth]` identities reads the credential from an environment variable, so `targets.toml` can be committed without secrets. It only accepts names that start with `SENTIHELX_CRED_`, and the plan says which variable is sent to which URL. It works in `scan` and `mcp`.
@@ -12,18 +18,60 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 - `scan --format json,sarif` writes several report formats from one scan, one file each under the default names; `--report` is for a single format.
 - [docs/ci.md](docs/ci.md): complete GitHub Actions and GitLab CI workflows with the credential in a secret, a committed baseline and SARIF upload.
 
+### Fixed
+
+- `auth-bypass-admin` is `not_run`, not `VULNERABLE`, when two random paths answer differently (a single-page app with a nonce or a CSRF token in every page). It costs one more GET, only when the protected path and the baseline are both 2xx.
+- `idor-second-identity` reads two controls first (each identity its own resource) and reports `VULNERABLE` only when identity B gets exactly what A gets, and not what B gets for itself. An error answered with 200, a server that ignores the id or a single-page app is no longer a finding, and a dead credential or a wrong path is `not_run` instead of `OK`. It sends three GETs instead of one. Identity A's `expires_at` now counts too.
+- `cors-reflected-credentials` also tries two lookalikes of the target's origin (`https://evil<host>` and `<origin>.evil.example`), so an `endsWith` or `startsWith` allowlist is found; a target that is an IP has no such lookalikes. An app that allows every subdomain of a parent domain, and none of the other origins tried, is `not_run`: only you know who can publish there. When no preflight answers with CORS headers it asks with a GET from each foreign origin, and is `not_run` if the target's own origin does not get a 2xx either: with the default path `/api/*`, point `[target.paths]` at a real API route. Five preflights instead of three, and up to five GETs.
+- A site that answers 401 or 500 to everything (an access wall on staging, a broken deploy) no longer gives `OK` or `VULNERABLE` verdicts: the CSP, CORS, cookie, header, exposed-file and `auth-bypass-admin` checks are `not_run`. A second page (`/` or a random path) has to answer the same status, so a protected path that alone answers 401 is still `OK`. It costs one GET, only when a check gets a 401 or 500.
+- A redirect to another origin (apex to www, http to https) is no longer an `OK`: `auth-bypass-admin`, `cors-reflected-credentials`, `cookies-flags` and `exposed-files` are `not_run` and ask for that origin in `targets.toml`, and `open-redirect-param` does not count a move of the same route. A local redirect to `/login` is still `OK`.
+- `idor-second-identity` is `not_run` for a public resource: before `VULNERABLE` it asks for it without a credential (a fourth GET, only then). The demo target's IDOR now requires a signed-in user.
+- `auth-bypass-admin` is `not_run` when the path redirects to itself with a trailing slash (`/admin` to `/admin/`), where an open panel was reported as `OK`; set that path in `[target.paths]`.
+- `exposed-files` no longer takes an HTML page whose attributes sit one per line for an exposed `.env`.
+- `open-redirect-param` no longer counts a redirect to a local page that receives the parameter (`/login` to `/login/?next=...` or `/auth/signin?next=...`) as proof of `OK`; point `[target.paths]` at the page it lands on.
+- A response that drips is cut after the 5-second request limit, which was only applied to each read: the check is `timed_out` instead of waiting for it, or reading a cut body as `OK`. `exposed-files` still judges the start of a large or slow file that did arrive.
+- `exposed-files` goes on with the other paths when one gets no answer (a server that never answers `/.env`, or closes the connection on `/.git/`), for up to six request timeouts. It is `VULNERABLE` if another is exposed; if not, `timed_out` or `degraded` naming the unanswered paths, never `OK`. A 429 or a gateway error still stops it.
+- `auth-bypass-admin` compares with a random path next to the protected one (`/app/sentihelx-...` for `/app/admin`), so a single-page app mounted below a prefix is no longer reported as an open panel.
+- `headers-csp-script-unsafe` is `VULNERABLE` when script elements may come from anywhere (`*`, `http:`, `https:`, `data:`) and `'strict-dynamic'` does not override it.
+- `auth-bypass-admin` is `not_run`, not `VULNERABLE`, when the protected path answers 2xx with no body.
+- `cookies-flags` and `cookies-samesite` skip a `Set-Cookie` that removes a cookie (empty value, `Max-Age=0` or an `Expires` in a past year).
+- `exposed-files` recognizes a `.env` or `openapi.json` that starts with a byte order mark.
+- `headers-csp-style-unsafe` is `VULNERABLE` when the CSP has no `style-src-elem`, `style-src` or `default-src`: that restricts styles less than the `'unsafe-inline'` it already flagged. Without any CSP it is still `ok`, covered by `headers-csp-script-unsafe`.
+- `auth-bypass-admin` is `not_run`, not `VULNERABLE`, when the page is an empty shell that JavaScript fills in (PocketBase's `/_/`): it has scripts and no text, field, frame or data, so it does not tell a login from an open panel. A single-page app that serves that shell on every path used to be `OK` and is now `not_run` too: point `[target.paths]` at the API route behind the panel.
+
+## [0.5.1] - 2026-12-21
+
 ### Upgrading from 0.5.0
 
 - A CI job that is green today can turn red: `--fail-on` no longer exits 0 on several runs that did not measure what it was asked to gate (see Fixed).
+- A `sentihelx.toml` that is only found in the current directory can no longer set `[paths].catalog`, nor a `[paths].targets` outside that directory (see Security).
+- Reports no longer contain response bodies, so a script that read them from `response` finds only their size.
 
 ### Security
 
-- Release archives carry a GitHub build attestation, which `gh attestation verify` checks. The release workflow builds with a read-only token and uploads from a separate job that runs no repository code; it refuses a tag that is not on `main` and never overwrites a published release.
 - **Windows: an LLM command is no longer taken from the current directory.** `cmd.exe` looks there before `PATH`, so a `claude.cmd` in a cloned repository ran instead of the installed one when you passed `--llm claude`. The child now runs with `NoDefaultCurrentDirectoryInExePath=1`; to run a script from the current directory with `--llm-cmd`, write `.\name`.
 - **A `sentihelx.toml` found in the current directory can no longer choose the catalog.** `[paths].catalog` decided which paths received your credential and could empty the `--fail-on` gate. `scan`, `checks` and `eval` now exit 1: pass `--catalog` or set `SENTIHELX_CATALOG`. `scan` and `eval` also still read it from a file passed with `--config`.
-- **A `sentihelx.toml` found in the current directory can only point `[paths].targets` at a plain relative path.** A network or pipe path was opened before any confirmation. Absolute paths and paths with `..` now exit 1: pass `--targets`, or `--config sentihelx.toml`.
+- **A `sentihelx.toml` found in the current directory can only point `[paths].targets` at a plain relative path.** A network, pipe or device path (such as `COM1`) was opened before any confirmation. Absolute paths and paths with `..` now exit 1: pass `--targets`, or `--config sentihelx.toml`.
 - **`init` no longer writes through a symbolic link.** A `targets.toml` shipped as a link made `init`, or the offer to add a target in `scan`, append to whatever it pointed at. Both now exit 1: pass the real path with `--targets`.
 - **The plan warns when a credential would travel unencrypted.** With `http://` to a host that is not local, `scan --dry-run` and the plan shown before the confirmation now say so. It is a warning: the scan still runs.
+- Declared credentials are also masked in their percent-decoded form.
+- A comma no longer cuts the masking of a sensitive URL query value or of a password in the userinfo, and `sig` (Azure SAS) is a sensitive URL name.
+- A JWE with an empty encrypted key, and the last two segments of any JWE, are masked.
+- Token-shaped cookie names are masked in the cookie verdicts.
+- Bidirectional controls and the most common invisible characters (zero-width, soft hyphen, tag characters) are removed from text that comes from the target or the model.
+- A `targets.toml` parse error no longer repeats part of a value with escaped quotes or containing `, expected`.
+- The stderr of `--llm-cmd` is masked before it is truncated into the report.
+- Release archives carry a GitHub build attestation, which `gh attestation verify` checks. The release workflow builds with a read-only token and uploads from a separate job that runs no repository code; it refuses a tag that is not on `main` and never overwrites a published release.
+
+### Added
+
+- **GitHub Action** (`action.yml`) for Linux, macOS and Windows runners: it downloads a given release, verifies its SHA-256 (and its attestation from 0.5.1 on), requires a committed targets file, writes the job summary and keeps the exit code of `--fail-on`.
+- Package metadata for crates.io and cargo-binstall, so binstall fetches the release archives instead of compiling.
+
+### Changed
+
+- **Reports and the LLM prompt no longer hold any response body.** Every response shows `(body omitted, N bytes)`: an open `/admin` put personal data in the report, and a TRACE echo published headers added by a gateway. Verdicts still read the full body. A TRACE finding records that the request header came back, and an `auth-bypass-admin` finding records whether the body has a password field (the verdict says so when it does).
+- A response header value or `Location` over 8 KiB is replaced by its size.
 
 ### Fixed
 

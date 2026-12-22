@@ -2,7 +2,7 @@
 
 Scan a staging on every change to your main branch, fail the job on findings that are not in your baseline, and keep the reports. The CLI flags and exit codes are in [cli.md](cli.md).
 
-The workflows below need a release newer than 0.5.0: `value_env`, `ca_file`, `--timeout` and several `--format` values are listed under the version that added them in the [changelog](../CHANGELOG.md).
+The workflows below need 0.6.0 or newer, for `value_env`, `ca_file`, `--timeout` and several `--format` values. On GitHub, the [action](../README.md#github-actions) is shorter to set up: it writes one format and has no timeout input. To give it a credential, use `value_env` as below and set the variable in the job's `env`.
 
 ## What you commit
 
@@ -32,7 +32,7 @@ export SENTIHELX_CRED_STAGING='token-of-the-test-user'
 sentihelx scan https://staging.example.com --format json --report sentihelx-baseline.json
 ```
 
-The report holds response headers and parts of response bodies, with known secrets masked. Read it before you commit it, above all to a public repository.
+The report holds requests and response headers, with known secrets masked, and no response body. Read it before you commit it, above all to a public repository.
 
 ## Review `targets.toml` and the baseline like code
 
@@ -66,7 +66,7 @@ jobs:
       contents: read
       security-events: write # upload-sarif
     env:
-      SENTIHELX_VERSION: v0.5.1 # use a release newer than 0.5.0
+      SENTIHELX_VERSION: v0.6.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -124,7 +124,7 @@ sentihelx:
     - if: $CI_PIPELINE_SOURCE == "schedule"
     - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
   variables:
-    SENTIHELX_VERSION: v0.5.1 # use a release newer than 0.5.0
+    SENTIHELX_VERSION: v0.6.0
     SENTIHELX_CRED_STAGING: $STAGING_TOKEN
   before_script:
     - apt-get update && apt-get install -y --no-install-recommends ca-certificates curl
