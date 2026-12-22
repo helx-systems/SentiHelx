@@ -625,7 +625,7 @@ fn plan_resolves_without_sending_a_request() {
 }
 
 /// Keys a brief finding may carry: the rest is catalog text.
-const BRIEF_KEYS: [&str; 8] = [
+const BRIEF_KEYS: [&str; 9] = [
     "id",
     "test_id",
     "category",
@@ -634,6 +634,7 @@ const BRIEF_KEYS: [&str; 8] = [
     "verdict",
     "status_reason",
     "authenticated",
+    "issues",
 ];
 
 #[test]

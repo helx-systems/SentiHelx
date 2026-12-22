@@ -119,7 +119,7 @@ sentihelx init https://staging.example.com --i-own-this
 sentihelx scan https://staging.example.com --yes --format json --fail-on high
 ```
 
-If no check could run (for example, the target refuses the connection), `--fail-on` exits 5, so a CI job never passes without scanning. With `--baseline`, `--fail-on` fails only on findings that are not in the baseline, so a known, accepted finding does not fail every run ([Failing a CI job](docs/cli.md#failing-a-ci-job)).
+If no check could run (for example, the target refuses the connection), `--fail-on` exits 5, so a CI job never passes without scanning. With `--baseline`, `--fail-on` fails only on problems that are not in the baseline, including a new one inside a check that was already vulnerable, so a known, accepted finding does not fail every run ([Failing a CI job](docs/cli.md#failing-a-ci-job)).
 
 To read a JSON report in a browser, open `tools/report-viewer.html` and drop the file on the page. It makes no network requests.
 
@@ -244,7 +244,7 @@ Intervals are Clopper-Pearson. With 20 cases they overlap almost entirely, so th
 
 ## Known limits
 
-- Twelve low-impact checks: a few GET and OPTIONS requests each (five CORS preflights, eleven paths and a baseline for exposed files), one TRACE if you allow it, and up to six GETs to probe a redirect: about 30 requests for a full scan. No exploitation or fuzzing, and PUT, DELETE and PATCH are never sent, whatever `allowed_methods` says. They look at what the server sends back; they do not test your application logic. A clean run covers only what each check probes.
+- Twelve low-impact checks: a few GET and OPTIONS requests each (five CORS preflights, plus a GET for each origin a reflecting preflight did not reflect; eleven paths and a baseline for exposed files), one TRACE if you allow it, and up to six GETs to probe a redirect: about 30 requests for a full scan. No exploitation or fuzzing, and PUT, DELETE and PATCH are never sent, whatever `allowed_methods` says. They look at what the server sends back; they do not test your application logic. A clean run covers only what each check probes.
 - Reports never hold a response body. They mask common secret shapes in headers and URLs, but not every one: an opaque token with no recognizable prefix or loose hex or base64 passes through. Read a report before you share it.
 - `cookies-flags` cannot judge `Secure` on an `http://` target and skips it (`cookies-samesite` does flag `SameSite=None` without `Secure` on http). It exempts `XSRF-TOKEN` and `csrftoken` from `HttpOnly`, and no other cookie.
 - `auth-bypass-admin` cannot tell a login page from an admin page. It flags any 2xx that differs from the random path, says when the body has a password field, and asks to verify by hand. A page that JavaScript fills in from nothing is `not_run`.
@@ -253,7 +253,7 @@ Intervals are Clopper-Pearson. With 20 cases they overlap almost entirely, so th
 - `methods-trace-enabled` is `OK` only on a 405 or 501. A 403, a 404 or a 200 without the echo cannot tell whether TRACE is on, so it is `not_run`.
 - Each request is cut at about 5 seconds, body included, and at twice that at worst (`scan --timeout` sets another limit, up to 60 seconds). It reads at most 1 MiB of the body.
 - Several targets run one after another, never in parallel.
-- `--baseline` matches checks by id. A renamed check shows as new.
+- `--baseline` matches checks by id and their problems by [issue key](docs/report-schema.md#issue-keys). A renamed check or key shows as new, and so does a cookie with a random name on every run.
 - SARIF uploads to GitHub Code Scanning (checked in CI on every pull request), but an alert's location shows as `.`: Code Scanning has no place for a URL. See [SARIF](docs/report-schema.md#sarif).
 
 ## Security

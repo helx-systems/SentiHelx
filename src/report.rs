@@ -254,6 +254,9 @@ pub fn render_comparison(c: &Comparison) -> String {
             clean(&c.current_fingerprint)
         ));
     }
+    if let Some(warning) = c.keys_warning() {
+        out.push_str(&format!("- Warning: {}.\n", clean(&warning)));
+    }
     let lists = [
         (Class::Fixed, "Fixed"),
         (Class::New, "New"),
@@ -291,6 +294,7 @@ fn comparison_json(c: &Comparison) -> serde_json::Value {
         "generated_at": c.generated_at.as_deref().map(strip_ansi),
         "fingerprint": strip_ansi(&c.baseline_fingerprint),
         "fingerprint_matches": c.fingerprint_matches,
+        "issues_compared": c.unkeyed.is_empty(),
         "counts": {
             "fixed": c.count(Class::Fixed),
             "new": c.count(Class::New),
@@ -300,7 +304,15 @@ fn comparison_json(c: &Comparison) -> serde_json::Value {
             "no_verdict": c.no_verdict,
         },
         "tests": c.entries.iter().map(|(id, class)| {
-            serde_json::json!({"test_id": strip_ansi(id), "class": class.code()})
+            let mut row = serde_json::json!({"test_id": strip_ansi(id), "class": class.code()});
+            if let Some(d) = c.keys_of_test(id) {
+                for (name, keys) in [("new", &d.new), ("fixed", &d.fixed), ("not_comparable", &d.not_comparable)] {
+                    if !keys.is_empty() {
+                        row[name] = keys.iter().map(|k| strip_ansi(k)).collect();
+                    }
+                }
+            }
+            row
         }).collect::<Vec<_>>(),
     })
 }
@@ -369,7 +381,7 @@ pub(crate) fn json_doc(
 }
 
 /// Keys a brief finding keeps (MCP `detail: "brief"`): the rest is catalog text, repeated per finding.
-const BRIEF_KEYS: [&str; 8] = [
+const BRIEF_KEYS: [&str; 9] = [
     "id",
     "test_id",
     "category",
@@ -378,6 +390,7 @@ const BRIEF_KEYS: [&str; 8] = [
     "verdict",
     "status_reason",
     "authenticated",
+    "issues",
 ];
 
 /// Drops every finding key outside `BRIEF_KEYS`; the root and the OK findings stay.
@@ -421,6 +434,10 @@ fn json_findings(
             // Only when true (additive to report/1): a reader of an `OK` needs to know it was seen behind the login.
             if f.authenticated {
                 row["authenticated"] = true.into();
+            }
+            // What `--baseline` compares; a vulnerable row without the field is a report of an older version.
+            if is_vulnerable_ran(f) {
+                row["issues"] = f.issues.iter().map(|k| strip_ansi(k)).collect();
             }
             row
         })
@@ -729,6 +746,8 @@ mod tests {
             manual_check: None,
             reference: None,
             authenticated: false,
+            issues: vec![],
+            partial: None,
         }
     }
 
@@ -754,6 +773,22 @@ mod tests {
     #[test]
     fn escape_markdown_escapes_backslash_so_it_cannot_undo_escapes() {
         assert_eq!(escape_markdown("\\|"), "\\\\\\|");
+    }
+
+    #[test]
+    fn issues_are_in_the_json_and_brief_of_a_vulnerable_finding_only() {
+        let mut vulnerable = finding(0, "a", Status::Ran);
+        vulnerable.evidence = "VULNERABLE: x".into();
+        vulnerable.issues = vec!["inline".into()];
+        let mut ok = finding(1, "b", Status::Ran);
+        ok.evidence = "OK".into();
+        let doc = render_json(&[vulnerable, ok], &[]);
+        let mut doc: serde_json::Value = serde_json::from_str(&doc).unwrap();
+        for _ in 0..2 {
+            assert_eq!(doc["findings"][0]["issues"], serde_json::json!(["inline"]));
+            assert!(doc["findings"][1].get("issues").is_none());
+            brief(&mut doc);
+        }
     }
 
     #[test]
@@ -1235,7 +1270,7 @@ mod tests {
             {"id":"T2#0","test_id":"T2","category":"cat","severity":"critical","status":"ran",
              "status_reason":null,"vulnerable":true,"outcome":"vulnerable","verdict":"VULNERABLE: header missing",
              "label":"confirmed","source":"llm","rationale":"real","fix":"Configure X","limits":"May be a login page","manual_check":"Open it in a private window",
-             "reference":"https://developer.mozilla.org/ref","cwe":null},
+             "reference":"https://developer.mozilla.org/ref","cwe":null,"issues":[]},
             {"id":"T3#0","test_id":"T3","category":"cat","severity":"high","status":"timed_out",
              "status_reason":"slow","vulnerable":false,"outcome":"timed_out","verdict":"evidence",
              "label":"needs_review","source":"degraded_missing","rationale":"x","fix":null,"limits":null,"manual_check":null,"reference":null,"cwe":null},
@@ -1497,6 +1532,8 @@ mod tests {
             current_fingerprint: "0123456789ab".into(),
             fingerprint_matches: true,
             entries: vec![(id.to_string(), Class::NotComparable)],
+            keys: Vec::new(),
+            unkeyed: Vec::new(),
             clean: 1,
             no_verdict: 2,
         }
@@ -1623,6 +1660,7 @@ mod tests {
                 "fingerprint",
                 "fingerprint_matches",
                 "generated_at",
+                "issues_compared",
                 "tests"
             ]
         );

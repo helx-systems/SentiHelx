@@ -1,10 +1,11 @@
 //! Comparison with a previous JSON report (`scan --baseline`).
 //!
 //! The baseline is untrusted input: only schema, URL, fingerprint, date and, per check,
-//! `test_id`, `status` and `vulnerable` are read. No free text from the baseline (evidence, labels,
-//! rationales) reaches the new report. The comparison is by check id.
+//! `test_id`, `status`, `vulnerable` and `issues` are read. No free text from the baseline (evidence, labels,
+//! rationales) reaches the new report: an issue key has a fixed, short shape. The comparison is by check id and,
+//! inside a check vulnerable in both runs, by issue key.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
@@ -15,12 +16,14 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::config::{id_has_invalid_shape, MAX_ID_BYTES};
-use crate::redact::{mask_id, redact_urls, strip_ansi};
+use crate::redact::{mask_id, mask_secrets, redact_urls, strip_ansi};
 use crate::report::{is_vulnerable_ran, REPORT_SCHEMA};
 use crate::types::{Finding, Status};
 
 /// A real report weighs a few KiB; this cap only stops a hostile or wrong file.
 pub const MAX_BASELINE_BYTES: u64 = 4 * 1024 * 1024;
+
+const MAX_KEY_BYTES: usize = 64;
 
 /// Outcome of one check in one run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +108,39 @@ pub struct Baseline {
     pub fingerprint: String,
     pub generated_at: Option<String>,
     pub tests: Vec<(String, Outcome)>,
+    /// Issue keys of the vulnerable checks that carry them, sorted. A vulnerable check missing here comes from
+    /// a report without keys (0.5 or older).
+    pub keys: HashMap<String, Vec<String>>,
+}
+
+/// `[A-Za-z0-9._/-]+`, optionally followed by `:` and 12 lower-case hex digits.
+fn is_issue_key(key: &str) -> bool {
+    let (name, hash) = match key.split_once(':') {
+        Some((name, hash)) => (name, Some(hash)),
+        None => (key, None),
+    };
+    key.len() <= MAX_KEY_BYTES
+        && !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
+        && hash.is_none_or(|h| {
+            h.len() == 12 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+        // Keys reach the new report: nothing shaped like a secret is one.
+        && mask_secrets(key) == key
+}
+
+/// The sorted keys of an `issues` value, or `None` if it is not a list of them.
+fn issue_keys(value: &Value) -> Option<Vec<String>> {
+    let mut keys = value
+        .as_array()?
+        .iter()
+        .map(|k| k.as_str().filter(|k| is_issue_key(k)).map(str::to_string))
+        .collect::<Option<Vec<_>>>()?;
+    keys.sort();
+    keys.dedup();
+    Some(keys)
 }
 
 /// URL as written in the report and compared: no ANSI, no userinfo or query/fragment
@@ -179,6 +215,7 @@ pub fn parse(src: &str) -> Result<Baseline, BaselineError> {
         .ok_or_else(|| field("findings is missing or not a list"))?;
     let mut tests: Vec<(String, Outcome)> = Vec::with_capacity(items.len());
     let mut seen: HashSet<String> = HashSet::with_capacity(items.len());
+    let mut keys: HashMap<String, Vec<String>> = HashMap::new();
     for (i, item) in items.iter().enumerate() {
         let get = |k: &str| item.get(k);
         let (Some(id), Some(status), Some(vulnerable)) = (
@@ -201,11 +238,23 @@ pub fn parse(src: &str) -> Result<Baseline, BaselineError> {
         if !seen.insert(id.clone()) {
             return Err(BaselineError::DuplicateId(id));
         }
+        // Checked on every finding, used only on a vulnerable one; the message never repeats the value.
+        let issues = match get("issues") {
+            None => None,
+            Some(v) => Some(issue_keys(v).ok_or_else(|| {
+                field(format!(
+                    "findings[{i}]: issues is not a list of issue keys (at most {MAX_KEY_BYTES} bytes each)"
+                ))
+            })?),
+        };
         let outcome = match (status, vulnerable) {
             ("ran", true) => Outcome::Vulnerable,
             ("ran", false) => Outcome::Clean,
             _ => Outcome::NoVerdict,
         };
+        if let (Outcome::Vulnerable, Some(issues)) = (outcome, issues) {
+            keys.insert(id.clone(), issues);
+        }
         tests.push((id, outcome));
     }
     Ok(Baseline {
@@ -213,6 +262,7 @@ pub fn parse(src: &str) -> Result<Baseline, BaselineError> {
         fingerprint: fingerprint.to_string(),
         generated_at,
         tests,
+        keys,
     })
 }
 
@@ -229,6 +279,21 @@ pub struct Comparison {
     pub clean: usize,
     /// Checks with no verdict today that also had none in the baseline (not listed).
     pub no_verdict: usize,
+    /// Issue keys of the listed checks that have any to report.
+    pub keys: Vec<(String, KeyDelta)>,
+    /// Checks vulnerable in both runs whose baseline has no issue keys: compared by id only.
+    pub unkeyed: Vec<String>,
+}
+
+/// Issue keys of one check against the baseline.
+#[derive(Debug, Default, PartialEq)]
+pub struct KeyDelta {
+    /// Found today, not in the baseline.
+    pub new: Vec<String>,
+    /// In the baseline, gone today after the check judged everything.
+    pub fixed: Vec<String>,
+    /// In the baseline, not seen today by a check that did not judge everything.
+    pub not_comparable: Vec<String>,
 }
 
 impl Comparison {
@@ -247,6 +312,23 @@ impl Comparison {
             self.clean,
             self.no_verdict
         )
+    }
+
+    pub fn keys_of_test(&self, test_id: &str) -> Option<&KeyDelta> {
+        self.keys
+            .iter()
+            .find(|(id, _)| id == test_id)
+            .map(|(_, d)| d)
+    }
+
+    /// Why a new problem could pass the gate unseen, if it could.
+    pub fn keys_warning(&self) -> Option<String> {
+        (!self.unkeyed.is_empty()).then(|| {
+            format!(
+                "baseline has no issue keys: a new problem inside {} would not fail the gate; review and regenerate it",
+                self.unkeyed.join(", ")
+            )
+        })
     }
 
     pub fn class_of_test(&self, test_id: &str) -> Option<Class> {
@@ -286,15 +368,62 @@ impl Baseline {
         let mut ordered: Vec<&Finding> = findings.iter().collect();
         ordered.sort_by_key(|f| f.order);
         let now: Vec<(String, Outcome)> = ordered
-            .into_iter()
+            .iter()
             .map(|f| (f.test_id.clone(), outcome_of(f)))
             .collect();
         let Classification {
-            entries,
+            mut entries,
             clean,
             no_verdict,
         } = classify(&self.tests, &now);
+        let was_vulnerable: HashSet<&str> = self
+            .tests
+            .iter()
+            .filter(|(_, o)| *o == Outcome::Vulnerable)
+            .map(|(id, _)| id.as_str())
+            .collect();
+        let mut keys = Vec::new();
+        let mut unkeyed = Vec::new();
+        for (id, class) in &mut entries {
+            let finding = ordered.iter().find(|f| &f.test_id == id);
+            let partial = finding.is_some_and(|f| f.partial.is_some());
+            let was = was_vulnerable.contains(id.as_str());
+            let base = self.keys.get(id);
+            let mut delta = KeyDelta::default();
+            match finding.map(|f| (outcome_of(f), &f.issues)) {
+                Some((Outcome::Vulnerable, now)) if !was => delta.new = now.clone(),
+                Some((Outcome::Vulnerable, now)) => match base {
+                    Some(base) => {
+                        delta.new = without(now, base);
+                        if !delta.new.is_empty() {
+                            *class = Class::New;
+                        }
+                        let gone = without(base, now);
+                        if partial {
+                            delta.not_comparable = gone;
+                        } else {
+                            delta.fixed = gone;
+                        }
+                    }
+                    None => unkeyed.push(id.clone()),
+                },
+                Some((Outcome::Clean, _)) if was && !partial => {
+                    delta.fixed = base.cloned().unwrap_or_default();
+                }
+                // No verdict, gone from the catalog, or an OK that did not judge everything.
+                _ if was => {
+                    *class = Class::NotComparable;
+                    delta.not_comparable = base.cloned().unwrap_or_default();
+                }
+                _ => {}
+            }
+            if delta != KeyDelta::default() {
+                keys.push((id.clone(), delta));
+            }
+        }
         Comparison {
+            keys,
+            unkeyed,
             generated_at: self.generated_at.clone(),
             baseline_fingerprint: self.fingerprint.clone(),
             current_fingerprint: current_fingerprint.to_string(),
@@ -304,6 +433,14 @@ impl Baseline {
             no_verdict,
         }
     }
+}
+
+/// The keys of `from` that are not in `other`.
+fn without(from: &[String], other: &[String]) -> Vec<String> {
+    from.iter()
+        .filter(|k| !other.contains(k))
+        .cloned()
+        .collect()
 }
 
 /// Same criterion as the `vulnerable` field of the JSON: `is_vulnerable_ran`.
@@ -674,6 +811,184 @@ mod tests {
         let other = b.compare(&[], "ffffffffffff");
         assert!(!other.fingerprint_matches);
         assert_eq!(other.baseline_fingerprint, "0123456789ab");
+    }
+
+    fn found(evidence: &str, issues: &[&str], status: Status, partial: Option<Status>) -> Finding {
+        Finding {
+            id: "a#1".into(),
+            test_id: "a".into(),
+            category: "c".into(),
+            severity: crate::types::Severity::High,
+            order: 0,
+            status,
+            request: String::new(),
+            response: String::new(),
+            evidence: evidence.into(),
+            fix: None,
+            limits: None,
+            manual_check: None,
+            reference: None,
+            authenticated: false,
+            issues: issues.iter().map(|k| k.to_string()).collect(),
+            partial,
+        }
+    }
+
+    fn vuln(issues: &[&str]) -> Finding {
+        found("VULNERABLE: x", issues, Status::Ran, None)
+    }
+
+    /// A vulnerable baseline row of check `a`; `issues` = `None` is a report without keys.
+    fn based(issues: Option<&str>) -> Baseline {
+        let extra = issues.map_or(String::new(), |i| format!(r#","issues":{i}"#));
+        parse(&report(
+            "",
+            &format!(r#"[{{"test_id":"a","status":"ran","vulnerable":true{extra}}}]"#),
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_check_is_compared_by_issue_key() {
+        let cut = || Some(Status::TimedOut("t".into()));
+        let skipped = || Some(Status::NotRun("n".into()));
+        let ok = |partial| found("OK", &[], Status::Ran, partial);
+        let silent = found("", &[], Status::TimedOut("t".into()), None);
+        let half = found("VULNERABLE: x", &["x"], Status::Ran, cut());
+        // (baseline issues, today, class, new, fixed, not_comparable)
+        type Case<'a> = (Option<&'a str>, Finding, Class, &'a str, &'a str, &'a str);
+        let x = Some(r#"["x"]"#);
+        let xy = Some(r#"["y","x"]"#);
+        let cases: Vec<Case> = vec![
+            (x, vuln(&["x"]), Class::Persisting, "", "", ""),
+            (x, vuln(&["x", "y"]), Class::New, "y", "", ""),
+            (x, vuln(&["y"]), Class::New, "y", "x", ""),
+            (xy, vuln(&["x"]), Class::Persisting, "", "y", ""),
+            (xy, half, Class::Persisting, "", "", "y"),
+            (Some("[]"), vuln(&["x"]), Class::New, "x", "", ""),
+            (None, vuln(&["x"]), Class::Persisting, "", "", ""),
+            (x, ok(None), Class::Fixed, "", "x", ""),
+            (x, ok(skipped()), Class::NotComparable, "", "", "x"),
+            (None, ok(skipped()), Class::NotComparable, "", "", ""),
+            (x, silent, Class::NotComparable, "", "", "x"),
+        ];
+        for (i, (base, today, class, new, fixed, not_comparable)) in cases.into_iter().enumerate() {
+            let c = based(base).compare(&[today], FP);
+            assert_eq!(c.class_of_test("a"), Some(class), "case {i}");
+            let none = KeyDelta::default();
+            let d = c.keys_of_test("a").unwrap_or(&none);
+            assert_eq!(
+                (
+                    d.new.join(","),
+                    d.fixed.join(","),
+                    d.not_comparable.join(",")
+                ),
+                (new.into(), fixed.into(), not_comparable.into()),
+                "case {i}"
+            );
+        }
+        // Gone from the catalog: its keys are not fixed.
+        let c = based(x).compare(&[], FP);
+        assert_eq!(c.keys_of_test("a").unwrap().not_comparable, ["x"]);
+        // Only a check vulnerable in both runs, from a baseline without keys, is left unjudged.
+        let old = based(None).compare(&[vuln(&["x"])], FP);
+        assert_eq!(old.unkeyed, ["a"]);
+        assert_eq!(
+            old.keys_warning().unwrap(),
+            "baseline has no issue keys: a new problem inside a would not fail the gate; review and regenerate it"
+        );
+        assert!(based(x)
+            .compare(&[vuln(&["x"])], FP)
+            .keys_warning()
+            .is_none());
+        assert!(based(None)
+            .compare(&[ok(None)], FP)
+            .keys_warning()
+            .is_none());
+        // Not vulnerable before: every key of today is new.
+        let clean = parse(&report("", &format!("[{}]", f("a", "ran", false)))).unwrap();
+        let c = clean.compare(&[vuln(&["x", "y"])], FP);
+        assert_eq!(c.keys_of_test("a").unwrap().new, ["x", "y"]);
+    }
+
+    #[test]
+    fn parse_takes_only_well_formed_issue_keys() {
+        let with = |vulnerable: bool, issues: &str| {
+            parse(&report(
+                "",
+                &format!(
+                    r#"[{{"test_id":"a","status":"ran","vulnerable":{vulnerable},"issues":{issues}}}]"#
+                ),
+            ))
+        };
+        let long = "a".repeat(64);
+        let b = with(
+            true,
+            &format!(r#"["/.env","no-httponly:34b36454cab2","{long}","/.env"]"#),
+        )
+        .unwrap();
+        assert_eq!(
+            b.keys["a"],
+            ["/.env", long.as_str(), "no-httponly:34b36454cab2"]
+        );
+        // Ignored on a finding that is not vulnerable, but still validated.
+        assert!(with(false, r#"["x"]"#).unwrap().keys.is_empty());
+        let too_long = format!(r#"["{long}a"]"#);
+        for bad in [
+            "null",
+            "5",
+            r#""x""#,
+            "{}",
+            "[1]",
+            r#"[""]"#,
+            r#"["SEKRIT key"]"#,
+            r#"["\u001b[2JSEKRIT"]"#,
+            r#"["SEKRIT:12345"]"#,
+            r#"["SEKRIT:ABCDEF123456"]"#,
+            r#"["SEKRIT:0123456789ab:0123456789ab"]"#,
+            r#"[":0123456789ab"]"#,
+            too_long.as_str(),
+        ] {
+            for vulnerable in [true, false] {
+                let msg = with(vulnerable, bad).unwrap_err().to_string();
+                assert!(msg.contains("issues is not a list"), "{bad}: {msg}");
+                assert!(
+                    !msg.contains("SEKRIT") && !msg.contains('\u{1b}') && !msg.contains("aaaa"),
+                    "{msg}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parse_rejects_a_secret_shaped_key_and_no_real_one() {
+        let with = |key: &str| {
+            parse(&report(
+                "",
+                &format!(
+                    r#"[{{"test_id":"a","status":"ran","vulnerable":true,"issues":["{key}"]}}]"#
+                ),
+            ))
+        };
+        let token = format!("ghp_{}", "a".repeat(36));
+        let msg = with(&token).unwrap_err().to_string();
+        assert!(
+            msg.contains("issues is not a list") && !msg.contains("ghp_"),
+            "{msg}"
+        );
+        let fixed = "missing unrestricted inline inline-attr eval any-source any-origin null-origin \
+            lookalike-prefix lookalike-suffix reachable cross-read nosniff referrer-policy framing \
+            hsts-missing hsts-weak server-version x-powered-by-version /.git/HEAD /.git/config /.env \
+            /.DS_Store /backup.zip /actuator/env /openapi.json /swagger.json /api-docs /metrics \
+            /server-status TRACE TRACK PUT DELETE trace-echo next redirect return_to";
+        let hashed = ["no-httponly", "no-secure", "none-insecure", "invalid"]
+            .map(|k| format!("{k}:34b36454cab2"));
+        for key in fixed
+            .split_whitespace()
+            .chain(hashed.iter().map(String::as_str))
+        {
+            assert!(with(key).is_ok(), "{key}");
+        }
     }
 
     #[test]

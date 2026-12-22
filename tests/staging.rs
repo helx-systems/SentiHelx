@@ -436,6 +436,31 @@ fn ca_file_adds_trust_and_verification_stays_on() {
 }
 
 #[test]
+fn hsts_keys_reach_the_json_of_an_https_target() {
+    let server = tls_server();
+    let url = https_url(&server);
+    let dir = project(&url, "ca_file = \"ca.pem\"\n");
+    std::fs::write(dir.path().join("ca.pem"), CA).unwrap();
+    let doc = report(&scan_json(dir.path(), &url, &[]));
+    let basic = doc["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["test_id"] == "headers-security-basic")
+        .unwrap();
+    assert_eq!(
+        basic["issues"],
+        serde_json::json!([
+            "framing",
+            "hsts-missing",
+            "hsts-weak",
+            "nosniff",
+            "referrer-policy"
+        ])
+    );
+}
+
+#[test]
 fn ca_file_is_relative_to_the_directory_of_targets_toml() {
     let server = tls_server();
     let url = https_url(&server);

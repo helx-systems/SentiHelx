@@ -999,6 +999,9 @@ fn run_target(
     eprintln!("{}", summary(&findings, &outcome.verdicts));
     if let Some(c) = &comparison {
         eprintln!("{}", c.summary());
+        if let Some(warning) = c.keys_warning() {
+            eprintln!("Warning: {warning}");
+        }
     }
     for (_, path) in reports {
         if to_stdout(path) {
@@ -1036,6 +1039,18 @@ fn run_target(
             );
         }
         if !counted.is_empty() {
+            // A check the baseline already had: say which problem of it is the new one.
+            if let (Some(c), Some(b)) = (&comparison, baseline) {
+                for f in &counted {
+                    let known = b.tests.iter().any(|(id, _)| id == &f.test_id);
+                    match c.keys_of_test(&f.test_id) {
+                        Some(d) if known && !d.new.is_empty() => {
+                            eprintln!("--fail-on: new in {}: {}", f.test_id, d.new.join(", "));
+                        }
+                        _ => {}
+                    }
+                }
+            }
             let which = if comparison.is_some() {
                 "new findings (not in the baseline)"
             } else {
@@ -1064,8 +1079,11 @@ fn run_target(
                 format!("scan incomplete: no check ran (see the NotRun reasons above){also}"),
             ));
         }
+        // A finding may be excused (by the baseline or `--trust-llm-fp`), but not the probes its check could not send:
+        // a new problem may be behind them.
         let has_incomplete = findings.iter().any(|f| {
-            f.severity >= min_sev && matches!(f.status, Status::TimedOut(_) | Status::Degraded(_))
+            let cut = |s: &Status| matches!(s, Status::TimedOut(_) | Status::Degraded(_));
+            f.severity >= min_sev && (cut(&f.status) || f.partial.as_ref().is_some_and(cut))
         });
         if has_incomplete {
             return Err(CliError::new(
@@ -1689,6 +1707,8 @@ mod tests {
             manual_check: None,
             reference: None,
             authenticated: false,
+            issues: vec![],
+            partial: None,
         }
     }
 
