@@ -284,13 +284,31 @@ pub fn resolve_targets(
     let from_file = file.paths.as_ref().and_then(|p| p.targets.as_deref());
     let overridden = flag.is_some() || env(KEY).is_some_and(|v| !v.is_empty());
     let plain = |p: &Path| {
-        p.components()
-            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+        p.components().all(|c| match c {
+            Component::Normal(name) => !(cfg!(windows) && is_device_name(&name.to_string_lossy())),
+            c => c == Component::CurDir,
+        })
     };
     if file.implicit && !overridden && from_file.is_some_and(|p| !plain(p)) {
         return Err(SettingsError::ImplicitTargets);
     }
     Ok(resolve_path(flag, KEY, env, from_file, "targets.toml"))
+}
+
+/// Windows opens a device for these names in any directory and with any extension; reading `COM1` blocks.
+fn is_device_name(name: &str) -> bool {
+    let stem = name.split(['.', ':']).next().unwrap_or_default();
+    let stem = stem.trim_end().to_ascii_uppercase();
+    let port = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"));
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || port.is_some_and(|n| {
+        let mut n = n.chars();
+        matches!(n.next(), Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}')) && n.next().is_none()
+    })
 }
 
 #[cfg(test)]
@@ -447,6 +465,10 @@ preset = \"claude\"",
                 r"C:\t.toml",
                 "C:t.toml",
                 r"\t.toml",
+                "COM1",
+                "aux.toml",
+                "conf/nul .toml",
+                "CONIN$",
             ]);
         }
         for path in bad {
