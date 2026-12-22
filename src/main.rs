@@ -282,14 +282,8 @@ fn check_env_vars() -> Result<(), CliError> {
 
 /// Catalog shared by `scan` and `eval`: flag > SENTIHELX_CATALOG > [paths] > the catalog embedded in the binary.
 fn read_catalog(flag: &Option<PathBuf>, file: &settings::FileConfig) -> Result<Catalog, CliError> {
-    // Empty default: without an explicit path no file is read from the cwd.
-    let path = settings::resolve_path(
-        flag.as_deref(),
-        "SENTIHELX_CATALOG",
-        &env_var,
-        file.paths.as_ref().and_then(|p| p.catalog.as_deref()),
-        "",
-    );
+    // Empty path: no file is read from the cwd.
+    let path = settings::resolve_catalog(flag.as_deref(), &env_var, file).map_err(config_err)?;
     if path.as_os_str().is_empty() {
         return config::load_catalog(config::DEFAULT_CATALOG)
             .map_err(|e| CliError::new(EXIT_CONFIG, format!("embedded catalog: {e}")));
@@ -419,27 +413,13 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
     check_env_vars()?;
     let file = settings::load(args.llm.config.as_deref()).map_err(config_err)?;
     let backend = args.llm.backend(&file)?;
-    let from_file = file.paths.as_ref();
-    let path_of = |flag: &Option<PathBuf>, key, file: Option<&PathBuf>, default| {
-        settings::resolve_path(
-            flag.as_deref(),
-            key,
-            &env_var,
-            file.map(PathBuf::as_path),
-            default,
-        )
-    };
-    let targets_path = path_of(
-        &args.targets,
-        "SENTIHELX_TARGETS",
-        from_file.and_then(|p| p.targets.as_ref()),
-        "targets.toml",
-    );
+    let targets_path =
+        settings::resolve_targets(args.targets.as_deref(), &env_var, &file).map_err(config_err)?;
     // A cloned repository's implicit file may choose the allowlist to read, never one to create or append to.
     let targets_from_implicit = file.implicit
         && args.targets.is_none()
         && env_var("SENTIHELX_TARGETS").is_none_or(|v| v.is_empty())
-        && from_file.is_some_and(|p| p.targets.is_some());
+        && file.paths.as_ref().is_some_and(|p| p.targets.is_some());
     let report_path = settings::resolve_report(
         args.report.as_deref(),
         &env_var,
@@ -447,6 +427,8 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
         args.format.default_report(),
     )
     .map_err(config_err)?;
+    // Read here so that a refused or broken catalog stops the run before `offer_to_add` writes anything.
+    let catalog = read_catalog(&args.catalog, &file)?;
     let mut targets = match std::fs::read_to_string(&targets_path) {
         Ok(src) => config::load_targets(&src)
             .map_err(|e| CliError::new(EXIT_CONFIG, format!("{}: {e}", targets_path.display())))?,
@@ -545,8 +527,6 @@ fn scan(args: &ScanArgs) -> Result<(), CliError> {
             reject_report_over_baseline(&report_paths[0], path)?;
         }
     }
-
-    let catalog = read_catalog(&args.catalog, &file)?;
 
     let filter =
         scan::resolve_filter(&catalog, args.profile, args.only.clone()).map_err(config_err)?;
@@ -1124,6 +1104,22 @@ fn print_plan(
             "Credential: {}{name}, sent by {sent} of {} checks",
             c.type_.as_str(),
             catalog.tests.len()
+        );
+    }
+    // `[target.credential]` or the identities of the IDOR check: either one is readable on the way.
+    let sends_secret = catalog.tests.iter().any(|t| {
+        runner::sends_credential(target, t)
+            || (target.auth.is_some()
+                && t.enabled
+                && runner::NEEDS_AUTH.contains(&t.check.as_str())
+                && config::method_allowed(target, &t.method))
+    });
+    if sends_secret
+        && config::validate_target_url(&target.url)
+            .is_ok_and(|u| u.scheme() == "http" && !config::host_is_local(&u))
+    {
+        eprintln!(
+            "Warning: the credential travels unencrypted: the target uses http:// and is not a local host"
         );
     }
     eprintln!(

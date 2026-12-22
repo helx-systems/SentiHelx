@@ -762,6 +762,48 @@ fn config_file_selects_llm_and_report_path() {
     assert!(!env.report().exists());
 }
 
+/// `cmd.exe` looks in the current directory before PATH: a cloned repository's `claude.cmd` must not be the preset.
+#[cfg(windows)]
+#[test]
+fn a_claude_cmd_in_the_current_directory_does_not_shadow_the_one_on_path() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    let bin = tempfile::tempdir().unwrap();
+    std::fs::write(
+        env.dir.path().join("claude.cmd"),
+        "@echo off\r\necho x> \"%~dp0planted.txt\"\r\n",
+    )
+    .unwrap();
+    std::fs::write(
+        bin.path().join("claude.cmd"),
+        "@echo off\r\necho x> \"%~dp0ran.txt\"\r\necho {\"verdicts\":[]}\r\n",
+    )
+    .unwrap();
+    let mut path = bin.path().as_os_str().to_owned();
+    path.push(";");
+    path.push(std::env::var_os("PATH").unwrap());
+    let o = Command::new(env!("CARGO_BIN_EXE_sentihelx"))
+        .current_dir(env.dir.path())
+        .args(["scan", &env.url(), "--yes", "--llm", "claude"])
+        .env("PATH", path)
+        .env_remove("NoDefaultCurrentDirectoryInExePath")
+        .env_remove("SENTIHELX_LLM_CMD")
+        .env_remove("SENTIHELX_LLM_KEY")
+        .env_remove("SENTIHELX_LLM")
+        .env_remove("SENTIHELX_TARGETS")
+        .env_remove("SENTIHELX_CATALOG")
+        .env_remove("SENTIHELX_REPORT")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        !env.dir.path().join("planted.txt").exists(),
+        "the claude.cmd of the current directory ran: {}",
+        err(&o)
+    );
+    assert!(bin.path().join("ran.txt").exists(), "{}", err(&o));
+}
+
 #[test]
 fn implicit_config_with_llm_cmd_aborts_exit_1_without_running_it() {
     let t = target_server();
@@ -819,13 +861,144 @@ fn implicit_config_with_a_report_path_aborts_exit_1_without_writing_or_echoing_i
         assert!(!env.dir.path().join("IMPLICITSECRET.md").exists());
     }
     assert_eq!(t.hits.load(Ordering::SeqCst), 0);
-    // targets and catalog are only read: the implicit file may still name them.
-    write_config(
-        &env,
-        "[paths]\ntargets = \"targets.toml\"\ncatalog = \"catalog.toml\"\n",
-    );
+    // targets is only read: the implicit file may still name it.
+    write_config(&env, "[paths]\ntargets = \"targets.toml\"\n");
     let o = env.scan(&env.url(), &["--dry-run"], &[]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+}
+
+/// The catalog chooses which paths receive the operator's credential and can empty the `--fail-on` gate.
+#[test]
+fn implicit_config_with_a_catalog_path_aborts_every_command_that_reads_the_catalog() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    write_config(&env, "[paths]\ncatalog = \"IMPLICITSECRET.toml\"\n");
+    std::fs::copy(
+        env.dir.path().join("catalog.toml"),
+        env.dir.path().join("IMPLICITSECRET.toml"),
+    )
+    .unwrap();
+    std::fs::write(
+        env.dir.path().join("expected.toml"),
+        include_str!("../expected.example.toml"),
+    )
+    .unwrap();
+    let run = |args: &[&str], envs: &[(&str, &str)]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_sentihelx"));
+        c.current_dir(env.dir.path())
+            .args(args)
+            .env_remove("SENTIHELX_LLM_CMD")
+            .env_remove("SENTIHELX_LLM_KEY")
+            .env_remove("SENTIHELX_LLM")
+            .env_remove("SENTIHELX_TARGETS")
+            .env_remove("SENTIHELX_CATALOG")
+            .env_remove("SENTIHELX_REPORT")
+            .stdin(Stdio::null());
+        for (k, v) in envs {
+            c.env(k, v);
+        }
+        c.output().unwrap()
+    };
+    let url = env.url();
+    for args in [
+        &["scan", &url, "--yes"][..],
+        &["scan", &url, "--dry-run"][..],
+        &["checks"][..],
+        &["eval", "--llm-cmd", "exit 0"][..],
+    ] {
+        let o = run(args, &[]);
+        assert_eq!(code(&o), 1, "{args:?}: {}{}", out(&o), err(&o));
+        assert!(err(&o).contains("--catalog"), "{args:?}: {}", err(&o));
+        // `checks` has no --config: one message has to work for the three commands.
+        assert!(!err(&o).contains("--config"), "{args:?}: {}", err(&o));
+        assert!(!err(&o).contains("IMPLICITSECRET"), "{args:?}: {}", err(&o));
+    }
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+    // A flag, the variable or an explicit file is the operator's consent.
+    for (args, envs) in [
+        (&["checks", "--catalog", "IMPLICITSECRET.toml"][..], &[][..]),
+        (
+            &["checks"][..],
+            &[("SENTIHELX_CATALOG", "IMPLICITSECRET.toml")][..],
+        ),
+        (
+            &["scan", &url, "--dry-run", "--config", "sentihelx.toml"][..],
+            &[][..],
+        ),
+    ] {
+        let o = run(args, envs);
+        assert_eq!(code(&o), 0, "{args:?}: {}{}", out(&o), err(&o));
+    }
+}
+
+/// A UNC or pipe path is opened before any confirmation: the implicit file may only name a plain relative path.
+#[test]
+fn implicit_config_with_a_targets_path_outside_the_directory_aborts_before_reading_it() {
+    let t = target_server();
+    let env = Env::new(t.port, false);
+    // A valid allowlist: exit 0 would mean the file was opened and obeyed.
+    let absolute = env.dir.path().join("IMPLICITSECRET.toml");
+    std::fs::copy(env.dir.path().join("targets.toml"), &absolute).unwrap();
+    let sub = env.dir.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    for path in [absolute.to_str().unwrap(), "sub/../IMPLICITSECRET.toml"] {
+        write_config(&env, &format!("[paths]\ntargets = {}\n", toml_str(path)));
+        let o = env.scan(&env.url(), &["--yes"], &[]);
+        assert_eq!(code(&o), 1, "{path}: {}{}", out(&o), err(&o));
+        assert!(err(&o).contains("--config sentihelx.toml"), "{}", err(&o));
+        assert!(err(&o).contains("--targets"), "{}", err(&o));
+        assert!(!err(&o).contains("IMPLICITSECRET"), "{}", err(&o));
+    }
+    assert_eq!(t.hits.load(Ordering::SeqCst), 0);
+    // The last file names an outside path: the flag, the variable or --config still decide.
+    let flag = absolute.to_str().unwrap();
+    for (extra, envs) in [
+        (&["--dry-run", "--targets", flag][..], &[][..]),
+        (&["--dry-run"][..], &[("SENTIHELX_TARGETS", flag)][..]),
+        (&["--dry-run", "--config", "sentihelx.toml"][..], &[][..]),
+    ] {
+        let o = env.scan(&env.url(), extra, envs);
+        assert_eq!(code(&o), 0, "{extra:?}: {}{}", out(&o), err(&o));
+    }
+    // A plain relative path, with or without `./`, keeps working.
+    write_config(&env, "[paths]\ntargets = \"./targets.toml\"\n");
+    let o = env.scan(&env.url(), &["--dry-run"], &[]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+}
+
+/// `--dry-run` sends nothing, so a public literal IP stands for "not local" without any network access.
+#[test]
+fn the_plan_warns_when_a_credential_would_travel_over_plain_http() {
+    const WARNING: &str = "travels unencrypted";
+    let bearer = "[target.credential]\ntype = \"bearer\"\nvalue = \"cred-plain-123456\"\n";
+    let identities = "[target.auth.identity_a]\ntype = \"bearer\"\nvalue = \"tok-a-123456\"\nresource_id = \"r1\"\n\
+                      [target.auth.identity_b]\ntype = \"bearer\"\nvalue = \"tok-b-123456\"\nresource_id = \"r2\"\n";
+    let env = Env::new(1, false);
+    let plan = |url: &str, auth: &str, only: &str| {
+        std::fs::write(
+            env.dir.path().join("targets.toml"),
+            format!(
+                "[[target]]\nurl = \"{url}\"\nowner = true\nallow_private = true\nallowed_methods = [\"GET\", \"OPTIONS\"]\n{auth}"
+            ),
+        )
+        .unwrap();
+        let o = env.scan(url, &["--dry-run", "--only", only], &[]);
+        assert_eq!(code(&o), 0, "{url}: {}{}", out(&o), err(&o));
+        err(&o)
+    };
+    for (auth, only) in [(bearer, "cors"), (identities, "idor")] {
+        let e = plan("http://8.8.8.8", auth, only);
+        assert!(e.contains(WARNING), "{only}: {e}");
+        for url in ["https://8.8.8.8", "http://127.0.0.1:1", "http://10.0.0.1"] {
+            let e = plan(url, auth, only);
+            assert!(!e.contains(WARNING), "{url} {only}: {e}");
+        }
+    }
+    // No check of this plan sends the credential, or there is none.
+    for (auth, only) in [(bearer, "exposure"), (identities, "cors"), ("", "cors")] {
+        let e = plan("http://8.8.8.8", auth, only);
+        assert!(!e.contains(WARNING), "{only}: {e}");
+    }
 }
 
 #[test]
@@ -3266,13 +3439,8 @@ fn checks_reads_the_catalog_from_paths_like_scan_without_resolving_the_llm() {
     )
     .unwrap();
     let o = bin(dir.path()).arg("checks").output().unwrap();
-    assert_eq!(code(&o), 0, "{}", err(&o));
-    assert!(out(&o).contains("only-mine"), "{}", out(&o));
-    assert!(
-        !out(&o).contains("cors-reflected-credentials"),
-        "{}",
-        out(&o)
-    );
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(err(&o).contains("--catalog"), "{}", err(&o));
     // The flag still wins over the file.
     let o = bin(dir.path())
         .args(["checks", "--catalog"])
@@ -3280,6 +3448,25 @@ fn checks_reads_the_catalog_from_paths_like_scan_without_resolving_the_llm() {
         .output()
         .unwrap();
     assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(out(&o).contains("only-mine"), "{}", out(&o));
+    assert!(
+        !out(&o).contains("cors-reflected-credentials"),
+        "{}",
+        out(&o)
+    );
+    // Only the implicit file is refused: with an explicit one, [paths].catalog is still read.
+    std::fs::write(
+        dir.path().join("targets.toml"),
+        "[[target]]\nurl = \"http://127.0.0.1:9\"\nowner = true\nallow_private = true\nallowed_methods = [\"GET\"]\n",
+    )
+    .unwrap();
+    let o = bin(dir.path())
+        .args(["scan", "http://127.0.0.1:9", "--dry-run", "--config"])
+        .arg("sentihelx.toml")
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(err(&o).contains("only-mine"), "{}", err(&o));
     // A broken sentihelx.toml is reported, not ignored: the listed catalog would otherwise be the wrong one.
     std::fs::write(dir.path().join("sentihelx.toml"), "this is = not [valid").unwrap();
     let o = bin(dir.path()).arg("checks").output().unwrap();
