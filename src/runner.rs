@@ -1252,6 +1252,8 @@ impl<'a> Ctx<'a> {
         // Every reflected origin, and the method of the request that showed the suffix reflected.
         let mut found: Vec<(&str, &str)> = Vec::new();
         let mut suffix_method = t.method.as_str();
+        // The first request that was reflected.
+        let mut reflected = None;
         // What a later failure left unasked. A failure before any finding stops the check.
         let mut unanswered: Vec<String> = Vec::new();
         let mut last = ask(log, &t.method, &self.origin)?;
@@ -1267,6 +1269,7 @@ impl<'a> Ctx<'a> {
             };
             if reflects_with_credentials(&last, origin) {
                 found.push((key, origin));
+                reflected.get_or_insert((t.method.as_str(), origin));
             }
         }
         if found.is_empty() {
@@ -1288,10 +1291,14 @@ impl<'a> Ctx<'a> {
                 ));
             }
             suffix_method = "GET";
-            let mut route_exists = false;
+            // The first GET that the route answered, and the status of a later one that was answered in another way: by
+            // the allowlist, or by a firewall that started to block.
+            let mut served = None;
+            let mut refused = None;
             // The status of a GET that was an error and still carried CORS headers.
             let mut error = None;
             let has_cors = |r: &Resp| r.header("access-control-allow-origin").is_some();
+            let shape = |r: &Resp| (r.status, has_cors(r));
             for &(key, origin) in &foreign {
                 let r = match ask(log, "GET", origin) {
                     Ok(r) => r,
@@ -1304,26 +1311,47 @@ impl<'a> Ctx<'a> {
                 };
                 if reflects_with_credentials(&r, origin) {
                     found.push((key, origin));
+                    reflected.get_or_insert(("GET", origin));
                     continue;
                 }
-                // Either there is no such route, or it refuses foreign origins: the own origin tells.
-                if found.is_empty() && !r.is_2xx() {
-                    if has_cors(&r) {
-                        error = Some(r.status);
-                    } else if !route_exists {
-                        let own = ask(log, "GET", &self.origin)?;
-                        if !own.is_2xx() {
-                            if !has_cors(&own) {
-                                return Err(Stop::NotRun(format!(
-                                    "no preflight reflected a foreign origin and GET {path} answered {}: point [target.paths] cors-reflected-credentials at an existing API route",
-                                    own.status
-                                )));
-                            }
-                            error = Some(own.status);
-                        }
-                    }
+                if !found.is_empty() {
+                    continue;
                 }
-                route_exists = true;
+                if !r.is_2xx() && has_cors(&r) {
+                    error = Some(r.status);
+                }
+                if let Some((_, before)) = served {
+                    if shape(&r) != before {
+                        refused = Some(r.status);
+                    }
+                } else if r.is_2xx() || has_cors(&r) {
+                    served = Some((origin, shape(&r)));
+                } else {
+                    // Either there is no such route, or it refuses foreign origins: the own origin tells.
+                    let own = ask(log, "GET", &self.origin)?;
+                    if !own.is_2xx() {
+                        if !has_cors(&own) {
+                            return Err(Stop::NotRun(format!(
+                                "no preflight reflected a foreign origin and GET {path} answered {}: point [target.paths] cors-reflected-credentials at an existing API route",
+                                own.status
+                            )));
+                        }
+                        error = Some(own.status);
+                    }
+                    served = Some((&self.origin, shape(&own)));
+                }
+            }
+            if let (Some((origin, before)), Some(status), true) =
+                (served, refused, found.is_empty())
+            {
+                let notes = log.notes.len();
+                let again = ask(log, "GET", origin);
+                log.notes.truncate(notes);
+                let again = again?;
+                if shape(&again) != before {
+                    let seen = format!("a foreign origin received {status}");
+                    return Err(started_to_refuse(&seen, again.status));
+                }
             }
             // A wall can add CORS headers to its own error: the route answers only if the rest of the site differs.
             if let Some(status) = error.filter(|status| found.is_empty() && *status >= 400) {
@@ -1366,14 +1394,33 @@ impl<'a> Ctx<'a> {
                 "OK: does not reflect foreign origins or null together with credentials".into(),
             );
         }
+        // An origin that was not reflected was refused by the app only if one that was still is: a firewall may have
+        // started to block between the two.
+        let still_reflected = |log: &mut Log, method: &str, origin: &str| {
+            let notes = log.notes.len();
+            let again = ask(log, method, origin);
+            log.notes.truncate(notes);
+            let again = again?;
+            if reflects_with_credentials(&again, origin) {
+                return Ok(());
+            }
+            Err(started_to_refuse(
+                &format!("the origin {origin} was reflected"),
+                again.status,
+            ))
+        };
         // `evilapp.example.com` is also a subdomain of `example.com`, which its owner may allow on purpose: find the
         // highest parent whose subdomains are all allowed, then ask from just outside it. With any origin reflected
         // there is nothing to tell apart.
         let mut outside = None;
         let suffix_at = found.iter().position(|(key, _)| *key == "lookalike-suffix");
-        if let Some(at) = suffix_at.filter(|_| !found.iter().any(|(k, _)| *k == "any-origin")) {
-            let rest = host.as_deref().unwrap_or_default();
-            match shared_parent(rest, &port, |origin| {
+        let rest = host.as_deref().unwrap_or_default();
+        let has_parent = rest.split_once('.').is_some_and(|(_, p)| p.contains('.'));
+        if let Some(at) =
+            suffix_at.filter(|_| has_parent && !found.iter().any(|(k, _)| *k == "any-origin"))
+        {
+            let suffix = found[at].1;
+            let parents = shared_parent(rest, &port, |origin| {
                 let r = ask(log, suffix_method, origin)?;
                 let allowed = reflects_with_credentials(&r, origin);
                 // Some apps refuse an origin with a 500: that is an answer, unless the app broke.
@@ -1381,6 +1428,10 @@ impl<'a> Ctx<'a> {
                     self.site_wide(log, path, r.status, vec![])?;
                 }
                 Ok(allowed)
+            });
+            match parents.and_then(|parents| match parents {
+                Some((_, Some(_))) => Ok(parents),
+                _ => still_reflected(log, suffix_method, suffix).map(|()| parents),
             }) {
                 // Allowed from just outside the parent too: a finding, shown with that origin.
                 Ok(Some((_, Some(origin)))) => outside = Some(origin),
@@ -1404,6 +1455,13 @@ impl<'a> Ctx<'a> {
                     found.remove(at);
                 }
                 Err(stop) => return Err(stop),
+            }
+        } else if let Some((method, origin)) =
+            reflected.filter(|_| found.len() < foreign.len() && log.partial.is_none())
+        {
+            if let Err(stop) = still_reflected(log, method, origin) {
+                unanswered.push(stop.reason().to_string());
+                log.partial(stop.status());
             }
         }
         let mut shown = Vec::new();
@@ -8173,8 +8231,8 @@ path_template = \"/r/{id}\"",
             strict.status,
             strict.evidence
         );
-        // The own origin is asked once.
-        assert_eq!(strict.request.matches("GET http").count(), 3);
+        // The own origin is asked twice: whether the route exists, and that no firewall refused the last one.
+        assert_eq!(strict.request.matches("GET http").count(), 4);
         let null = refusing("null");
         assert!(
             null.evidence.starts_with("VULNERABLE"),
@@ -8822,6 +8880,157 @@ path_template = \"/r/{id}\"",
         let fx = site(404);
         assert!(exposed(&fx).evidence.starts_with("OK"));
         assert_eq!(fx.hits(), 13);
+    }
+
+    /// Three preflights, then a GET for each foreign origin: the refusal of a firewall is not that of the allowlist.
+    #[test]
+    fn runner_cors_refused_by_a_firewall_that_starts_to_block_is_not_ok() {
+        let strict = |r: &Req| {
+            let own = format!("http://{}", r.h("host").unwrap_or(""));
+            let foreign = r.h("origin").is_some_and(|o| o != own);
+            reply(
+                if r.method == "GET" && foreign {
+                    403
+                } else {
+                    200
+                },
+                &[],
+                "{}",
+            )
+        };
+        let not_found = |_: &Req| reply(404, &[FIXED_ACAO], "{}");
+        // 200 is a challenge page.
+        let f = cors(&blocked_after(4, 200, not_found));
+        assert!(matches!(&f.status, Status::Degraded(_)), "{f:?}");
+        for status in [302, 403, 404] {
+            for fx in [
+                blocked_after(4, status, |_| reply(200, &[], "{}")),
+                // The app refuses a foreign origin with an error that carries CORS headers.
+                blocked_after(4, status, |_| reply(403, &[FIXED_ACAO], "{}")),
+                // It refuses it without them, and serves the own one.
+                blocked_after(5, status, strict),
+            ] {
+                let f = cors(&fx);
+                assert!(
+                    matches!(&f.status, Status::Degraded(why) if why.contains("started to refuse")),
+                    "{status}: {f:?}"
+                );
+            }
+        }
+    }
+
+    /// The firewall adds CORS headers to its own error.
+    #[test]
+    fn runner_cors_refused_by_a_firewall_with_cors_headers_is_not_ok() {
+        for status in [302, 403] {
+            let seen = AtomicUsize::new(0);
+            let fx = spawn(move |r| {
+                let own = format!("http://{}", r.h("host").unwrap_or(""));
+                if seen.fetch_add(1, Ordering::SeqCst) < 4 || r.path == "/" {
+                    reply(200, &[], "{}")
+                } else if r.h("origin") == Some(own.as_str()) {
+                    reply(status, &[("Access-Control-Allow-Origin", &own)], "no")
+                } else {
+                    reply(status, &[], "no")
+                }
+            });
+            let f = cors(&fx);
+            assert!(matches!(&f.status, Status::Degraded(_)), "{status}: {f:?}");
+        }
+    }
+
+    /// CORS middleware that names its frontend to a foreign origin, and nothing to `null` or to its own.
+    #[test]
+    fn runner_cors_a_healthy_route_that_treats_origins_differently_is_ok() {
+        let f = cors(&spawn(|r| match r.h("origin") {
+            _ if r.path == "/" => reply(200, &[], "home"),
+            _ if r.method == "OPTIONS" => reply(204, &[], ""),
+            Some(EVIL_ORIGIN) => reply(404, &[FIXED_ACAO], "nf"),
+            _ => reply(404, &[], "nf"),
+        }));
+        assert!(f.evidence.starts_with("OK"), "{f:?}");
+    }
+
+    /// `example.test` has no parent to ask about: the suffix is a fact, and a firewall that blocks later does not hide it.
+    #[test]
+    fn runner_cors_a_loose_suffix_of_a_bare_domain_survives_a_firewall() {
+        let fx = blocked_after(5, 403, |r| match r.h("origin") {
+            Some(o) if o.starts_with("https://evilexample.test") => allowing(o),
+            _ => reply(204, &[], ""),
+        });
+        let cat = catalog("cors_matrix", "OPTIONS", "path = \"/api/*\"");
+        let t = target(format!("http://example.test:{}", fx.addr.port()), None);
+        let f = run(&cat, &t, fx.addr, NOW, &mut |_| {}).remove(0);
+        assert_eq!(f.issues, ["lookalike-suffix"], "{f:?}");
+        assert!(matches!(&f.partial, Some(Status::Degraded(_))), "{f:?}");
+    }
+
+    /// The suffix was reflected by GET and another origin by preflight: only the GET tells if the parent was refused.
+    #[test]
+    fn runner_cors_the_parent_is_checked_with_the_request_that_showed_the_suffix() {
+        let gets = AtomicUsize::new(0);
+        let f = cors_on_a_domain(move |method, o| match (method, o) {
+            ("OPTIONS", "null") => allowing(o),
+            ("OPTIONS", _) => reply(204, &[], ""),
+            // Three GETs for the origins that the preflights did not reflect, then the parent.
+            _ if gets.fetch_add(1, Ordering::SeqCst) >= 3 => reply(403, &[], "blocked"),
+            _ if o.contains("example.test:") => allowing(o),
+            _ => reply(200, &[], "{}"),
+        });
+        assert_eq!(f.issues, ["null-origin"], "{f:?}");
+        assert!(matches!(&f.partial, Some(Status::Degraded(_))), "{f:?}");
+    }
+
+    /// An origin that was reflected stays, and the ones that a firewall refused after it are not fixed.
+    #[test]
+    fn runner_cors_origins_refused_by_a_firewall_after_a_reflection_are_not_fixed() {
+        let by_get = |r: &Req| match r.h("origin") {
+            Some(o) if r.method == "GET" => allowing(o),
+            _ => reply(200, &[], "home"),
+        };
+        let by_preflight = |r: &Req| match r.h("origin") {
+            Some(o) if r.method == "OPTIONS" && o == EVIL_ORIGIN => allowing(o),
+            _ => reply(200, &[], "home"),
+        };
+        // 200 is a challenge page.
+        for status in [200, 302, 403, 404] {
+            for fx in [
+                blocked_after(4, status, by_get),
+                blocked_after(2, status, by_preflight),
+            ] {
+                let f = cors(&fx);
+                assert_eq!(f.issues, ["any-origin"], "{status}: {f:?}");
+                assert!(matches!(&f.partial, Some(Status::Degraded(_))), "{f:?}");
+                assert!(f.evidence.contains("started to refuse"), "{f:?}");
+            }
+        }
+        // Without a firewall, the origin that the app refuses is fixed.
+        let f = cors(&spawn(by_preflight));
+        assert_eq!(f.issues, ["any-origin"], "{f:?}");
+        assert_eq!(f.partial, None, "{f:?}");
+    }
+
+    /// Every subdomain of the parent is allowed on purpose: a firewall that refuses the question about the parent does
+    /// not make a finding of the suffix, nor of its refusal from outside a choice of the owner.
+    #[test]
+    fn runner_cors_parents_refused_by_a_firewall_are_no_finding() {
+        // Five preflights and three GETs, then the parent and what is just outside it.
+        for answered in [8, 9] {
+            let seen = AtomicUsize::new(0);
+            let f = cors_on_a_domain(move |_, o| {
+                if seen.fetch_add(1, Ordering::SeqCst) >= answered {
+                    reply(403, &[], "blocked")
+                } else if o.ends_with("example.test") || o.contains("example.test:") {
+                    allowing(o)
+                } else {
+                    reply(200, &[], "{}")
+                }
+            });
+            assert!(
+                matches!(&f.status, Status::Degraded(why) if why.contains("started to refuse")),
+                "{answered}: {f:?}"
+            );
+        }
     }
 
     /// Every path answers 500, the random one too, and the home page comes from a cache: no file was seen to be gone.
