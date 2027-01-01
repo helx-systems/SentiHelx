@@ -4,6 +4,15 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+## [0.7.2] - 2027-01-01
+
+A CI job that is green today can turn red, with exit 5, if a firewall starts to block the scan halfway: see the first entry.
+
+### Fixed
+
+- `exposed-files` and `cors-reflected-credentials` said `OK` when a firewall started to block the scan halfway: a file or an origin that it refused passed for one that the app refused. Each now repeats a request that the app had answered, and is `degraded` if the answer changed. `exposed-files` was `not_run` where the home page showed the block. A rule of the server that refuses `/.git` is still `OK`.
+- In the same case, a finding that stands no longer lists the refused files and origins as `fixed` against a baseline, and `cors-reflected-credentials` no longer reports a lookalike of the host when it is one of the subdomains that the app allows on purpose.
+
 ## [0.7.1] - 2027-01-01
 
 A CI job that is green today can turn red, with exit 5, if the app it scans is broken: see the first entry.
@@ -366,6 +375,7 @@ First public release.
 - `scripts/demo_target.py`, a local server with deliberate flaws for trying the tool.
 - Binaries for Linux x86_64, macOS (arm64 and x86_64) and Windows x86_64 on the GitHub Releases page.
 
+[0.7.2]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.7.2
 [0.7.1]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.7.1
 [0.7.0]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.7.0
 [0.6.1]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.6.1
