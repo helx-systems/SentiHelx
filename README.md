@@ -29,7 +29,7 @@ The binaries are not signed. On macOS, Gatekeeper blocks a downloaded unsigned b
 Or build it with Rust 1.89 or newer (Rust is needed only to compile):
 
 ```
-cargo install --locked --git https://github.com/helx-systems/SentiHelx
+cargo install sentihelx --locked
 ```
 
 ## Try it
