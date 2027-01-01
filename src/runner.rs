@@ -996,10 +996,7 @@ impl<'a> Ctx<'a> {
         if again.is_2xx() {
             return Ok(());
         }
-        Err(Stop::Degraded(format!(
-            "{seen}, but a page served before now answers {}: the target started to refuse the scan, or broke, so that proves nothing. Let this computer through the firewall, if there is one, then scan again",
-            again.status
-        )))
+        Err(started_to_refuse(seen, again.status))
     }
 
     /// An app that broke, maybe halfway through the scan, leaves the check as incomplete as a 502 does, whatever it made
@@ -1945,6 +1942,8 @@ impl<'a> Ctx<'a> {
         // Why a file that answers a server error, as a random path does, may still be there: some apps answer that to
         // what they do not know, and so does a broken one behind a cached home page.
         let mut unsure = None;
+        // The first file that answers another status than the random path, without being exposed.
+        let mut refused = None;
         let mut found = Vec::new();
         // Probes without an answer: a server that hangs on one path still has the others to be asked.
         let mut unanswered = Vec::new();
@@ -2057,6 +2056,31 @@ impl<'a> Ctx<'a> {
                     r.status,
                     r.body.len()
                 ));
+            } else if r.status != baseline.status {
+                refused.get_or_insert((rel, r.status));
+            }
+        }
+        let asked = format!("{base}/sentihelx-{random}");
+        // A rule of the server refused that file, or a firewall that started to block did: then the random path is
+        // refused too. Not after a probe without an answer, which leaves the check incomplete already.
+        if let Some((rel, status)) = refused.filter(|_| unjudged == unanswered.len()) {
+            let notes = log.notes.len();
+            let again = self.exec(log, &t.method, &asked, vec![]);
+            log.notes.truncate(notes);
+            let stop = match again {
+                Ok(again) if again.status == baseline.status => None,
+                Ok(again) => Some(started_to_refuse(
+                    &format!("{rel} answered {status}"),
+                    again.status,
+                )),
+                Err(stop) => Some(stop),
+            };
+            if let Some(stop) = stop {
+                if found.is_empty() {
+                    return Err(stop);
+                }
+                log.partial(stop.status());
+                unanswered.push(stop.reason().to_string());
             }
         }
         if found.is_empty() && !unanswered.is_empty() {
@@ -2070,7 +2094,6 @@ impl<'a> Ctx<'a> {
             });
         }
         if found.is_empty() {
-            let asked = format!("{base}/sentihelx-{random}");
             if self.leaves_origin(&baseline) {
                 return Err(off_origin_not_run(&format!("{base}/"), baseline.status));
             }
@@ -2118,6 +2141,13 @@ fn is_sign_in_segment(segment: &str) -> bool {
 fn broken_home(path: &str, status: u16, home: u16) -> Stop {
     Stop::Degraded(format!(
         "{path} answered {status}, but the home page answers {home}: the app may be down, and then its refusal says nothing. Fix it or restart it, then scan again. If the app has no page at /, set [target.paths] headers-security-basic to a path that answers"
+    ))
+}
+
+/// What the check asked before gets another answer now: nothing that it saw refused in between is the app's answer.
+fn started_to_refuse(seen: &str, status: u16) -> Stop {
+    Stop::Degraded(format!(
+        "{seen}, but a page that was asked before now answers {status}: the target started to refuse the scan, or broke, so that proves nothing. Let this computer through the firewall, if there is one, then scan again"
     ))
 }
 
@@ -7609,7 +7639,7 @@ path_template = \"/r/{id}\"",
             });
             let findings = scan(&fx, &target_with(&fx, None));
             let f = by_id(&findings, "exposed-files");
-            assert!(matches!(f.status, Status::NotRun(_)), "{}", f.evidence);
+            assert!(matches!(f.status, Status::Degraded(_)), "{}", f.evidence);
         }
 
         #[test]
@@ -8717,6 +8747,81 @@ path_template = \"/r/{id}\"",
             None => reply(403, &[], "no"),
         }));
         assert!(f.evidence.starts_with("VULNERABLE"), "{f:?}");
+    }
+
+    /// The files that a firewall refused were not seen to be missing, whatever the random path answered before.
+    #[test]
+    fn runner_exposed_files_refused_by_a_firewall_that_starts_to_block_are_not_ok() {
+        for unknown in [200, 404] {
+            let app = move |r: &Req| match r.path.as_str() {
+                "/" => reply(200, &[], "home"),
+                "/.git/HEAD" => reply(200, &[], "ref: refs/heads/main\n"),
+                _ => reply(unknown, &[], "app"),
+            };
+            for status in [302, 403, 406] {
+                for answered in [1, 11] {
+                    let fx = blocked_after(answered, status, move |r| match r.path.as_str() {
+                        "/.git/HEAD" => reply(unknown, &[], "app"),
+                        _ => app(r),
+                    });
+                    let f = exposed(&fx);
+                    assert!(
+                        matches!(&f.status, Status::Degraded(why) if why.contains("started to refuse")),
+                        "{unknown} {status} {answered}: {f:?}"
+                    );
+                }
+                // A file that was read stays, and the refused ones are not fixed.
+                let f = exposed(&blocked_after(2, status, app));
+                assert_eq!(f.issues, ["/.git/HEAD"], "{unknown} {status}: {f:?}");
+                assert!(matches!(&f.partial, Some(Status::Degraded(_))), "{f:?}");
+                assert!(f.evidence.contains("started to refuse"), "{f:?}");
+            }
+        }
+    }
+
+    /// A firewall that answers 200 with a page of its own did not serve the files either.
+    #[test]
+    fn runner_exposed_files_behind_a_challenge_page_that_answers_200_are_not_ok() {
+        let fx = spawn({
+            let seen = AtomicUsize::new(0);
+            move |r| match r.path.as_str() {
+                "/" => reply(200, &[], "home"),
+                _ if seen.fetch_add(1, Ordering::SeqCst) >= 3 => reply(200, &[], "are you human?"),
+                _ => reply(404, &[], "nf"),
+            }
+        });
+        let f = exposed(&fx);
+        assert!(
+            matches!(&f.status, Status::Degraded(why) if why.contains("started to refuse")),
+            "{f:?}"
+        );
+        // A probe that could not be judged before the block does not hide it.
+        let f = exposed(&blocked_after(2, 403, |r| match r.path.as_str() {
+            "/.git/HEAD" => reply(501, &[], "x"),
+            _ => reply(404, &[], "nf"),
+        }));
+        assert!(matches!(&f.status, Status::Degraded(_)), "{f:?}");
+    }
+
+    /// A web server that refuses `/.git` on purpose protects it: the random path still answers the same.
+    #[test]
+    fn runner_exposed_files_refused_by_a_rule_of_the_server_are_ok() {
+        let site = |git: u16| {
+            spawn(move |r| match r.path.as_str() {
+                "/" => reply(200, &[], "home"),
+                p if p.starts_with("/.git") => reply(git, &[], "no"),
+                _ => reply(404, &[], "nf"),
+            })
+        };
+        let fx = site(403);
+        let f = exposed(&fx);
+        assert!(f.evidence.starts_with("OK"), "{f:?}");
+        assert_eq!(f.partial, None);
+        assert_eq!(fx.hits(), 14);
+        // With nothing refused there is nothing to ask again.
+        let fx = site(404);
+        assert!(exposed(&fx).evidence.starts_with("OK"));
+        assert_eq!(fx.hits(), 13);
     }
 
     /// Every path answers 500, the random one too, and the home page comes from a cache: no file was seen to be gone.
