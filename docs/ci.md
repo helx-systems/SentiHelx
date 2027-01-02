@@ -66,10 +66,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: scan
-        uses: helx-systems/SentiHelx@v0.7.2 # release tags of this repository cannot move
+        uses: helx-systems/SentiHelx@v0.8.0 # release tags of this repository cannot move
         with:
           url: https://staging.example.com
-          version: "0.7.2"
+          version: "0.8.0"
           targets: .github/sentihelx-targets.toml
           fail-on: high
           format: sarif
@@ -117,7 +117,7 @@ jobs:
       contents: read
       security-events: write # upload-sarif
     env:
-      SENTIHELX_VERSION: v0.7.2
+      SENTIHELX_VERSION: v0.8.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -177,7 +177,7 @@ sentihelx:
     - if: $CI_PIPELINE_SOURCE == "schedule"
     - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
   variables:
-    SENTIHELX_VERSION: v0.7.2
+    SENTIHELX_VERSION: v0.8.0
     SENTIHELX_CRED_STAGING: $STAGING_TOKEN
   before_script:
     - apt-get update && apt-get install -y --no-install-recommends ca-certificates curl
