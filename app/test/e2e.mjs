@@ -25,12 +25,15 @@ while (($h = [W.U]::FindWindowEx(0, $h, 'Tauri Window', 'SentiHelx')) -ne 0) { [
 
 /** One window, with its own list of sites. */
 async function open(file, data) {
-  const port = await freePort();
   const app = spawn(file, [], {
-    env: { ...process.env, SENTIHELX_APP_DATA: data, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=' + port, SENTIHELX_LLM: 'not-an-llm' },
+    env: { ...process.env, SENTIHELX_APP_DATA: data, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=0', SENTIHELX_LLM: 'not-an-llm' },
     stdio: 'ignore'
   });
-  const page = await until('the window', () => fetch(`http://127.0.0.1:${port}/json`).then((r) => r.json()).then((l) => l.find((p) => p.type === 'page' && p.url.startsWith('http')), () => null), 30000);
+  // The browser writes here the port it took. The one of an earlier window does not answer.
+  const port = () => readFileSync(join(data, 'webview', 'EBWebView', 'DevToolsActivePort'), 'utf8').split('\n')[0];
+  const page = await until('the window', async () => {
+    try { return (await (await fetch(`http://127.0.0.1:${port()}/json`)).json()).find((p) => p.type === 'page' && p.url.startsWith('http')); } catch { return null; }
+  }, 30000).catch((e) => { app.kill(); throw e; });
   const ws = new WebSocket(page.webSocketDebuggerUrl);
   await new Promise((ok, no) => { ws.onopen = ok; ws.onerror = no; });
   const waiting = new Map(), problems = [];
@@ -42,6 +45,7 @@ async function open(file, data) {
     else if (m.method === 'Log.entryAdded' && m.params.entry.level === 'error') problems.push(m.params.entry.text);
   };
   const send = (method, params = {}) => new Promise((ok, no) => {
+    if (ws.readyState !== WebSocket.OPEN) return no(new Error('the window is closed'));
     waiting.set(++last, (m) => (m.error ? no(new Error(method + ': ' + m.error.message)) : ok(m.result)));
     ws.send(JSON.stringify({ id: last, method, params }));
   });
@@ -248,6 +252,9 @@ try {
       break;
     }
   }
+} catch (e) {
+  bad++;
+  console.log('FAIL ' + e.message);
 } finally {
   site.closeAllConnections(); site.close();
   for (const x of windows) if (x.app.exitCode === null) await x.close();
