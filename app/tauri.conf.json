@@ -1,0 +1,16 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "SentiHelx",
+  "identifier": "com.helx-systems.sentihelx",
+  "build": { "frontendDist": ["ui/index.html", "ui/app.css", "ui/app.js", "ui/read.js"] },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      { "create": false, "title": "SentiHelx", "width": 1100, "height": 760, "minWidth": 640, "minHeight": 560, "backgroundColor": "#081113" }
+    ],
+    "security": {
+      "csp": "default-src 'none'; script-src 'self' 'sha256-bw6h7c8iREaRs3+WowQVM+qBzuW2tWKKH7D1phz3JNQ='; style-src 'self' 'sha256-xyfi7+Hku6umVuuxvWIuq8g7szxF1wrVOruVE9HSwks='; font-src data:; connect-src ipc: http://ipc.localhost; base-uri 'none'; form-action 'none'"
+    }
+  },
+  "bundle": { "icon": ["icons/icon.ico"], "externalBin": ["binaries/sentihelx"] }
+}

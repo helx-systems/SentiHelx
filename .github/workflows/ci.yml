@@ -59,6 +59,9 @@ jobs:
       - name: Check Cargo.lock against the advisory database
         run: cargo audit --deny warnings
 
+      - name: Check the Cargo.lock of the desktop app
+        run: cargo audit --deny warnings --file app/Cargo.lock
+
   msrv:
     name: MSRV (1.89)
     if: github.event_name != 'schedule'
@@ -73,3 +76,54 @@ jobs:
 
       - name: Check with the declared minimum Rust version
         run: cargo check --locked --all-targets
+
+  app:
+    name: Desktop app (Windows)
+    if: github.event_name != 'schedule'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            app
+
+      - name: Build the scanner that goes inside
+        run: |
+          cargo build --release --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force app/binaries
+          Copy-Item target/release/sentihelx.exe app/binaries/sentihelx-x86_64-pc-windows-msvc.exe
+
+      - name: Format and Clippy
+        working-directory: app
+        run: |
+          cargo fmt --check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Tests
+        working-directory: app
+        run: |
+          cargo test --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node --test test/read.test.mjs
+
+      - name: Use the real window
+        working-directory: app
+        run: |
+          cargo build --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # The runner is an administrator, and there WebView2 takes the debugging port from a machine policy only.
+          New-Item -Force HKLM:/SOFTWARE/Policies/Microsoft/Edge/WebView2/AdditionalBrowserArguments |
+            New-ItemProperty -Name sentihelx-app.exe -Value '--remote-debugging-port=0'
+          node test/e2e.mjs target/debug/sentihelx-app.exe

@@ -12,3 +12,6 @@ sentihelx.toml
 sentihelx-report.json
 sentihelx-report.sarif
 sentihelx-demo-report.*
+/app/target
+/app/binaries
+/app/gen
