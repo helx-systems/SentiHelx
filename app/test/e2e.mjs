@@ -258,7 +258,7 @@ try {
 } finally {
   site.closeAllConnections(); site.close();
   for (const x of windows) if (x.app.exitCode === null) await x.close();
-  // WebView2 lets go of its files a moment after the window.
-  rmSync(temp, { recursive: true, maxRetries: 20, retryDelay: 100 });
+  // WebView2 lets go of its files a moment after the window. The retries of rmSync miss a file added meanwhile on Node 22.
+  await until('the temporary folder to be free', () => { try { rmSync(temp, { recursive: true }); return true; } catch { return false; } });
 }
 process.exit(bad);
