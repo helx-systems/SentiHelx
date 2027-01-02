@@ -25,7 +25,7 @@ function level(id, filled) {
   const n = filled ? STEPS[LEVEL[id]] : 0;
   return el('span', { class: 'level' },
     el('span', { class: 'gauge' + (n ? '' : ' off'), 'aria-hidden': 'true' }, ...[1, 2, 3, 4].map((k) => el('span', { class: k <= n ? 'seg l' : 'seg' }))),
-    el('span', { class: 'word' }, LEVEL[id]));
+    n ? null : el('span', { class: 'sr' }, 'severity if found: '), el('span', { class: 'word' }, LEVEL[id]));
 }
 const asks = () => QUESTIONS.map((q) => el('li', null, el('div', { class: 'lamp ask' }, el('span', { class: 'q' }, q.q), el('span', { class: 'id' }, q.id), el('span', { class: 'level' }, q.level))));
 function lamp(check, cls, state, foot, gauge) {
@@ -55,19 +55,28 @@ function screen(title, note, lamps, step) {
 
 const ASK_TITLE = 'The 12 questions it asks';
 const ASK_NOTE = 'A yes is a problem. The word at the bottom is how severe it would be.';
+/** The text of a box, with its lines apart. */
+const spoken = (box) => [...box.childNodes].map((n) => n.textContent).join(' ');
 const openFile = () => invoke('open_targets').catch(trouble);
 
 /* 1. Address */
 function address(stopped) {
   const input = el('input', { id: 'url', type: 'text', inputmode: 'url', autocomplete: 'off', spellcheck: 'false', 'aria-describedby': 'url-hint url-why' });
   input.value = form.url;
-  const own = el('input', { id: 'own', type: 'checkbox', 'aria-describedby': 'own-why' });
+  const own = el('input', { id: 'own', type: 'checkbox', 'aria-describedby': 'own-hint own-why' });
   own.checked = form.own;
   // The permission is for the address it was given for.
   input.addEventListener('input', () => { own.checked = form.own = false; });
   const urlWhy = el('p', { class: 'why', id: 'url-why' });
   const ownWhy = el('p', { class: 'why', id: 'own-why' });
-  const say = (field, box, ...text) => { field.setAttribute('aria-invalid', 'true'); box.replaceChildren(...text); field.focus(); };
+  const say = (field, box, ...text) => {
+    field.setAttribute('aria-invalid', 'true');
+    box.replaceChildren(...text);
+    // A screen reader says the error when the focus comes to the field, and nothing if it was there.
+    // Later, so the same error twice is said twice: the region was emptied a moment ago.
+    if (document.activeElement === field) setTimeout(() => { live.textContent = spoken(box); }, 50);
+    field.focus();
+  };
   const submit = el('button', { type: 'submit', class: 'btn primary' }, 'See what will be sent');
   const demo = btn('Run the demo', () => scanning(null));
   const f = el('form', { class: 'step', novalidate: true },
@@ -75,7 +84,7 @@ function address(stopped) {
     el('p', { class: 'lead' }, stopped || 'SentiHelx sends a few low-impact requests to your site and tells you what is misconfigured and how to fix it.'),
     el('div', { class: 'field' }, el('label', { for: 'url' }, 'Address of your site'), input,
       el('p', { class: 'fineprint', id: 'url-hint' }, 'For example http://127.0.0.1:3000 or https://staging.example.com'), urlWhy),
-    el('div', null, el('label', { class: 'own' }, own, el('span', null, 'I own this site or have permission to test it')), el('p', { class: 'fineprint' }, 'Kept in targets.toml, the list of sites SentiHelx may contact.'), ownWhy),
+    el('div', null, el('label', { class: 'own' }, own, el('span', null, 'I own this site or have permission to test it')), el('p', { class: 'fineprint', id: 'own-hint' }, 'Kept in targets.toml, the list of sites SentiHelx may contact.'), ownWhy),
     submit,
     el('div', { class: 'second' },
       el('p', null, 'No site at hand? The demo scans a small website with flaws on purpose. It runs on this computer and closes at the end.'),
@@ -86,7 +95,7 @@ function address(stopped) {
     form.url = input.value.trim();
     form.own = own.checked;
     for (const x of [input, own]) x.removeAttribute('aria-invalid');
-    urlWhy.replaceChildren(); ownWhy.replaceChildren();
+    urlWhy.replaceChildren(); ownWhy.replaceChildren(); live.textContent = '';
     if (!form.url) return say(input, urlWhy, 'Write the address of the site.');
     if (!own.checked) return say(own, ownWhy, 'Tick the box to continue. SentiHelx only contacts sites their owner allows.');
     if (!/^https?:\/\//i.test(form.url)) return say(input, urlWhy, 'Write the full address, starting with http:// or https://');
@@ -154,11 +163,12 @@ async function scanning(site) {
     done.push(c);
     count.textContent = String(done.length);
     list.replaceChildren(...lamps());
+    if (done.length % 4 === 0 && done.length < QUESTIONS.length) live.textContent = done.length + ' of ' + QUESTIONS.length + ' checks done';
     if ((c.word === 'Degraded' || c.word === 'TimedOut') && why.dataset.reason !== c.reason) {
       why.dataset.reason = c.reason;
       why.replaceChildren('A check could not finish.', el('span', { class: 'mono' }, c.reason));
       why.hidden = false;
-      live.textContent = why.textContent;
+      live.textContent = spoken(why);
     }
   };
   try {
@@ -173,12 +183,12 @@ async function scanning(site) {
 
 /* 4. Result: the published viewer, unchanged, in a frame. */
 function result(site, json) {
-  live.textContent = '';
   document.body.classList.add('framed');
   const report = JSON.parse(json);
   const nothing = report.summary.ran === 0;
   const reasons = new Set(report.findings.filter((f) => f.status !== 'not_run').map((f) => f.status_reason));
   const reason = reasons.size === 1 ? [...reasons][0] : 'Each check says below why it has no verdict.';
+  live.textContent = nothing ? reason : '';
   const saved = el('p', { class: 'mono', role: 'status' });
   const save = btn('Save report', async () => {
     save.disabled = true;
@@ -189,7 +199,7 @@ function result(site, json) {
     save.disabled = false;
     save.focus();
   });
-  const frame = el('iframe', { title: 'Scan result' });
+  const frame = el('iframe', { title: site ? 'Scan result' : 'Demo result' });
   frame.addEventListener('load', () => {
     const d = frame.contentDocument;
     // Another report dropped here would show under the name of this one.

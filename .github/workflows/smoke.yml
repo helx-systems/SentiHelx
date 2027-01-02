@@ -36,6 +36,7 @@ jobs:
       tag: ${{ steps.tag.outputs.tag }}
       matrix: ${{ steps.tag.outputs.matrix }}
       after_061: ${{ steps.tag.outputs.after_061 }}
+      installer: ${{ steps.tag.outputs.installer }}
     steps:
       - name: Resolve and validate the tag
         id: tag
@@ -58,6 +59,8 @@ jobs:
           after_061=true
           [ "$(printf '%s\n' "$TAG" v0.6.1 | sort -V | tail -n1)" != v0.6.1 ] || after_061=false
           echo "after_061=$after_061" >> "$GITHUB_OUTPUT"
+          # The installer for Windows came in v0.8.0.
+          [ "$(printf '%s\n' "$TAG" v0.8.0 | sort -V | head -n1)" != v0.8.0 ] || echo "installer=true" >> "$GITHUB_OUTPUT"
           # macos-15-intel is Intel hardware, not Rosetta: the binary runs natively.
           matrix=$(jq -nc --argjson arm "$after_061" '{include: ([
             {os: "macos-latest", target: "aarch64-apple-darwin", ext: "tar.gz", arch: "arm64"},
@@ -67,6 +70,39 @@ jobs:
           ] + if $arm then [{os: "ubuntu-24.04-arm", target: "aarch64-unknown-linux-gnu", ext: "tar.gz"}] else [] end)}')
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           [ "$after_061" = true ] || echo "::notice::$TAG has no Linux arm64 binary and no demo command (both came after v0.6.1): neither is tested"
+
+  installer:
+    name: Smoke (installer)
+    needs: resolve
+    if: needs.resolve.outputs.installer == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      attestations: read
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      # The tag's checkout is needed only for the test.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.tag }}
+          persist-credentials: false
+
+      - name: Download the installer and verify where it comes from
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir dl && cd dl
+          NAME="sentihelx-$TAG-windows-setup.exe"
+          gh release download "$TAG" --pattern "$NAME" --pattern "$NAME.sha256"
+          sha256sum -c "$NAME.sha256"
+          gh attestation verify "$NAME" --repo "$GH_REPO" --signer-workflow "$GH_REPO/.github/workflows/release.yml" --source-ref "refs/tags/$TAG"
+
+      - name: Install, use, update and uninstall
+        run: app/test/installer.ps1 "$PWD\dl\sentihelx-$env:TAG-windows-setup.exe" $env:TAG.Substring(1)
 
   smoke:
     name: Smoke (${{ matrix.target }})

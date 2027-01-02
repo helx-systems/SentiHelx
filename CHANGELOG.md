@@ -4,9 +4,13 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+## [0.8.0] - 2027-01-02
+
+The checks and the terminal do not change.
+
 ### Added
 
-- `app/`: a desktop window for Windows that runs the scanner and shows its report, for who does not use a terminal. It is built from source for now; the releases do not carry it.
+- A desktop app for Windows, for people who do not use a terminal: write the address of a site you own, see what will be sent, and read the report. It runs the same scanner. Each release carries its installer, `sentihelx-<version>-windows-setup.exe`, which is not signed.
 
 ## [0.7.2] - 2027-01-01
 
@@ -379,6 +383,7 @@ First public release.
 - `scripts/demo_target.py`, a local server with deliberate flaws for trying the tool.
 - Binaries for Linux x86_64, macOS (arm64 and x86_64) and Windows x86_64 on the GitHub Releases page.
 
+[0.8.0]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.8.0
 [0.7.2]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.7.2
 [0.7.1]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.7.1
 [0.7.0]: https://github.com/helx-systems/SentiHelx/releases/tag/v0.7.0

@@ -2,9 +2,17 @@
 
 SentiHelx runs 12 low-impact security checks against a website or API that you own. It reads response headers, cookies, CORS behavior, the methods the server announces, the redirect of a login page and a few well-known paths, and tells you what is misconfigured. It is not a full scanner: it does not crawl, fuzz or exploit anything, and a clean report does not mean your target is secure.
 
-You use it from the terminal, or an AI agent uses it through MCP. It only sends requests to URLs you list in a `targets.toml` file.
+You use it from a window on Windows, from the terminal, or through an AI agent with MCP. It only sends requests to URLs you list in a `targets.toml` file.
 
 ## Install
+
+### Windows, without a terminal
+
+Download `sentihelx-<version>-windows-setup.exe` from the [Releases page](https://github.com/helx-systems/SentiHelx/releases) and open it. It installs for your user only and asks for no administrator. Then open SentiHelx from the Start menu and press **Run the demo**, or write the address of a site you own. [More about the app](app/README.md).
+
+The installer is not signed, so Windows can say "Windows protected your PC": **More info** and then **Run anyway** open it. To check before that the file is the one of this project, download the `.sha256` next to it too, open PowerShell in that folder and use the last line of the table below. With Smart App Control on, Windows 11 can block what is not signed with no way to go on; that includes the program for the terminal.
+
+### Terminal
 
 Download a binary from the [Releases page](https://github.com/helx-systems/SentiHelx/releases): Linux x86_64 and arm64 (built on Ubuntu 22.04), macOS (Apple silicon and Intel) and Windows x86_64. Each file has a `.sha256` next to it. Download both and compare them, in the folder where they are:
 

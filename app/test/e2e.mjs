@@ -88,6 +88,9 @@ async function open(file, data) {
       writeFileSync(join(shots, name + '.png'), Buffer.from((await send('Page.captureScreenshot')).data, 'base64'));
     },
     reload: () => send('Page.reload'),
+    said: () => js('document.getElementById("live").textContent'),
+    // The window of 640 x 560 with a zoom of 200%.
+    zoomed: (on) => on ? send('Emulation.setDeviceMetricsOverride', { width: 320, height: 280, deviceScaleFactor: 2, mobile: false }) : send('Emulation.clearDeviceMetricsOverride'),
     // As the X does: the process has other windows, so the message goes to the one the person sees.
     close: async () => {
       const ended = new Promise((ok) => app.once('exit', () => ok(true)));
@@ -102,8 +105,8 @@ async function open(file, data) {
 
 const temp = mkdtempSync(join(tmpdir(), 'sentihelx-e2e-'));
 const data = join(temp, 'data of Ana');
-let hits = 0, slow = 0;
-const site = createServer((req, res) => { hits++; setTimeout(() => res.end('hello'), slow); });
+let hits = 0, slow = 0, hangUp = false;
+const site = createServer((req, res) => { hits++; if (hangUp) req.socket.destroy(); else setTimeout(() => res.end('hello'), slow); });
 await new Promise((ok) => site.listen(0, '127.0.0.1', ok));
 const own = 'http://127.0.0.1:' + site.address().port;
 const windows = [];
@@ -117,6 +120,13 @@ const steps = {
     assert.equal(await w.js('document.activeElement.id'), 'url');
     assert.match(await w.js('getComputedStyle(document.body).fontFamily'), /B612/);
     await w.shot('1-address');
+  },
+  async 'an error is said aloud also when the focus does not move'() {
+    await w.key('Enter', 'Enter', 13, '\r');
+    await until('the error', async () => (await w.said()) === 'Write the address of the site.');
+    await w.js('window.heard = []; new MutationObserver(() => heard.push(document.getElementById("live").textContent)).observe(document.getElementById("live"), { childList: true })');
+    await w.key('Enter', 'Enter', 13, '\r');
+    await until('the same error, said again', async () => (await w.js('heard.join("|")')) === '|Write the address of the site.');
   },
   async 'without the box nothing is asked or sent'() {
     await w.type(own); await w.key('Enter', 'Enter', 13, '\r');
@@ -157,6 +167,7 @@ const steps = {
     slow = 400;
     await w.press('Start the scan');
     await until('a check done', () => w.js('Number(document.querySelector("h1 .n")?.textContent) > 0'));
+    await until('the progress, said aloud', async () => (await w.said()) === '4 of 12 checks done');
     await w.shot('5-scanning');
     await w.press('Stop');
     await w.at('Stopped. No report was saved', 3000);
@@ -207,7 +218,22 @@ const steps = {
     await w.press('See what will be sent'); await w.at('Ready. No request has been sent yet'); await w.press('Start the scan');
     await until('the reason', () => w.js('!document.querySelector(".step .why")?.hidden && document.querySelector(".step .why").textContent.includes("connection refused")'));
     await w.shot('9-off');
+    assert.match(await w.said(), /^A check could not finish\. \w/);
+    assert.match(await w.js('document.querySelector(".lamp.noverdict .level").textContent'), /^severity if found: \w+$/);
     await w.press('Stop'); await w.at('Stopped. No report was saved', 3000);
+  },
+  async 'a result without answers says why, and fits with a zoom of 200%'() {
+    hangUp = true;
+    await w.type(own); await w.js('document.getElementById("own").click()');
+    await w.press('See what will be sent'); await w.at('Ready. No request has been sent yet'); await w.press('Start the scan');
+    assert.equal((await w.viewer()).headline, 'No check finished');
+    assert.equal(await w.said(), await w.js('document.querySelector(".resultbar .why").textContent'));
+    await w.zoomed(true);
+    await w.shot('12-zoom');
+    assert.ok(await w.js('document.querySelector("iframe").clientHeight >= 200 && document.documentElement.scrollHeight > innerHeight && document.documentElement.scrollWidth <= innerWidth'));
+    await w.zoomed(false);
+    hangUp = false;
+    await w.press('Another site'); await w.at('Check a site you own');
   },
   async 'a broken list of sites shows the words of the scanner'() {
     const file = join(data, 'targets.toml'), list = readFileSync(file, 'utf8');
