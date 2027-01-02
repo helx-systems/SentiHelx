@@ -19,6 +19,10 @@ async function until(what, f, ms = 15000) {
 }
 const freePort = () => new Promise((ok) => { const s = tcp().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => ok(port)); }); });
 
+const CLOSE = `Add-Type -Namespace W -Name U -MemberDefinition '[DllImport("user32", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr a, IntPtr b, string c, string t); [DllImport("user32")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p); [DllImport("user32")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);'
+$h = [IntPtr]::Zero; $p = 0
+while (($h = [W.U]::FindWindowEx(0, $h, 'Tauri Window', 'SentiHelx')) -ne 0) { [void][W.U]::GetWindowThreadProcessId($h, [ref]$p); if ($p -eq PID) { [void][W.U]::PostMessage($h, 16, 0, 0) } }`;
+
 /** One window, with its own list of sites. */
 async function open(file, data) {
   const port = await freePort();
@@ -48,6 +52,10 @@ async function open(file, data) {
   };
   await send('Runtime.enable');
   await send('Log.enable');
+  // Keys reach the page also when another window is in front.
+  await send('Emulation.setFocusEmulationEnabled', { enabled: true });
+  // Chromium drops the keys that come before the first paint.
+  await until('the first paint', () => js('performance.getEntriesByName("first-contentful-paint").length'));
   const title = () => js('document.querySelector("h1")?.textContent');
   const w = {
     app, js, problems, title,
@@ -76,8 +84,14 @@ async function open(file, data) {
       writeFileSync(join(shots, name + '.png'), Buffer.from((await send('Page.captureScreenshot')).data, 'base64'));
     },
     reload: () => send('Page.reload'),
-    // As the X does.
-    close: async () => { const ended = new Promise((ok) => app.once('exit', ok)); spawn('taskkill', ['/pid', String(app.pid)], { stdio: 'ignore' }); await ended; }
+    // As the X does: the process has other windows, so the message goes to the one the person sees.
+    close: async () => {
+      const ended = new Promise((ok) => app.once('exit', () => ok(true)));
+      spawn('powershell', ['-NoProfile', '-Command', CLOSE.replace('PID', app.pid)], { stdio: 'ignore' });
+      if (await Promise.race([ended, sleep(15000)])) return;
+      app.kill();
+      throw new Error('the window did not close');
+    }
   };
   return w;
 }
@@ -102,7 +116,7 @@ const steps = {
   },
   async 'without the box nothing is asked or sent'() {
     await w.type(own); await w.key('Enter', 'Enter', 13, '\r');
-    assert.match(await w.js(why('own-why')), /^Tick the box/);
+    await until('the reason', () => w.js(why('own-why') + ".startsWith('Tick the box')"));
     assert.equal(existsSync(join(data, 'targets.toml')), false);
   },
   async 'an address the scanner refuses says why next to the field'() {
