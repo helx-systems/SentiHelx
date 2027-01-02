@@ -4,6 +4,10 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+### Added
+
+- `app/`: a desktop window for Windows that runs the scanner and shows its report, for who does not use a terminal. It is built from source for now; the releases do not carry it.
+
 ## [0.7.2] - 2027-01-01
 
 A CI job that is green today can turn red, with exit 5, if a firewall starts to block the scan halfway: see the first entry.

@@ -1,0 +1,22 @@
+[package]
+name = "sentihelx-app"
+# The scanner it carries: a test compares both versions.
+version = "0.7.2"
+edition = "2021"
+rust-version = "1.89"
+description = "Desktop window for the SentiHelx scanner"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/helx-systems/SentiHelx"
+publish = false
+
+[build-dependencies]
+tauri-build = "2.8"
+
+[dependencies]
+rfd = { version = "0.18", default-features = false }
+serde = { version = "1", features = ["derive"] }
+# custom-protocol: the pages always come from inside the executable, also with a plain `cargo build`.
+tauri = { version = "2.13", features = ["custom-protocol"] }
+
+[dev-dependencies]
+tempfile = "3"

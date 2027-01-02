@@ -1,0 +1,35 @@
+/* Only what the viewer does not have: its stylesheet comes first, with the tokens used here. */
+body.framed{height:100vh;overflow:hidden;display:flex;flex-direction:column}
+.actions{display:flex;gap:var(--i2);flex-wrap:wrap;justify-content:flex-end}
+.step{display:flex;flex-direction:column;align-items:flex-start;gap:var(--i4);padding-block:var(--i2) var(--between)}
+main.col{padding-bottom:var(--between)}
+.step p{max-width:36em}
+.field{width:100%;max-width:36em;display:grid;gap:var(--i2)}
+.field label{font-weight:700}
+.field input{width:100%;min-height:44px;padding:0 var(--i3);border:1px solid var(--control);border-radius:var(--r);background:var(--surface);color:var(--text);font:400 1rem/1.4 var(--f-mono)}
+.field input:hover{border-color:var(--text)}
+.field input[aria-invalid="true"],.own input[aria-invalid="true"]{border-color:var(--signal)}
+.own{display:grid;grid-template-columns:24px minmax(0,1fr);gap:var(--i3);align-items:start;min-height:44px;max-width:36em;cursor:pointer}
+.own input{appearance:none;width:24px;height:24px;margin:0;border:1px solid var(--control);border-radius:var(--r);background:var(--surface);cursor:pointer;display:grid;place-content:center}
+.own input:hover{border-color:var(--text);background:var(--hover)}
+.own input:active{background:var(--press)}
+.own input:checked{background:var(--text);border-color:var(--text)}
+.own input:checked::after{content:"";width:6px;height:12px;margin-top:-3px;border:solid var(--ground);border-width:0 2px 2px 0;transform:rotate(45deg)}
+.why{color:var(--signal);overflow-wrap:anywhere}
+.why .mono{display:block;margin-top:var(--i1);font-size:.8125rem;color:var(--text)}
+.second{align-self:stretch;margin-top:var(--i3);padding-top:var(--i4);border-top:1px solid var(--rule);display:grid;justify-items:start;gap:var(--i3)}
+.step .meta{margin-top:0;align-self:stretch}
+.link{min-height:24px;padding:0;border:0;background:none;color:inherit;font:inherit;text-decoration:underline;text-underline-offset:3px;cursor:pointer}
+.link:hover{text-decoration-thickness:2px}
+.link:active{color:var(--muted)}
+.lamp.waiting{background:transparent;color:var(--muted)}
+.lamp.now{border-color:var(--text)}
+.lamp .reason{color:var(--muted);overflow-wrap:anywhere}
+.resultbar{border-bottom:1px solid var(--rule)}
+.resultbar .where{min-width:0;overflow-wrap:anywhere}
+.resultbar .where .mono{font-size:.8125rem;color:var(--muted)}
+.resultbar .why{margin-top:var(--i1);font:400 .8125rem/1.5 var(--f-mono)}
+iframe{flex:1;width:100%;min-height:0;border:0;background:var(--ground)}
+@media (max-width:799px){.resultbar .topbar{flex-direction:column;align-items:flex-start}.actions{justify-content:flex-start}}
+@media (forced-colors:active){.own input:checked{background:Highlight}.own input:checked::after{border-color:HighlightText}}
+#app{display:contents}
