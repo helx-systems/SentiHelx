@@ -98,6 +98,9 @@ jobs:
             app
 
       - name: Build the scanner that goes inside
+        env:
+          # As in release.yml.
+          RUSTFLAGS: -C target-feature=+crt-static
         run: |
           cargo build --release --locked
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -127,3 +130,11 @@ jobs:
           New-Item -Force HKLM:/SOFTWARE/Policies/Microsoft/Edge/WebView2/AdditionalBrowserArguments |
             New-ItemProperty -Name sentihelx-app.exe -Value '--remote-debugging-port=0'
           node test/e2e.mjs target/debug/sentihelx-app.exe
+
+      - name: Build the installer
+        run: app/package.ps1
+
+      - name: Install, use, update and uninstall
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          app/test/installer.ps1 (Get-Item app/target/release/bundle/nsis/*-setup.exe).FullName $version

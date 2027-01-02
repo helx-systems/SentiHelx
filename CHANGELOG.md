@@ -6,7 +6,7 @@ All notable changes to SentiHelx are listed here. The format follows [Keep a Cha
 
 ### Added
 
-- `app/`: a desktop window for Windows that runs the scanner and shows its report, for who does not use a terminal. It is built from source for now; the releases do not carry it.
+- A desktop app for Windows, for people who do not use a terminal: write the address of a site you own, see what will be sent, and read the report. It runs the same scanner. Each release carries its installer, `sentihelx-<version>-windows-setup.exe`, which is not signed.
 
 ## [0.7.2] - 2027-01-01
 

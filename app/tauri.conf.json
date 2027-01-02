@@ -12,5 +12,15 @@
       "csp": "default-src 'none'; script-src 'self' 'sha256-bw6h7c8iREaRs3+WowQVM+qBzuW2tWKKH7D1phz3JNQ='; style-src 'self' 'sha256-xyfi7+Hku6umVuuxvWIuq8g7szxF1wrVOruVE9HSwks='; font-src data:; connect-src ipc: http://ipc.localhost; base-uri 'none'; form-action 'none'"
     }
   },
-  "bundle": { "icon": ["icons/icon.ico"], "externalBin": ["binaries/sentihelx"] }
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "helx-systems",
+    "homepage": "https://github.com/helx-systems/SentiHelx",
+    "copyright": "MIT OR Apache-2.0",
+    "icon": ["icons/icon.ico"],
+    "externalBin": ["binaries/sentihelx"],
+    "resources": { "../LICENSE-MIT": "LICENSE-MIT", "../LICENSE-APACHE": "LICENSE-APACHE" },
+    "windows": { "webviewInstallMode": { "type": "embedBootstrapper" }, "nsis": { "installerIcon": "icons/icon.ico" } }
+  }
 }
