@@ -41,7 +41,7 @@ struct Now {
 #[derive(Debug, PartialEq, Serialize)]
 struct Failure {
     /// `init`, `plan` and `scan`: the scanner refused, and `message` is what it printed. `start`: it did not open.
-    /// `stopped`: the person stopped it. `report`: the report could not be read or saved.
+    /// `stopped`: the person stopped it. `report`: the report could not be read or saved. `open`: no editor.
     step: &'static str,
     message: String,
 }
@@ -152,9 +152,11 @@ impl Scanner {
             text.push_str(printed);
             text.push('\n');
         }
-        let child = lock(&self.now).child.take();
-        let status = child.expect("only this function takes it").wait();
-        if lock(&self.now).stop {
+        // It closes its output as it ends, so this does not wait. Under the lock: until it has ended, "Stop" finds it.
+        let mut now = lock(&self.now);
+        let status = now.child.as_mut().expect("only set here").wait();
+        now.child = None;
+        if now.stop {
             return Err(Failure::new("stopped", ""));
         }
         match status {
@@ -280,7 +282,7 @@ fn open_targets(scanner: State<Scanner>) -> Result<(), Failure> {
         .arg(&scanner.targets)
         .spawn()
         .map(drop)
-        .map_err(|e| Failure::new("start", e))
+        .map_err(|e| Failure::new("open", format!("error: Notepad did not open: {e}")))
 }
 
 fn open(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {

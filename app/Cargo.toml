@@ -3,7 +3,6 @@ name = "sentihelx-app"
 # The scanner it carries: a test compares both versions.
 version = "0.7.2"
 edition = "2021"
-rust-version = "1.89"
 description = "Desktop window for the SentiHelx scanner"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/helx-systems/SentiHelx"

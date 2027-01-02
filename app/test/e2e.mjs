@@ -188,6 +188,14 @@ const steps = {
     await w.press('Run the demo');
     assert.equal((await w.viewer()).headline, '12 vulnerable to review by hand');
     await w.shot('8-demo');
+    // Another report dropped on it would show under this name.
+    await w.js(`(() => {
+      const f = document.querySelector('iframe').contentWindow, files = new DataTransfer();
+      files.items.add(new File(['{}'], 'other.json'));
+      f.document.body.dispatchEvent(new f.DragEvent('drop', { dataTransfer: files, bubbles: true, cancelable: true }));
+    })()`);
+    await sleep(300);
+    assert.equal((await w.viewer()).headline, '12 vulnerable to review by hand');
   },
   async 'a site that is off says it from the first check'() {
     const off = 'http://127.0.0.1:' + await freePort();

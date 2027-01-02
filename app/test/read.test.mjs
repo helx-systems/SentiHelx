@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { readError, readPlan, readProgress } from '../ui/read.js';
+import { clean, readError, readPlan, readProgress } from '../ui/read.js';
 
 const exe = fileURLToPath(new URL('../binaries/sentihelx-x86_64-pc-windows-msvc.exe', import.meta.url));
 function run(t, args, targets) {
@@ -54,6 +54,13 @@ test('the plan keeps the credential, its warning, the moved path and what is lef
   assert.equal(p.notes.length, 2);
   // A check that is not understood is not approved unseen.
   assert.throws(() => readPlan(text.replace(/^ {2}\[7.*\n/m, '')), /could not be read in full/);
+});
+
+test('text that a site can choose does not act on the page, as in the viewer', () => {
+  assert.equal(clean('a\u202eb\u0007'), 'a\\u202eb\\u0007');
+  const rule = (code) => code.match(/\/\[\\u0000.*\/gu/)[0];
+  const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
+  assert.equal(rule(read('../ui/read.js')), rule(read('../../tools/report-viewer.html')));
 });
 
 test('the reason of an error comes without its prefix', (t) => {

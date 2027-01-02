@@ -1,5 +1,14 @@
 // What the scanner prints, read back. Nothing here touches the page, so Node can test it against the real scanner.
 
+/** The viewer's `sanitize`: a site can put control characters and bidi marks in what the scanner says about it. They show as
+ *  visible \uXXXX instead of acting. */
+export function clean(value) {
+  return String(value).replace(
+    /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]/gu,
+    (c) => { const cp = c.codePointAt(0); return cp > 0xffff ? '\\u{' + cp.toString(16) + '}' : '\\u' + cp.toString(16).padStart(4, '0'); }
+  );
+}
+
 /** The output of `scan --dry-run`. */
 export function readPlan(text) {
   const head = text.split(/^Checks:$/m)[0].split('\n').filter(Boolean);

@@ -100,6 +100,7 @@ jobs:
       - name: Build the scanner that goes inside
         run: |
           cargo build --release --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force app/binaries
           Copy-Item target/release/sentihelx.exe app/binaries/sentihelx-x86_64-pc-windows-msvc.exe
 

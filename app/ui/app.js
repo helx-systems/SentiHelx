@@ -1,4 +1,4 @@
-import { readError, readPlan, readProgress } from './read.js';
+import { clean, readError, readPlan, readProgress } from './read.js';
 
 const { invoke, Channel } = window.__TAURI__.core;
 const app = document.getElementById('app');
@@ -14,7 +14,7 @@ function el(tag, props, ...kids) {
     else if (k === 'class') e.className = v;
     else if (v !== null && v !== false) e.setAttribute(k, v === true ? '' : v);
   }
-  e.append(...kids.filter((k) => k !== null && k !== undefined));
+  e.append(...kids.filter((k) => k !== null && k !== undefined).map((k) => (typeof k === 'string' ? clean(k) : k)));
   return e;
 }
 const btn = (text, on, primary) => el('button', { type: 'button', class: 'btn' + (primary ? ' primary' : ''), on }, text);
@@ -192,6 +192,8 @@ function result(site, json) {
   const frame = el('iframe', { title: 'Scan result' });
   frame.addEventListener('load', () => {
     const d = frame.contentDocument;
+    // Another report dropped here would show under the name of this one.
+    for (const type of ['dragover', 'drop']) frame.contentWindow.addEventListener(type, (ev) => { ev.preventDefault(); ev.stopPropagation(); }, true);
     d.querySelector('.topbar').hidden = true;
     // The end of the report explains --fail-on and exit codes, which are for the terminal. Its first line stays: it says
     // what is not covered. Except when nothing ran: there it is about --fail-on too, and the headline already says it.
