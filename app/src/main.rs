@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::io::{BufRead, BufReader};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -11,6 +12,11 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::{App, Manager, RunEvent, State, WebviewWindow, WebviewWindowBuilder};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
 
 /// The published viewer, unchanged: its stylesheet and its questions are the ones the window uses.
 const VIEWER: &str = include_str!("../../tools/report-viewer.html");
@@ -22,6 +28,8 @@ struct Scanner {
     targets: PathBuf,
     /// Working folder of this window: the report is written here, read and deleted.
     work: PathBuf,
+    /// Windows closes it when this program ends, also if it is killed, and that ends the scanner.
+    job: OwnedHandle,
     /// Held during a plan or a scan: one at a time.
     turn: Mutex<()>,
     now: Mutex<Now>,
@@ -66,6 +74,30 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// What is put in it ends when its handle is closed.
+fn job() -> std::io::Result<OwnedHandle> {
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: the handle is checked before it is owned, and `limits` is of the type and size the call expects.
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let job = OwnedHandle::from_raw_handle(job);
+        let set = SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size_of_val(&limits) as u32,
+        );
+        if set == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+}
+
 /// The plan without the address of the server, which changes from one query to the next on sites with several.
 fn approved(plan: &str) -> Vec<&str> {
     let ip = "IP pinned for the whole run: ";
@@ -82,6 +114,7 @@ impl Scanner {
             exe,
             targets: data.join("targets.toml"),
             work,
+            job: job()?,
             turn: Mutex::default(),
             now: Mutex::default(),
             report: Mutex::default(),
@@ -139,6 +172,8 @@ impl Scanner {
                 return Err(Failure::new("stopped", ""));
             }
             let mut child = command.spawn().map_err(|e| Failure::new("start", e))?;
+            // SAFETY: both handles are open. It fails only if the scanner has already ended.
+            unsafe { AssignProcessToJobObject(self.job.as_raw_handle(), child.as_raw_handle()) };
             let stderr = child.stderr.take().expect("stderr is piped");
             now.child = Some(child);
             stderr
@@ -161,7 +196,13 @@ impl Scanner {
         }
         match status {
             Ok(s) if s.success() => Ok(text),
-            Ok(_) => Err(Failure::new(step, text)),
+            Ok(_) if text.lines().any(|l| l.starts_with("error: ")) => {
+                Err(Failure::new(step, text))
+            }
+            Ok(s) => Err(Failure::new(
+                step,
+                format!("the scanner ended before it finished ({s})"),
+            )),
             Err(e) => Err(Failure::new(step, e)),
         }
     }
@@ -287,7 +328,9 @@ fn open_targets(scanner: State<Scanner>) -> Result<(), Failure> {
 
 fn open(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     let exe = std::env::current_exe()?.with_file_name("sentihelx.exe");
-    let mut window = WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?;
+    let mut window = WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+        // Another page here would hide a scan under way, and its "Stop".
+        .on_navigation(|url| url.host_str() == Some("tauri.localhost"));
     // For tests: a run that leaves the person's list of sites, and a window they have open, alone.
     let data = match std::env::var_os("SENTIHELX_APP_DATA").map(PathBuf::from) {
         Some(dir) => {
@@ -466,6 +509,19 @@ mod tests {
         assert!(e.message.starts_with("error: target "), "{}", e.message);
         s.exe.set_file_name("missing.exe");
         assert_eq!(s.plan(0, "http://127.0.0.1:1").unwrap_err().step, "start");
+    }
+
+    #[test]
+    fn a_scanner_that_ends_halfway_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = scanner(&dir);
+        let end = s.scan(0, None, |l| {
+            if l.starts_with("[1/") {
+                lock(&s.now).child.as_mut().unwrap().kill().unwrap();
+            }
+        });
+        let message = "the scanner ended before it finished (exit code: 1)";
+        assert_eq!(end.unwrap_err(), Failure::new("scan", message));
     }
 
     #[test]

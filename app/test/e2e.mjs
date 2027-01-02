@@ -163,6 +163,11 @@ const steps = {
     await w.press('Change the address'); await w.press('See what will be sent');
     await w.at('Ready. No request has been sent yet');
   },
+  async 'the window does not leave the app for another page'() {
+    await w.js('void (location.href = ' + JSON.stringify(own) + ')');
+    await sleep(1000);
+    assert.equal(await w.title(), 'Ready. No request has been sent yet');
+  },
   async 'stop ends the requests and keeps the address'() {
     slow = 400;
     await w.press('Start the scan');
@@ -256,6 +261,19 @@ const steps = {
     assert.equal(hits, then);
     assert.deepEqual(readdirSync(data).filter((f) => f.startsWith('run-')), []);
   },
+  async 'the scan does not outlive an app that ends badly'() {
+    w = await launch(exe, data);
+    await w.at('Check a site you own');
+    await w.type(own); await w.js('document.getElementById("own").click()');
+    await w.press('See what will be sent'); await w.at('Ready. No request has been sent yet'); await w.press('Start the scan');
+    await until('a check done', () => w.js('Number(document.querySelector("h1 .n")?.textContent) > 0'));
+    const ended = new Promise((ok) => w.app.once('exit', ok));
+    w.app.kill();
+    await ended;
+    const then = hits;
+    await sleep(1500);
+    assert.equal(hits, then);
+  },
   async 'without the scanner, it says what Windows said'() {
     const alone = join(temp, 'alone');
     mkdirSync(alone);
@@ -283,7 +301,7 @@ try {
   console.log('FAIL ' + e.message);
 } finally {
   site.closeAllConnections(); site.close();
-  for (const x of windows) if (x.app.exitCode === null) await x.close();
+  for (const x of windows) if (x.app.exitCode === null && x.app.signalCode === null) await x.close();
   // WebView2 lets go of its files a moment after the window. The retries of rmSync miss a file added meanwhile on Node 22.
   await until('the temporary folder to be free', () => { try { rmSync(temp, { recursive: true }); return true; } catch { return false; } });
 }
