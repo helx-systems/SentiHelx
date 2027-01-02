@@ -73,7 +73,8 @@ function address(stopped) {
     field.setAttribute('aria-invalid', 'true');
     box.replaceChildren(...text);
     // A screen reader says the error when the focus comes to the field, and nothing if it was there.
-    if (document.activeElement === field) live.textContent = spoken(box);
+    // Later, so the same error twice is said twice: the region was emptied a moment ago.
+    if (document.activeElement === field) setTimeout(() => { live.textContent = spoken(box); }, 50);
     field.focus();
   };
   const submit = el('button', { type: 'submit', class: 'btn primary' }, 'See what will be sent');

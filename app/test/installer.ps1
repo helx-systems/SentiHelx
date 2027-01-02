@@ -15,9 +15,9 @@ function Wait-Until($what, $test) {
 }
 function Install { (Start-Process $Setup '/S' -Wait -PassThru).ExitCode }
 # The uninstaller goes on from a copy of itself, so its exit says nothing.
-function Uninstall($more) {
+function Uninstall($more, $also) {
   Start-Process "$dir\uninstall.exe" "/S $more"
-  Wait-Until 'the program, its entry in Windows and its shortcuts are gone' { -not (@($dir, $key) + $links | Where-Object { Test-Path $_ }) }
+  Wait-Until "gone: the program, its entry in Windows, its shortcuts $also" { -not (@($dir, $key) + $links + $also | Where-Object { $_ -and (Test-Path $_) }) }
 }
 
 foreach ($old in @($dir, $key) + $data) { Assert (-not (Test-Path $old)) "nothing there before: $old" }
@@ -26,7 +26,7 @@ Assert ((Install) -eq 0) 'it installs'
 Assert ((Get-ItemProperty $key).DisplayVersion -eq $Version) "Windows lists the version $Version"
 foreach ($link in $links) { Assert (Test-Path $link) "shortcut: $link" }
 foreach ($file in 'LICENSE-MIT', 'LICENSE-APACHE') { Assert (Test-Path "$dir\$file") $file }
-Assert ((& "$dir\sentihelx.exe" --version) -eq "sentihelx $Version") 'the scanner inside has the same version'
+Assert ("$(& "$dir\sentihelx.exe" --version)" -eq "sentihelx $Version") 'the scanner inside has the same version'
 
 # The runner is an administrator, and there WebView2 takes the debugging port from a machine policy only.
 $policy = New-Item -Force HKLM:/SOFTWARE/Policies/Microsoft/Edge/WebView2/AdditionalBrowserArguments
@@ -39,10 +39,9 @@ Wait-Until 'the app opens from the installed folder' { $app.Refresh(); $app.Main
 Set-Content "$($data[0])\targets.toml" '# mine'
 Assert ((Install) -eq 0) 'it installs over the open app'
 Assert ($app.WaitForExit(5000)) 'the open app was closed'
-Assert ((& "$dir\sentihelx.exe" --version) -eq "sentihelx $Version") 'the scanner is there after the update'
+Assert ("$(& "$dir\sentihelx.exe" --version)" -eq "sentihelx $Version") 'the scanner is there after the update'
 
 Uninstall
-Assert ((Get-Content "$($data[0])\targets.toml") -eq '# mine') 'the list of sites stays'
+Assert ("$(Get-Content "$($data[0])\targets.toml")" -eq '# mine') 'the list of sites stays'
 Assert ((Install) -eq 0) 'it installs again'
-Uninstall '/DELETEAPPDATA'
-foreach ($old in $data) { Assert (-not (Test-Path $old)) "deleted on request: $old" }
+Uninstall '/DELETEAPPDATA' ($data + 'HKCU:\Software\helx-systems')

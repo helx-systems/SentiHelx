@@ -124,6 +124,9 @@ const steps = {
   async 'an error is said aloud also when the focus does not move'() {
     await w.key('Enter', 'Enter', 13, '\r');
     await until('the error', async () => (await w.said()) === 'Write the address of the site.');
+    await w.js('window.heard = []; new MutationObserver(() => heard.push(document.getElementById("live").textContent)).observe(document.getElementById("live"), { childList: true })');
+    await w.key('Enter', 'Enter', 13, '\r');
+    await until('the same error, said again', async () => (await w.js('heard.join("|")')) === '|Write the address of the site.');
   },
   async 'without the box nothing is asked or sent'() {
     await w.type(own); await w.key('Enter', 'Enter', 13, '\r');
@@ -164,8 +167,8 @@ const steps = {
     slow = 400;
     await w.press('Start the scan');
     await until('a check done', () => w.js('Number(document.querySelector("h1 .n")?.textContent) > 0'));
-    await w.shot('5-scanning');
     await until('the progress, said aloud', async () => (await w.said()) === '4 of 12 checks done');
+    await w.shot('5-scanning');
     await w.press('Stop');
     await w.at('Stopped. No report was saved', 3000);
     await w.shot('6-stopped');

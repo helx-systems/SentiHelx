@@ -21,6 +21,6 @@
     "icon": ["icons/icon.ico"],
     "externalBin": ["binaries/sentihelx"],
     "resources": { "../LICENSE-MIT": "LICENSE-MIT", "../LICENSE-APACHE": "LICENSE-APACHE" },
-    "windows": { "webviewInstallMode": { "type": "embedBootstrapper" }, "nsis": { "installerIcon": "icons/icon.ico" } }
+    "windows": { "webviewInstallMode": { "type": "embedBootstrapper" }, "nsis": { "installerIcon": "icons/icon.ico", "uninstallerIcon": "icons/icon.ico", "sidebarImage": "icons/installer.bmp" } }
   }
 }

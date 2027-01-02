@@ -10,7 +10,7 @@ You use it from a window on Windows, from the terminal, or through an AI agent w
 
 Download `sentihelx-<version>-windows-setup.exe` from the [Releases page](https://github.com/helx-systems/SentiHelx/releases) and open it. It installs for your user only and asks for no administrator. Then open SentiHelx from the Start menu and press **Run the demo**, or write the address of a site you own. [More about the app](app/README.md).
 
-The installer is not signed, so Windows can say "Windows protected your PC". Check the file first, as in the table below; then **More info** and **Run anyway** open it. With Smart App Control on, Windows 11 can block it with no way to go on: use the terminal there.
+The installer is not signed, so Windows can say "Windows protected your PC": **More info** and then **Run anyway** open it. To check before that the file is the one of this project, download the `.sha256` next to it too, open PowerShell in that folder and use the last line of the table below. With Smart App Control on, Windows 11 can block what is not signed with no way to go on; that includes the program for the terminal.
 
 ### Terminal
 
