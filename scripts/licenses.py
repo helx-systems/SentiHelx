@@ -56,7 +56,7 @@ def main(out):
         sys.exit(f"only {len(packages)} crates found")
     parts = [HEAD, (ROOT / "tools/font-licenses.txt").read_text("utf-8")]
     parts.append("These crates carry no text of their own. The texts of their licences are below, with other crates:\n\n" + "\n".join(bare))
-    parts += ["\n".join(names) + "\n\n" + text for text, names in sorted(by_text.items(), key=lambda i: i[1])]
+    parts += ["\n".join(names) + "\n\n" + text for text, names in sorted(by_text.items(), key=lambda i: (i[1], i[0]))]
     pathlib.Path(out).write_text(("\n\n" + "=" * 80 + "\n\n").join(p.strip() for p in parts) + "\n", "utf-8", newline="\n")
     print(f"{out}: {len(packages)} crates, {len(by_text)} texts, {len(bare)} without one")
 
