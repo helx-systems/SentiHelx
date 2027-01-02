@@ -162,16 +162,27 @@ const steps = {
     assert.equal(hits, then);
     assert.equal(await w.js('document.getElementById("url").value'), own);
   },
-  async 'the result is the one of the viewer, and a reload does not break the window'() {
+  async 'a reload ends the scan, and no other one starts'() {
+    await w.press('See what will be sent'); await w.at('Ready. No request has been sent yet');
+    assert.equal(await w.js('document.getElementById("live").textContent'), '');
+    await w.press('Start the scan');
+    await until('a check done', () => w.js('Number(document.querySelector("h1 .n")?.textContent) > 0'));
+    await w.reload();
+    await w.at('Check a site you own');
+    const then = hits;
+    await sleep(1500);
+    assert.equal(hits, then);
+  },
+  async 'the result is the one of the viewer'() {
     slow = 0;
+    await w.type(own); await w.js('document.getElementById("own").click()');
     await w.press('See what will be sent'); await w.at('Ready. No request has been sent yet');
     await w.press('Start the scan');
     const v = await w.viewer();
     assert.match(v.headline, /vulnerable/); assert.equal(v.bar, true); assert.equal(v.terminal, true);
     assert.match(v.font, /B612/); assert.equal(v.ground, await w.js('getComputedStyle(document.body).backgroundColor'));
     await w.shot('7-result');
-    await w.reload();
-    await w.at('Check a site you own');
+    await w.press('Another site'); await w.at('Check a site you own');
   },
   async 'the demo'() {
     await w.press('Run the demo');

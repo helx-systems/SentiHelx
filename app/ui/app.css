@@ -30,6 +30,7 @@ main.col{padding-bottom:var(--between)}
 .resultbar .where .mono{font-size:.8125rem;color:var(--muted)}
 .resultbar .why{margin-top:var(--i1);font:400 .8125rem/1.5 var(--f-mono)}
 iframe{flex:1;width:100%;min-height:0;border:0;background:var(--ground)}
+@media (min-width:800px){.resultbar .actions{flex:none}}
 @media (max-width:799px){.resultbar .topbar{flex-direction:column;align-items:flex-start}.actions{justify-content:flex-start}}
 @media (forced-colors:active){.own input:checked{background:Highlight}.own input:checked::after{border-color:HighlightText}}
 #app{display:contents}

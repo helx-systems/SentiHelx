@@ -26,5 +26,5 @@ export function readProgress(line) {
   return m && { n: Number(m[1]), total: Number(m[2]), id: m[3], word: m[4], reason: m[5] || null };
 }
 
-/** The reason in `error: target <address>: <reason>`, or in `error: <reason>`. */
-export const readError = (text) => (text.match(/^error: (?:target \S+: )?(.*)$/m) || [, text.trim() || 'It ended without a message.'])[1];
+/** The reason in `error: <reason>`. */
+export const readError = (text) => (text.match(/^error: (.*)$/m) || [, text.trim() || 'It ended without a message.'])[1];

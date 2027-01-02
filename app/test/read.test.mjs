@@ -57,7 +57,7 @@ test('the plan keeps the credential, its warning, the moved path and what is lef
 });
 
 test('the reason of an error comes without its prefix', (t) => {
-  assert.match(readError(run(t, ['init', '--i-own-this', '--', 'foo']).text), /^invalid URL: /);
+  assert.match(readError(run(t, ['init', '--i-own-this', '--', 'foo']).text), /^target foo: invalid URL: /);
   const broken = run(t, dryRun, 'x = [');
   assert.equal(broken.status, 1);
   assert.match(readError(broken.text), /targets\.toml: invalid TOML: /);

@@ -31,6 +31,9 @@ struct Scanner {
 
 #[derive(Default)]
 struct Now {
+    /// Which load of the page is on screen. When it is reloaded, Tauri sends again the command that was under way, and
+    /// that would be a scan nobody asked for.
+    page: u32,
     stop: bool,
     child: Option<Child>,
 }
@@ -85,10 +88,20 @@ impl Scanner {
         })
     }
 
-    fn begin(&self) -> MutexGuard<'_, ()> {
+    fn begin(&self, page: u32) -> Result<MutexGuard<'_, ()>, Failure> {
         let turn = lock(&self.turn);
-        *lock(&self.now) = Now::default();
-        turn
+        let mut now = lock(&self.now);
+        if now.page != page {
+            return Err(Failure::new("stopped", ""));
+        }
+        now.stop = false;
+        Ok(turn)
+    }
+
+    /// A page that has just loaded: what the one before was waiting for has nobody left to show it to.
+    fn new_page(&self) -> u32 {
+        self.end(|now| now.page += 1);
+        lock(&self.now).page
     }
 
     /// Runs the scanner to the end and returns what it printed. `line` gets each line as it comes.
@@ -156,15 +169,20 @@ impl Scanner {
     }
 
     /// The person ticked "I own this site": the address is added to the list, and nothing is sent to it.
-    fn plan(&self, url: &str) -> Result<String, Failure> {
-        let _turn = self.begin();
+    fn plan(&self, page: u32, url: &str) -> Result<String, Failure> {
+        let _turn = self.begin(page)?;
         self.run("init", &["init", "--i-own-this"], Some(url), |_| ())?;
         self.dry_run(url)
     }
 
     /// `site` is the address and the plan the person approved; without it, the demo.
-    fn scan(&self, site: Option<(&str, &str)>, line: impl Fn(&str)) -> Result<Scan, Failure> {
-        let _turn = self.begin();
+    fn scan(
+        &self,
+        page: u32,
+        site: Option<(&str, &str)>,
+        line: impl Fn(&str),
+    ) -> Result<Scan, Failure> {
+        let _turn = self.begin(page)?;
         *lock(&self.report) = None;
         let (args, url, file): (&[&str], _, _) = match site {
             Some((url, plan)) => {
@@ -194,7 +212,12 @@ impl Scanner {
     }
 
     fn stop(&self) {
+        self.end(|_| ());
+    }
+
+    fn end(&self, also: impl FnOnce(&mut Now)) {
         let mut now = lock(&self.now);
+        also(&mut now);
         now.stop = true;
         if let Some(child) = &mut now.child {
             // Both fail only if it has already ended.
@@ -204,26 +227,25 @@ impl Scanner {
     }
 }
 
-/// Also runs when the page is reloaded: what it was waiting for has nobody left to show it to.
 #[tauri::command(async)]
-fn viewer(scanner: State<Scanner>) -> &'static str {
-    scanner.stop();
-    VIEWER
+fn start(scanner: State<Scanner>) -> (u32, &'static str) {
+    (scanner.new_page(), VIEWER)
 }
 
 #[tauri::command(async)]
-fn plan(scanner: State<Scanner>, url: String) -> Result<String, Failure> {
-    scanner.plan(&url)
+fn plan(scanner: State<Scanner>, page: u32, url: String) -> Result<String, Failure> {
+    scanner.plan(page, &url)
 }
 
 #[tauri::command(async)]
 fn scan(
     scanner: State<Scanner>,
+    page: u32,
     site: Option<(String, String)>,
     lines: Channel<String>,
 ) -> Result<Scan, Failure> {
     let site = site.as_ref().map(|(url, plan)| (&url[..], &plan[..]));
-    scanner.scan(site, |line| {
+    scanner.scan(page, site, |line| {
         // It fails only when the page is gone, and then there is nobody to tell.
         let _ = lines.send(line.to_string());
     })
@@ -292,7 +314,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            viewer,
+            start,
             plan,
             scan,
             stop,
@@ -362,7 +384,7 @@ mod tests {
         let s = scanner(&dir);
         let lines = Mutex::new(0);
         let Scan::Report(json) = s
-            .scan(None, |l| *lock(&lines) += l.starts_with('[') as u32)
+            .scan(0, None, |l| *lock(&lines) += l.starts_with('[') as u32)
             .unwrap()
         else {
             panic!("the demo has no plan");
@@ -380,12 +402,12 @@ mod tests {
         let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         site.set_nonblocking(true).unwrap();
         let url = format!("http://{}", site.local_addr().unwrap());
-        let plan = s.plan(&url).unwrap();
+        let plan = s.plan(0, &url).unwrap();
         let list = std::fs::read_to_string(&s.targets).unwrap();
         let edited = list.replace(", \"OPTIONS\"", "");
         assert_ne!(edited, list);
         std::fs::write(&s.targets, edited).unwrap();
-        let again = s.scan(Some((&url, &plan)), |_| panic!("it must not scan"));
+        let again = s.scan(0, Some((&url, &plan)), |_| panic!("it must not scan"));
         assert!(matches!(again, Ok(Scan::NewPlan(p)) if p != plan));
         assert!(site.accept().is_err(), "the site got a connection");
     }
@@ -404,11 +426,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = scanner(&dir);
         let url = silent_site();
-        let plan = s.plan(&url).unwrap();
+        let plan = s.plan(0, &url).unwrap();
         let stopped = Mutex::new(None);
         std::thread::scope(|t| {
             t.spawn(|| {
-                let end = s.scan(Some((&url, &plan)), |l| {
+                let end = s.scan(0, Some((&url, &plan)), |l| {
                     if l.starts_with("[1/") {
                         *lock(&stopped) = Some(Instant::now());
                     }
@@ -423,14 +445,14 @@ mod tests {
             s.stop();
         });
         assert_eq!(*lock(&s.report), None);
-        assert!(s.scan(None, |_| ()).is_ok());
+        assert!(s.scan(0, None, |_| ()).is_ok());
     }
 
     #[test]
     fn what_the_scanner_refuses_comes_with_its_step_and_its_words() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = scanner(&dir);
-        let e = s.plan("foo").unwrap_err();
+        let e = s.plan(0, "foo").unwrap_err();
         assert_eq!(e.step, "init");
         assert!(
             e.message.starts_with("error: target foo: "),
@@ -438,9 +460,21 @@ mod tests {
             e.message
         );
         // An address that looks like a flag is still an address.
-        let e = s.plan("--help").unwrap_err();
+        let e = s.plan(0, "--help").unwrap_err();
         assert!(e.message.starts_with("error: target "), "{}", e.message);
         s.exe.set_file_name("missing.exe");
-        assert_eq!(s.plan("http://127.0.0.1:1").unwrap_err().step, "start");
+        assert_eq!(s.plan(0, "http://127.0.0.1:1").unwrap_err().step, "start");
+    }
+
+    #[test]
+    fn a_command_of_a_page_that_is_gone_does_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = scanner(&dir);
+        let page = s.new_page();
+        assert_eq!(
+            s.scan(0, None, |_| panic!("it must not scan")).unwrap_err(),
+            Failure::new("stopped", "")
+        );
+        assert!(s.scan(page, None, |_| ()).is_ok());
     }
 }

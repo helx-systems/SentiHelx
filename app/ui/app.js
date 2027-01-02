@@ -3,7 +3,7 @@ import { readError, readPlan, readProgress } from './read.js';
 const { invoke, Channel } = window.__TAURI__.core;
 const app = document.getElementById('app');
 const live = document.getElementById('live');
-let VIEWER, QUESTIONS, LEVEL;
+let PAGE, VIEWER, QUESTIONS, LEVEL;
 // What the person typed survives going back.
 const form = { url: '', own: false };
 
@@ -38,6 +38,7 @@ function lamp(check, cls, state, foot, gauge) {
 /** Every screen but the result: what to do on one side, the panel of lamps on the other. */
 function screen(title, note, lamps, step) {
   document.body.classList.remove('framed');
+  live.textContent = '';
   const h1 = step.querySelector('h1');
   app.replaceChildren(
     el('header', { class: 'col topbar' }, el('p', { class: 'brand' }, 'sentihelx')),
@@ -94,7 +95,7 @@ function address(stopped) {
     for (const x of controls) x.disabled = true;
     submit.textContent = live.textContent = 'Looking up the address';
     try {
-      plan(form.url, await invoke('plan', { url: form.url }));
+      plan(form.url, await invoke('plan', { page: PAGE, url: form.url }));
     } catch (e) {
       for (const x of controls) x.disabled = false;
       submit.textContent = 'See what will be sent';
@@ -161,7 +162,7 @@ async function scanning(site) {
     }
   };
   try {
-    const end = await invoke('scan', { site: site && [site.url, site.plan], lines });
+    const end = await invoke('scan', { page: PAGE, site: site && [site.url, site.plan], lines });
     if (end.newPlan) plan(site.url, end.newPlan, true);
     else result(site, end.report);
   } catch (e) {
@@ -217,7 +218,6 @@ const trouble = (e) => e.step === 'start' ? broken(e.message) : failed(readError
 
 /* Any other error of the scanner: a broken targets.toml, an expired credential, a file that cannot be written. */
 function failed(message) {
-  live.textContent = '';
   screen(ASK_TITLE, ASK_NOTE, asks(),
     el('section', { class: 'step' }, el('h1', { class: 'headline' }, 'SentiHelx could not go on'),
       el('p', { class: 'lead why' }, 'It stopped with this message:', el('span', { class: 'mono' }, message)),
@@ -227,7 +227,6 @@ function failed(message) {
 
 /* The scanner itself cannot start: missing, or blocked by the antivirus. */
 function broken(message) {
-  live.textContent = '';
   screen(ASK_TITLE, ASK_NOTE, asks(),
     el('section', { class: 'step' }, el('h1', { class: 'headline' }, 'The scanner did not start'),
       el('p', { class: 'lead' }, 'A file of SentiHelx is missing or the antivirus blocked it. Nothing was sent to your site.'),
@@ -236,7 +235,7 @@ function broken(message) {
       el('div', { class: 'actions' }, btn('Try again', () => address(), true))));
 }
 
-VIEWER = await invoke('viewer');
+[PAGE, VIEWER] = await invoke('start');
 const page = new DOMParser().parseFromString(VIEWER, 'text/html');
 document.head.prepend(el('style', null, page.querySelector('style').textContent));
 QUESTIONS = [...page.querySelectorAll('.lamp.ask')].map((x) => ({ q: x.querySelector('.q').textContent, id: x.querySelector('.id').textContent, level: x.querySelector('.level').textContent }));
