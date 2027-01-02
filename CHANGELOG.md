@@ -10,7 +10,11 @@ The checks and the terminal do not change.
 
 ### Added
 
-- A desktop app for Windows, for people who do not use a terminal: write the address of a site you own, see what will be sent, and read the report. It runs the same scanner. Each release carries its installer, `sentihelx-<version>-windows-setup.exe`, which is not signed.
+- A desktop app for Windows, for people who do not use a terminal: write the address of a site you own, see what will be sent, and read the report. It runs the same scanner. Each release carries its installer, `sentihelx-v<version>-windows-setup.exe`, which is not signed.
+
+### Fixed
+
+- The downloads did not carry the licences of the fonts and of the libraries inside them. They are now in `LICENSES-THIRD-PARTY.txt`.
 
 ## [0.7.2] - 2027-01-01
 
