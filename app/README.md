@@ -23,7 +23,7 @@ cargo build --release --locked --manifest-path app\Cargo.toml
 app\target\release\sentihelx-app.exe
 ```
 
-`app\package.ps1` makes the installer, in `app\target\release\bundle\nsis`. For it, build the scanner with `$env:RUSTFLAGS = '-C target-feature=+crt-static'`, or it would not start on a clean Windows. It downloads the Tauri CLI, and that one downloads NSIS and the WebView2 installer of Microsoft.
+`app\package.ps1` makes the installer, in `app\target\release\bundle\nsis`. For it, build the scanner with `$env:RUSTFLAGS = '-C target-feature=+crt-static'`, or it would not start on a clean Windows. It needs Python, for the file with the licences of third parties. It downloads the Tauri CLI, and that one downloads NSIS and the WebView2 installer of Microsoft.
 
 `src/main.rs` runs the scanner, `ui/read.js` reads what it prints, and `ui/app.js` draws the screens. The result is `tools/report-viewer.html`, unchanged, in a frame.
 

@@ -16,7 +16,9 @@ Expand-Archive "$tool.zip" $tool -Force
 Push-Location $PSScriptRoot
 try {
   if (Test-Path target/release/bundle) { Remove-Item target/release/bundle -Recurse }
-  & "$tool/cargo-tauri.exe" build --ci -- --locked
+  python -I ../scripts/licenses.py target/LICENSES-THIRD-PARTY.txt
+  if ($LASTEXITCODE) { throw 'the licences of third parties were not written (it needs Python)' }
+  & "$tool/cargo-tauri.exe" build --ci --config tauri.package.json -- --locked
   if ($LASTEXITCODE) { throw 'the installer was not built' }
   # The CLI checks the hash of NSIS, but not who made this one, which goes inside.
   $webview = Get-AuthenticodeSignature "$env:LOCALAPPDATA/tauri/MicrosoftEdgeWebview2Setup.exe"

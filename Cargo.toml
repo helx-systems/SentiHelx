@@ -12,7 +12,7 @@ categories = ["command-line-utilities", "web-programming"]
 # A list of what ships, so a new file in the repository stays out until it is named here. The integration tests are
 # left out: their TLS fixtures hold a private key, and a published version can never be deleted. The two files under
 # tests/ and eval/ are embedded by the unit tests.
-include = ["/src/", "/catalog.toml", "/targets.example.toml", "/tools/report-viewer.html", "/docs/", "/tests/fixtures/disabled-check.toml", "/eval/holdout.toml", "/README.md", "/CONTRIBUTING.md", "/CHANGELOG.md", "/SECURITY.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
+include = ["/src/", "/catalog.toml", "/targets.example.toml", "/tools/report-viewer.html", "/tools/font-licenses.txt", "/docs/", "/tests/fixtures/disabled-check.toml", "/eval/holdout.toml", "/README.md", "/CONTRIBUTING.md", "/CHANGELOG.md", "/SECURITY.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
 
 # The release assets are named sentihelx-v<version>-<target> and hold a folder of the same name.
 [package.metadata.binstall]

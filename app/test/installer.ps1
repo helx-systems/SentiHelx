@@ -25,7 +25,7 @@ foreach ($old in @($dir, $key) + $data) { Assert (-not (Test-Path $old)) "nothin
 Assert ((Install) -eq 0) 'it installs'
 Assert ((Get-ItemProperty $key).DisplayVersion -eq $Version) "Windows lists the version $Version"
 foreach ($link in $links) { Assert (Test-Path $link) "shortcut: $link" }
-foreach ($file in 'LICENSE-MIT', 'LICENSE-APACHE') { Assert (Test-Path "$dir\$file") $file }
+foreach ($file in 'LICENSE-MIT', 'LICENSE-APACHE', 'LICENSES-THIRD-PARTY.txt') { Assert (Test-Path "$dir\$file") $file }
 Assert ("$(& "$dir\sentihelx.exe" --version)" -eq "sentihelx $Version") 'the scanner inside has the same version'
 
 # The runner is an administrator, and there WebView2 takes the debugging port from a machine policy only.

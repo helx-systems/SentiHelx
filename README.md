@@ -8,7 +8,7 @@ You use it from a window on Windows, from the terminal, or through an AI agent w
 
 ### Windows, without a terminal
 
-Download `sentihelx-<version>-windows-setup.exe` from the [Releases page](https://github.com/helx-systems/SentiHelx/releases) and open it. It installs for your user only and asks for no administrator. Then open SentiHelx from the Start menu and press **Run the demo**, or write the address of a site you own. [More about the app](app/README.md).
+Download `sentihelx-v<version>-windows-setup.exe` from the [Releases page](https://github.com/helx-systems/SentiHelx/releases) and open it. It installs for your user only and asks for no administrator. Then open SentiHelx from the Start menu and press **Run the demo**, or write the address of a site you own. [More about the app](app/README.md).
 
 The installer is not signed, so Windows can say "Windows protected your PC": **More info** and then **Run anyway** open it. To check before that the file is the one of this project, download the `.sha256` next to it too, open PowerShell in that folder and use the last line of the table below. With Smart App Control on, Windows 11 can block what is not signed with no way to go on; that includes the program for the terminal.
 
@@ -197,4 +197,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. Each download carries the licences of the software of others in it, in `LICENSES-THIRD-PARTY.txt`; those of the fonts in the report viewer are in [tools/font-licenses.txt](tools/font-licenses.txt).
